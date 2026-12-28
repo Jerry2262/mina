@@ -1,8 +1,8 @@
 # mina v1 需求规格说明书
 
-- 文档版本：0.1（待用户最终确认）
+- 文档版本：0.2（已确认，并同步更新初始 CI 门禁范围）
 - 日期：2026-12-28
-- 适用版本：mina `0.1.0`（Android）
+- 适用版本：mina `0.1.0`（Android）；此页保留首版范围，`0.1.1` 的更新和诊断见 [发版与升级](release.md) 和 [诊断服务](../server/README.md)。
 
 ## 1. 背景与目标
 
@@ -47,7 +47,7 @@ mina 是开发者个人自用的安卓聚合 App，目标是逐步把个人希�
 | FR-1 | 功能列表首页 | 冷启动默认进入首页，展示极简功能列表，当前仅包含「2048」一项，列表项显示功能名称「2048」。 |
 | FR-2 | 进入游戏与返回 | 点击「2048」进入 2048 游戏页。游戏页提供界面内的返回入口，并支持 Android 系统返回手势/按键返回首页。返回首页后再次进入，若 App 进程仍存活，当前棋局与分数保持不变（不自动重开）。 |
 | FR-3 | 棋盘与初始状态 | 4×4 棋盘。新开局在随机位置生成 2 个数字块，每个数字块独立以 90% 概率为 `2`、10% 概率为 `4`。 |
-| FR-4 | 滑动与合并规则 | 支持上、下、左、右四个方向滑动。向某方向滑动时，所有方块沿该方向尽量移动到边界；同一直线上相邻且数值相等的方块合并为一个数值相加的新方块。同一次移动中，每个原方块最多参与一次合并。例如左移时：`[2,2,2,2] → [4,4,0,0]`，`[4,2,2,0] → [4,4,0,0]`，`[2,4,2,2] → [4,4,0,0]`。 |
+| FR-4 | 滑动与合并规则 | 支持上、下、左、右四个方向滑动。向某方向滑动时，所有方块沿该方向尽量移动到边界；同一直线上相邻且数值相等的方块合并为一个数值相加的新方块。同一次移动中，每个原方块最多参与一次合并。例如左移时：`[2,2,2,2] → [4,4,0,0]`，`[4,2,2,0] → [4,4,0,0]`，`[2,4,2,2] → [2,4,4,0]`（仅最后两个 2 合并）。 |
 | FR-5 | 有效移动与新块生成 | 若一次滑动使棋盘布局发生任何变化（移动或合并），视为有效移动：随后在所有剩余空格中随机选择一个空格生成 1 个新块（90% 为 `2`，10% 为 `4`）。若滑动后棋盘完全无变化，视为无效移动：不生成新块、不增加分数、不改动存档。 |
 | FR-6 | 计分与最高分 | 每次合并时，将合并产生的新方块数值累加到当前分数。历史最高分取所有对局中当前分数的最大值；新开局或游戏结束不清空历史最高分。 |
 | FR-7 | 游戏结束判定 | 当棋盘 16 格全部非空，且任意水平或垂直相邻两格数值均不相等时，判定本局结束。游戏结束后滑动不再改变棋盘；游戏页明确展示「游戏结束」状态及「重新开始」入口。 |
@@ -61,9 +61,9 @@ mina 是开发者个人自用的安卓聚合 App，目标是逐步把个人希�
 |---|---|---|
 | NFR-1 | 技术栈约束 | 以 Rust 技术栈实现；具体 UI 框架、打包工具在第 2 阶段「技术选型」中确定。 |
 | NFR-2 | 应用包名 | `applicationId` 固定为 `com.jerry.mina`（默认建议值，确认后不再变更；覆盖安装与自更新均依赖包名不变）。 |
-| NFR-3 | 设备与系统兼容 | 仅打包 `arm64-v8a` ABI；最低系统版本 `minSdk = 26`（Android 8.0）；`compileSdk` / `targetSdk` 使用构建环境的稳定新版（35 或更高）；锁定竖屏（`portrait`）。 |
+| NFR-3 | 设备与系统兼容 | 仅打包 `arm64-v8a` ABI；`minSdk = 26`（Android 8.0），`compileSdk = 35`，`targetSdk = 34`；锁定竖屏（`portrait`）。 |
 | NFR-4 | 屏幕适配 | 适配状态栏与底部手势导航栏安全区域（insets），标题、分数、棋盘和按钮不被系统栏遮挡或挤出屏幕。 |
-| NFR-5 | 权限与隐私 | v1 完全离线运行，不申请 `INTERNET` 权限，不申请任何敏感权限；不集成统计 SDK 或第三方追踪。 |
+| NFR-5 | 权限与隐私 | 首页和游戏离线可用。Dioxus 使用 `INTERNET` 权限建立 `127.0.0.1` 回环渲染通道；不集成统计 SDK 或第三方追踪。 |
 | NFR-6 | 性能与资源占用 | 交互响应及时、无明显卡顿；静止时不做无意义的持续重绘或后台轮询；不启动后台常驻服务。 |
 | NFR-7 | 核心逻辑可测试性 | 2048 规则与状态机为纯 Rust 模块，不依赖 UI 框架和 Android 运行时，可在 Linux PC 上通过 `cargo test` 直接运行单元测试。随机数生成通过接口/种子注入，便于测试确定性。 |
 | NFR-8 | 聚合可扩展性 | 功能列表与具体功能页面解耦：v1 用简单的页面状态（枚举）管理首页与游戏页切换即可，后续新增功能时在列表注册并新增对应模块，不改动 2048 内部逻辑。 |
@@ -74,17 +74,16 @@ mina 是开发者个人自用的安卓聚合 App，目标是逐步把个人希�
    - 仓库本地 git 身份使用 `Jerry2262` 及 GitHub noreply 邮箱，避免公开提交暴露工作邮箱。
 2. **版本规则**：
    - `versionName` 采用语义化版本，首版 `0.1.0`。
-   - `versionCode` 为整数，首版 `1`，每次对外发布严格递增（后续自更新依赖 `versionCode` 比较新旧）。
+   - `versionCode` 为整数，首版 `100`，每次对外发布严格递增（后续自更新依赖 `versionCode` 比较新旧）。
 3. **固定签名密钥（硬性约束）**：
    - 所有 release 版本使用同一把 RSA keystore 签名。安卓要求签名一致才允许覆盖安装；未来自更新同样依赖签名一致。
    - 密钥文件与密码保存在当前工作目录内的 `.secrets/signing/`（`mina-release.keystore` 与 `signing.properties`，权限 `600`），`.secrets/` 整个目录已加入 `.gitignore`，**绝不提交进 git**（详见 `docs/release.md`）。
    - CI 通过 GitHub Actions Secrets 注入签名材料：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。
    - GitHub Secrets 不可反向读取，用户需自行备份上述本地密钥文件与密码文件。
 4. **CI/CD 发布流程**：
-   - 日常 push / PR 触发 CI 检查：格式检查（`cargo fmt --check`）、静态检查（`cargo clippy`）、PC 单元测试（`cargo test`）。
-   - 推送 tag（如 `v0.1.0`）触发 Release 工作流：跑测试 → 构建 release APK → 使用固定密钥签名 → 在 GitHub Releases 发布（或更新）同名 tag 的 Release。
+   - 日常 push / PR 触发 CI 初始门禁（用户指定 v1 门禁先卡「编译能通过」）：`cargo check --locked`（PC 端纯 Rust 模块编译）+ 安卓 `assembleDebug` 完整交叉编译打包通过。单元测试由 AI 在本地交付前执行，暂不作为初始 CI 阻断门禁（后续成熟后可收紧）。
+   - 推送 tag（如 `v0.1.0`）触发 Release 工作流：校验 tag 与 `Cargo.toml` `version` 一致 → 计算递增 `versionCode`（`major*10000 + minor*100 + patch`）→ 构建签名 release APK → 校验 APK 签名证书指纹与固定 keystore 一致 → 在 GitHub Releases 发布同名 Release。
    - 产物命名：`mina-<versionName>.apk`（如 `mina-0.1.0.apk`），同时附带 `SHA256SUMS` 校验文件。
-   - 具体构建命令与 `Cargo.toml` / Gradle 配置在技术选型完成后补齐。
 
 ## 6. 验收标准
 
@@ -100,8 +99,8 @@ mina 是开发者个人自用的安卓聚合 App，目标是逐步把个人希�
   - 满盘死局正确判结束；满盘但有相邻相同值时不判结束；未满天有合并可能时不判结束；
   - 游戏结束后滑动不改变棋盘；
   - 存档序列化/反序列化往返一致；损坏 JSON、字段缺失、非法棋盘长度均能安全回退不 panic。
-- **AC-2 CI 检查**：`main` 分支 push 后 GitHub Actions 的 fmt / clippy / test 全部通过。
-- **AC-3 发布产物校验**：推送 `v0.1.0` tag 后 GitHub Actions 成功创建 Release 并上传 `mina-0.1.0.apk` 与 `SHA256SUMS`；用 `apksigner verify --print-certs` 验证 APK 已签名，且证书 SHA-256 指纹与本地固定 keystore 完全一致；`aapt dump badging` 验证包名为 `com.jerry.mina`、`versionCode='1'`、`versionName='0.1.0'`、`minSdkVersion='26'`、ABI 仅 `arm64-v8a`、锁定竖屏。
+- **AC-2 CI 检查**：push 后 GitHub Actions 初始门禁（`cargo check --locked` + 安卓 `assembleDebug`）编译全部通过。
+- **AC-3 发布产物校验**：推送 `v0.1.0` tag 后 GitHub Actions 成功创建 Release 并上传 `mina-0.1.0.apk` 与 `SHA256SUMS`；用 `apksigner verify --print-certs` 验证 APK 已签名，且证书 SHA-256 指纹与本地固定 keystore 完全一致；`aapt dump badging` 验证包名为 `com.jerry.mina`、`versionCode='100'`（由 `0.1.0` 按规则换算）、`versionName='0.1.0'`、`minSdkVersion='26'`、ABI 仅 `arm64-v8a`、锁定竖屏。
 
 ### 6.2 真机手动验收（用户在手机上操作确认）
 

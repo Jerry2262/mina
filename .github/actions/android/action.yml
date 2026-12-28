@@ -1,0 +1,58 @@
+name: Prepare Android
+description: Set up the same JDK, Rust target and Android SDK for all builds
+inputs:
+  emulator:
+    description: Install the Google APIs image with ARM64 translation and enable KVM
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '17'
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Install Android UI test driver
+      if: inputs.emulator == 'true'
+      shell: bash
+      run: python3 -m pip install 'uiautomator2==3.15.4'
+    - name: Set up Rust Android target
+      id: rust
+      shell: bash
+      run: |
+        rustup target add aarch64-linux-android
+        echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+    - name: Reuse downloaded dependencies
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.gradle/wrapper
+          ~/.gradle/caches/modules-2
+        key: mina-deps-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+        restore-keys: mina-deps-${{ runner.os }}-
+    - name: Reuse Rust build output for development builds only
+      if: github.ref_type != 'tag'
+      uses: actions/cache@v4
+      with:
+        path: target
+        key: mina-target-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'android/app/build.gradle.kts') }}
+    - name: Install required SDK packages
+      shell: bash
+      env:
+        WITH_EMULATOR: ${{ inputs.emulator }}
+      run: |
+        ndk=30.0.16248370
+        packages=("platforms;android-35" "build-tools;35.0.0" "ndk;$ndk")
+        if [[ "$WITH_EMULATOR" == true ]]; then
+          packages+=(emulator platform-tools "system-images;android-34;google_apis;x86_64")
+          sudo chown "$(id -u)" /dev/kvm
+          mkdir -p "$RUNNER_TEMP/mina-avd"
+          echo "ANDROID_AVD_HOME=$RUNNER_TEMP/mina-avd" >> "$GITHUB_ENV"
+        fi
+        "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "${packages[@]}"
+        echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+        echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+        printf '%s\n' "$ANDROID_HOME"/{emulator,platform-tools,cmdline-tools/latest/bin} >> "$GITHUB_PATH"

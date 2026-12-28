@@ -1,0 +1,83 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+concurrency:
+  group: mina-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require matching tag and increasing versionCode
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+            python3 scripts/release-metadata.py check-tag "$GITHUB_REF_NAME"
+      - uses: ./.github/actions/android
+        with:
+          emulator: 'true'
+      - run: cargo test --locked
+      - name: Prepare signing key
+        env:
+          KS_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/mina-release.keystore"
+          printf %s "${KS_BASE64:?}" | base64 -d > "$key"
+          printf '%s\n' "storeFile=$key" "storePassword=${KS_PASS:?}" \
+            "keyAlias=${KS_ALIAS:?}" "keyPassword=${KEY_PASS:?}" > android/keystore.properties
+      - name: Test and sign the release build once
+        run: android/gradlew -p android testReleaseUnitTest assembleRelease --console=plain --no-daemon
+      - name: Remove signing inputs before device tests
+        if: always()
+        run: |
+          rm -f -- "${GITHUB_WORKSPACE:?}/android/keystore.properties" "${RUNNER_TEMP:?}/mina-release.keystore"
+      - name: Freeze and verify the release candidate
+        run: |
+          apk=$(python3 scripts/release-metadata.py package \
+            android/app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/release-artifacts")
+          bash scripts/verify-apk.sh "$apk"
+          echo "APK=$apk" >> "$GITHUB_ENV"
+      - name: Test this exact signed APK on Android
+        run: |
+          bash scripts/emulator.sh start
+          python3 scripts/smoke.py "$APK"
+      - name: Save failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-smoke-failure
+          include-hidden-files: true
+          path: |
+            .emulator-artifacts/**/*.png
+            .emulator-artifacts/**/*.xml
+            .emulator-artifacts/**/*.log
+            .emulator-artifacts/**/*.txt
+          retention-days: 3
+      - name: Publish verified APK, checksums and update manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/release-artifacts"
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest --repo "$GITHUB_REPOSITORY" \
+            --title "mina $GITHUB_REF_NAME" --notes 'Android 8.0+ · arm64-v8a。首次请手动安装 APK，后续可在 mina 内检查更新。' \
+            "$APK" SHA256SUMS update.json

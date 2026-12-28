@@ -3,24 +3,39 @@
 
 # Android / Gradle
 /android/.gradle/
+/android/.kotlin/
 /android/build/
 /android/app/build/
 /android/local.properties
 local.properties
 
-# Workspace-local tooling & secrets (NEVER commit)
+# Generated wry Kotlin sources (produced by Cargo build.rs into app/src/main/kotlin/dev/dioxus/main)
+# except our hand-maintained BuildConfig typealias needed by wry's Logger.kt
+/android/app/src/main/kotlin/dev/dioxus/main/*
+!/android/app/src/main/kotlin/dev/dioxus/main/BuildConfigTypeAlias.kt
+
+# Workspace-local tooling, caches & secrets (NEVER commit)
 .secrets/
 .android-sdk/
 .android-user/
+.cargo-home/
+.gradle-home/
+.tools/
+.android-avd/
+.android-sysroot/
+.rust-target-std/
+.emulator-artifacts/
+__pycache__/
 *.keystore
 *.jks
 signing.properties
+keystore.properties
 *.keystore.properties
+
+# Local dev game data dir
+/.mina-data/
 
 # IDE / OS
 .idea/
 *.iml
 .DS_Store
-
-# CI staging
-/.ci-secrets/
