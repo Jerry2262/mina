@@ -1,0 +1,26 @@
+# Rust
+/target/
+
+# Android / Gradle
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+local.properties
+
+# Workspace-local tooling & secrets (NEVER commit)
+.secrets/
+.android-sdk/
+.android-user/
+*.keystore
+*.jks
+signing.properties
+*.keystore.properties
+
+# IDE / OS
+.idea/
+*.iml
+.DS_Store
+
+# CI staging
+/.ci-secrets/
