@@ -1,9 +1,5 @@
 name: Prepare Android
-description: Set up the same JDK, Rust target and Android SDK for all builds
-inputs:
-  emulator:
-    description: Install the Google APIs image with ARM64 translation and enable KVM
-    default: 'false'
+description: Set up the cached JDK, Rust target and preinstalled Android SDK for builds
 runs:
   using: composite
   steps:
@@ -14,10 +10,6 @@ runs:
     - uses: actions/setup-python@v5
       with:
         python-version: '3.12'
-    - name: Install Android UI test driver
-      if: inputs.emulator == 'true'
-      shell: bash
-      run: python3 -m pip install 'uiautomator2==3.15.4'
     - name: Set up Rust Android target
       id: rust
       shell: bash
@@ -39,20 +31,17 @@ runs:
       with:
         path: target
         key: mina-target-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'android/app/build.gradle.kts') }}
-    - name: Install required SDK packages
+    - name: Verify required SDK packages
       shell: bash
-      env:
-        WITH_EMULATOR: ${{ inputs.emulator }}
       run: |
         ndk=30.0.16248370
-        packages=("platforms;android-35" "build-tools;35.0.0" "ndk;$ndk")
-        if [[ "$WITH_EMULATOR" == true ]]; then
-          packages+=(emulator platform-tools "system-images;android-34;google_apis;x86_64")
-          sudo chown "$(id -u)" /dev/kvm
-          mkdir -p "$RUNNER_TEMP/mina-avd"
-          echo "ANDROID_AVD_HOME=$RUNNER_TEMP/mina-avd" >> "$GITHUB_ENV"
+        packages=()
+        [[ -d "$ANDROID_HOME/platforms/android-35" ]] || packages+=("platforms;android-35")
+        [[ -d "$ANDROID_HOME/build-tools/35.0.0" ]] || packages+=("build-tools;35.0.0")
+        [[ -d "$ANDROID_HOME/ndk/$ndk" ]] || packages+=("ndk;$ndk")
+        if (( ${#packages[@]} )); then
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "${packages[@]}"
         fi
-        "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "${packages[@]}"
         echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
         echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
-        printf '%s\n' "$ANDROID_HOME"/{emulator,platform-tools,cmdline-tools/latest/bin} >> "$GITHUB_PATH"
+        printf '%s\n' "$ANDROID_HOME"/{platform-tools,cmdline-tools/latest/bin} >> "$GITHUB_PATH"

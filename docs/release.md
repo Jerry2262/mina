@@ -55,9 +55,9 @@ GitHub Actions Secrets **只能写入、不能读取回原值**。`.secrets/sign
 - 必需权限：`android.permission.INTERNET`、`android.permission.REQUEST_INSTALL_PACKAGES`（用于应用内更新确认安装）。
 - 版本规则：唯一来源是 `Cargo.toml` 的 `package.version`（当前 `0.1.1` → `101`）；`versionCode = major*10000 + minor*100 + patch`（`minor`/`patch` 范围 `0..99`）。Gradle、静态校验与 GitHub 发布共用 `scripts/release-metadata.py`。
 - 发布步骤：
-  1. 递增 `Cargo.toml` 的 `version`（严格高于已发布的正式版本），提交并 push 到 `main`，等 `CI` 编译门禁通过。
+  1. 递增 `Cargo.toml` 的 `version`（严格高于已发布的正式版本），在本地运行 `bash scripts/check.sh device` 复用模拟器完成冷启、交互、杀进程恢复和返回验收，然后提交并 push 到 `main`，等 `CI` 编译门禁通过。
   2. 打匹配版本的 tag 并推送，如 `git tag v0.1.1 && git push origin v0.1.1`。
-  3. `Release` 工作流校验 tag 与已发布版本顺序 → 跑 `cargo test --locked` → 解码签名密钥并执行一次 `testReleaseUnitTest assembleRelease` → 删除签名输入 → 调用 `scripts/release-metadata.py package` 冻结 APK、`SHA256SUMS` 和 `update.json` → 跑 `scripts/verify-apk.sh`（签名指纹、元数据、权限、入口、ABI 与 5 项导出符号）→ 在带 ARM64 转译的模拟器上用 `scripts/smoke.py` 实测同一份签名 APK → 复核 `sha256sum --check SHA256SUMS` → 发布到 GitHub Releases（不覆写旧版本）。
+  3. `Release` 工作流只跑可缓存步骤：校验 tag 与已发布版本顺序 → 跑 `cargo test --locked` → 解码签名密钥并执行一次 `testReleaseUnitTest assembleRelease` → 删除签名输入 → 调用 `scripts/release-metadata.py package` 冻结 APK、`SHA256SUMS` 和 `update.json` → 跑 `scripts/verify-apk.sh`（签名指纹、元数据、权限、入口、ABI 与 5 项导出符号）→ 复核 `sha256sum --check SHA256SUMS` → 发布到 GitHub Releases（不覆写旧版本）。不在 CI 下载模拟器镜像。
   4. 产物：`mina-<version>.apk`、`SHA256SUMS` 和 `update.json`。
 - 下载地址：<https://github.com/Jerry2262/mina/releases>
 

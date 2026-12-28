@@ -8,7 +8,7 @@
 
 - `src/core`：纯 Rust 规则和测试；`src/storage`：JSON 存档；`src/ui`：Dioxus 界面和 CSS；`src/platform`：Android JNI 桥。
 - `android/app`：自持 Gradle 工程、主 Activity、更新与诊断页。`buildRust` 直接用 Cargo 交叉编译 `libmain.so`，wry 在构建时生成辅助 Kotlin。`dev/dioxus/main/` 仅手写 `BuildConfigTypeAlias.kt`。
-- `scripts`：环境、检查、模拟器、设备测试、发布元数据；`server`：只写诊断接收端及 HTTP 集成测试；`.github`：编译门禁、手动冒烟和签名发布。
+- `scripts`：环境、检查、模拟器、设备测试、发布元数据；`server`：只写诊断接收端及 HTTP 集成测试；`.github`：编译门禁和签名发布（只跑可缓存步骤，不启模拟器）。
 
 ## 本地验证
 
@@ -41,4 +41,4 @@ uv run --no-project --python 3.12 --with uiautomator2==3.15.4 python scripts/smo
 
 ## 交付
 
-日常 GitHub push/PR 只检查 `cargo check --locked` 和 `assembleDebug`。手动冒烟独立运行。推送匹配版本的标签才触发正式发布：**构建一次 → 校验及实测同一签名 APK → 复核摘要 → 发布**。首个带更新入口的版本手动安装一次，以后在「更新与诊断」里检查更新，安装由 Android 确认。诊断接收端单独配置，未配置时仍能在本机预览。
+日常 GitHub push/PR 只检查 `cargo check --locked` 和 `assembleDebug`。GitHub Actions 不下载模拟器镜像；模拟器验收统一在本地复用 `mina_api34` 执行（`bash scripts/check.sh device`）。打 tag 发版前先在本地通过设备验收，推送匹配版本的标签后触发：**构建一次 → 静态校验原包 → 复核摘要 → 发布**。首个带更新入口的版本手动安装一次，以后在「更新与诊断」里检查更新，安装由 Android 确认。诊断接收端单独配置，未配置时仍能在本机预览。

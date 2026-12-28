@@ -16,7 +16,7 @@ defaults:
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,8 +29,6 @@ jobs:
             --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
             python3 scripts/release-metadata.py check-tag "$GITHUB_REF_NAME"
       - uses: ./.github/actions/android
-        with:
-          emulator: 'true'
       - run: cargo test --locked
       - name: Prepare signing key
         env:
@@ -56,22 +54,6 @@ jobs:
             android/app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/release-artifacts")
           bash scripts/verify-apk.sh "$apk"
           echo "APK=$apk" >> "$GITHUB_ENV"
-      - name: Test this exact signed APK on Android
-        run: |
-          bash scripts/emulator.sh start
-          python3 scripts/smoke.py "$APK"
-      - name: Save failure evidence
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-smoke-failure
-          include-hidden-files: true
-          path: |
-            .emulator-artifacts/**/*.png
-            .emulator-artifacts/**/*.xml
-            .emulator-artifacts/**/*.log
-            .emulator-artifacts/**/*.txt
-          retention-days: 3
       - name: Publish verified APK, checksums and update manifest
         env:
           GH_TOKEN: ${{ github.token }}

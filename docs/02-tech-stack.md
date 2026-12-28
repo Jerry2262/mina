@@ -26,7 +26,7 @@ mina 的长期定位不是一堆孤立小工具，而是**个人定制的生活�
 | 本地存档 | `serde` + `serde_json`（原子写文件） | JSON 存于安卓私有 `filesDir`；后续 Agent 结构化数据可平滑引入 SQLite（`rusqlite`） |
 | 打包工程 | **仓库自持的标准 `android/` Gradle 工程**（不使用 `dx` 生成 `target/` 工程，也不使用 `cargo-apk2`） | AGP `8.7.3`、Kotlin `2.0.20`、Gradle `8.10.2` wrapper |
 | 交叉编译 | 由 Gradle 的 `buildRust` 任务直接调用标准 `cargo build --release --lib --target aarch64-linux-android` | 仅用 NDK 自带 clang/llvm-ar + `wry` 自带 `build.rs`，无需安装 `dx` 或 `cargo-ndk` |
-| CI / 发布 | GitHub Actions：编译门禁、手动冒烟、tag 签名发布 | 共用 Android 准备动作，设备验收后发布同一份签名包 |
+| CI / 发布 | GitHub Actions：编译门禁、tag 签名发布 | 共用 Android 准备动作（只跑可缓存步骤）；设备验收在本地复用模拟器 |
 | 许可证 | 项目代码 **MIT**（Dioxus 为 MIT OR Apache-2.0，零附加条件） | 仓库含 `LICENSE` |
 
 ## 3. Approaches：考虑过的三个候选与取舍

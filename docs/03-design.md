@@ -159,7 +159,7 @@ MainActivity.onCreate(savedInstanceState)
    1. Gradle 和 CI 共用 `scripts/release-metadata.py`，从 `Cargo.toml` 计算 `versionCode`。检查 tag 和已发布版本顺序。
   2. 从 GitHub Secrets 解码 keystore 到 `$RUNNER_TEMP` 并生成 `android/keystore.properties`（权限 600）。
    3. 运行 Rust 和 JVM 测试，构建一次签名 `assembleRelease`，清理签名输入。
-   4. 冻结 APK 和两份元数据，执行强制静态校验和模拟器验收。
+   4. 冻结 APK 和两份元数据，执行强制静态校验（模拟器验收在打 tag 前于本地复用 AVD 执行）。
    5. 复核 SHA-256 后一次发布 `mina-<version>.apk`、`SHA256SUMS` 和 `update.json`，不覆写旧版本。
 
 ## 7. 测试策略（与当前执行口径一致）
@@ -167,7 +167,7 @@ MainActivity.onCreate(savedInstanceState)
 - **本地单元测试与集成测试（AI 每次交付前跑）**：`cargo test` 跑 `core` 规则测试与 `storage` 存档/模拟杀进程重进测试。
 - **CI 门禁**：仅编译门禁（按用户指示，后续需要时再加测试门禁）。
 - **本地打包产物冒烟校验**：`llvm-readelf --dyn-syms` 检查 `main`、`start_app`、`Java_dev_dioxus_main_WryActivity_create` 导出；`apksigner` 验签与指纹比对；`aapt dump badging` / `permissions` 核对包名、版本、竖屏、ABI、minSdk 与权限清单。
-- **设备验收**：`scripts/smoke.py` 使用持久 UIAutomator 连接操作已签名 APK，以可见控件、棋盘状态、进程和日志为准；手动工作流单独测 debug 包。具体命令见 [README](../README.md)。模拟器不能覆盖厂商安装授权和真机手势体验。
+- **设备验收**：`scripts/smoke.py` 使用持久 UIAutomator 连接在本地复用的 `mina_api34` 上操作已签名 APK，以可见控件、棋盘状态、进程和日志为准；不在 CI 里反复下载模拟器镜像。具体命令见 [README](../README.md)。模拟器不能覆盖厂商安装授权和真机手势体验。
 
 ## 8. 维护页
 
