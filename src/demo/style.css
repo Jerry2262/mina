@@ -1,8 +1,6 @@
-/* mina v1 界面样式：普通 CSS 类，集中在一处便于阅读和修改 */
+/* 2048 演示样式：只服务于演示页，随演示模块一起移除 */
 
-body { margin: 0; }
-
-.app-root {
+.demo-root {
   min-height: 100vh;
   background-color: #faf8ef;
   color: #776e65;
@@ -17,70 +15,17 @@ body { margin: 0; }
   -webkit-user-select: none;
 }
 
-.brand-title {
-  font-size: 44px;
-  margin: 8px 0 4px 0;
-  color: #776e65;
-  letter-spacing: 2px;
+.demo-root.demo-hidden {
+  display: none;
 }
 
-.brand-subtitle {
-  margin: 0 0 28px 0;
-  font-size: 15px;
-  color: #9c8f83;
-}
-
-.content-width {
+.demo-root .demo-content-width {
   width: 100%;
   max-width: 420px;
   box-sizing: border-box;
 }
 
-.home-card {
-  background-color: #ffffff;
-  border-radius: 14px;
-  padding: 18px 20px;
-  box-shadow: 0 2px 8px rgba(119, 110, 101, 0.1);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  cursor: pointer;
-}
-
-.home-card:active {
-  background-color: #f5efe6;
-}
-
-.maintenance-link {
-  margin-top: 18px;
-  min-height: 48px;
-  color: #766357;
-  background: transparent;
-  border: 1px solid #d9cebf;
-  border-radius: 14px;
-  font-size: 16px;
-}
-
-.maintenance-link:active { background: #eee4da; }
-
-.home-card-title {
-  font-size: 22px;
-  font-weight: bold;
-  color: #776e65;
-}
-
-.home-card-subtitle {
-  font-size: 13px;
-  color: #a39486;
-  margin-top: 4px;
-}
-
-.home-card-arrow {
-  font-size: 26px;
-  color: #bbada0;
-}
-
-.top-bar {
+.demo-root .top-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -88,12 +33,12 @@ body { margin: 0; }
   gap: 8px;
 }
 
-.score-row {
+.demo-root .score-row {
   display: flex;
   gap: 8px;
 }
 
-.score-box {
+.demo-root .score-box {
   background-color: #bbada0;
   color: #ffffff;
   border-radius: 8px;
@@ -102,30 +47,30 @@ body { margin: 0; }
   text-align: center;
 }
 
-.score-label {
+.demo-root .score-label {
   font-size: 11px;
   color: #eee4da;
 }
 
-.score-value {
+.demo-root .score-value {
   font-size: 20px;
   font-weight: bold;
 }
 
-.title-row {
+.demo-root .title-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   margin-bottom: 14px;
 }
 
-.game-title {
+.demo-root .game-title {
   margin: 0;
   font-size: 36px;
   color: #776e65;
 }
 
-.btn {
+.demo-root .btn {
   border: none;
   border-radius: 8px;
   padding: 10px 16px;
@@ -135,19 +80,19 @@ body { margin: 0; }
   cursor: pointer;
 }
 
-.btn:active {
+.demo-root .btn:active {
   opacity: 0.85;
 }
 
-.btn-muted {
+.demo-root .btn-muted {
   background-color: #bbada0;
 }
 
-.btn-primary {
+.demo-root .btn-primary {
   background-color: #8f7a66;
 }
 
-.game-over-banner {
+.demo-root .game-over-banner {
   background-color: #f6c4a8;
   color: #6e3520;
   border-radius: 10px;
@@ -157,7 +102,7 @@ body { margin: 0; }
   text-align: center;
 }
 
-.board {
+.demo-root .board {
   max-width: 420px;
   aspect-ratio: 1 / 1;
   background-color: #bbada0;
@@ -171,7 +116,7 @@ body { margin: 0; }
   touch-action: none;
 }
 
-.tile {
+.demo-root .tile {
   border-radius: 8px;
   display: flex;
   align-items: center;
@@ -180,75 +125,75 @@ body { margin: 0; }
   font-size: 32px;
 }
 
-.tile-small-font {
+.demo-root .tile-small-font {
   font-size: 27px;
 }
 
-.tile-tiny-font {
+.demo-root .tile-tiny-font {
   font-size: 22px;
 }
 
-.tile-empty {
+.demo-root .tile-empty {
   background-color: #cdc1b4;
   color: #776e65;
 }
 
-.tile-2 {
+.demo-root .tile-2 {
   background-color: #eee4da;
   color: #776e65;
 }
 
-.tile-4 {
+.demo-root .tile-4 {
   background-color: #ede0c8;
   color: #776e65;
 }
 
-.tile-8 {
+.demo-root .tile-8 {
   background-color: #f2b179;
   color: #f9f6f2;
 }
 
-.tile-16 {
+.demo-root .tile-16 {
   background-color: #f59563;
   color: #f9f6f2;
 }
 
-.tile-32 {
+.demo-root .tile-32 {
   background-color: #f67c5f;
   color: #f9f6f2;
 }
 
-.tile-64 {
+.demo-root .tile-64 {
   background-color: #f65e3b;
   color: #f9f6f2;
 }
 
-.tile-128 {
+.demo-root .tile-128 {
   background-color: #edcf72;
   color: #f9f6f2;
 }
 
-.tile-256 {
+.demo-root .tile-256 {
   background-color: #edcc61;
   color: #f9f6f2;
 }
 
-.tile-512 {
+.demo-root .tile-512 {
   background-color: #edc850;
   color: #f9f6f2;
 }
 
-.tile-1024 {
+.demo-root .tile-1024 {
   background-color: #edc53f;
   color: #f9f6f2;
 }
 
-.tile-super {
+.demo-root .tile-super {
   background-color: #edc22e;
   color: #f9f6f2;
 }
 
-.hint-text {
+.demo-root .hint-text {
   margin: 18px 0 0 0;
   font-size: 14px;
   color: #9c8f83;

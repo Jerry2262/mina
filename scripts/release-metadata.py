@@ -64,7 +64,7 @@ def run(*args):
 
 
 def verify(apk, name, code):
-    sdk = Path(os.environ.get("ANDROID_HOME", ROOT / ".android-sdk"))
+    sdk = Path(os.environ.get("ANDROID_HOME", ROOT / ".local/env/android-sdk"))
     tools = sdk / "build-tools/35.0.0"
     ndk = Path(os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT")
                or sdk / "ndk/30.0.16248370")

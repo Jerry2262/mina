@@ -1,4 +1,4 @@
-package com.jerry.mina
+package com.jerry.mina.update
 
 import android.app.Activity
 import android.app.AlertDialog
@@ -10,6 +10,9 @@ import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import com.jerry.mina.BuildConfig
+import com.jerry.mina.diagnostics.DiagnosticEvents
+import com.jerry.mina.diagnostics.Diagnostics
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -28,7 +31,7 @@ internal class Updates(private val activity: Activity) {
 
     fun check() {
         if (busy) return notice("正在处理更新，请稍候")
-        Diagnostics.record(activity, "update_check")
+        Diagnostics.record(activity, DiagnosticEvents.UPDATE_CHECK)
         notice("正在检查更新…")
         background(::latest) { update ->
             if (update.versionCode <= BuildConfig.VERSION_CODE) {
@@ -90,7 +93,7 @@ internal class Updates(private val activity: Activity) {
     }
 
     private fun ready(apk: File) {
-        Diagnostics.record(activity, "update_ready")
+        Diagnostics.record(activity, DiagnosticEvents.UPDATE_READY)
         // 即使下载期间切到后台，也只在用户明确点击后打开系统界面。
         val permitted = activity.packageManager.canRequestPackageInstalls()
         dialog = AlertDialog.Builder(activity)
@@ -153,7 +156,7 @@ internal class Updates(private val activity: Activity) {
     }
 
     private fun failed(message: String) {
-        Diagnostics.record(activity, "update_failed")
+        Diagnostics.record(activity, DiagnosticEvents.UPDATE_FAILED)
         notice(message)
     }
 

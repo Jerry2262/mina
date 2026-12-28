@@ -1,11 +1,11 @@
-//! 本地存档读写：原子写入 + 损坏容错回退。
-//! 纯 Rust 实现，不依赖安卓 API；目录由上层（src/platform）传入。
+//! 2048 演示的本地存档读写：原子写入 + 损坏容错回退。
+//! 文件名与 JSON 字段保持兼容，目录由调用方传入，不依赖安卓 API。
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::core::{is_valid_cell_value, GameState, Rng};
+use super::core::{is_valid_cell_value, GameState, Rng};
 
 const SAVE_FILE_NAME: &str = "mina_save_v1.json";
 const TMP_FILE_NAME: &str = "mina_save_v1.json.tmp";
@@ -86,6 +86,7 @@ pub fn load_or_new(dir: &Path, rng: &mut Rng) -> GameState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::demo::core::Direction;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -111,7 +112,7 @@ mod tests {
         let dir = TempDir::new();
         let mut rng = Rng::new(77);
         let mut s = GameState::new(0, &mut rng);
-        s.apply_move(crate::core::Direction::Left, &mut rng);
+        s.apply_move(Direction::Left, &mut rng);
         save(&dir.0, &s).unwrap();
 
         let mut rng2 = Rng::new(888);
@@ -183,10 +184,10 @@ mod tests {
         let mut rng = Rng::new(20261228);
         let mut live = GameState::new(0, &mut rng);
         let dirs = [
-            crate::core::Direction::Up,
-            crate::core::Direction::Right,
-            crate::core::Direction::Down,
-            crate::core::Direction::Left,
+            Direction::Up,
+            Direction::Right,
+            Direction::Down,
+            Direction::Left,
         ];
         for i in 0..80 {
             live.apply_move(dirs[i % 4], &mut rng);

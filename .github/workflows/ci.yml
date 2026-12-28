@@ -3,18 +3,16 @@ on:
   push:
     branches: ['**']
     paths-ignore:
+      - '*.md'
+      - '**/*.md'
       - 'docs/**'
-      - 'AGENTS.md'
-      - 'README.md'
       - 'LICENSE'
-      - 'server/**'
   pull_request:
     paths-ignore:
+      - '*.md'
+      - '**/*.md'
       - 'docs/**'
-      - 'AGENTS.md'
-      - 'README.md'
       - 'LICENSE'
-      - 'server/**'
   workflow_dispatch:
 
 permissions:

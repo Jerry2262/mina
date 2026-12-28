@@ -9,22 +9,18 @@
 /android/local.properties
 local.properties
 
-# Generated wry Kotlin sources (produced by Cargo build.rs into app/src/main/kotlin/dev/dioxus/main)
-# except our hand-maintained BuildConfig typealias needed by wry's Logger.kt
-/android/app/src/main/kotlin/dev/dioxus/main/*
-!/android/app/src/main/kotlin/dev/dioxus/main/BuildConfigTypeAlias.kt
-
-# Workspace-local tooling, caches & secrets (NEVER commit)
-.secrets/
-.android-sdk/
-.android-user/
-.cargo-home/
-.gradle-home/
-.tools/
-.android-avd/
-.android-sysroot/
-.rust-target-std/
-.emulator-artifacts/
+# Workspace-local tooling, caches, evidence & secrets (NEVER commit)
+.secrets
+.android-sdk
+.android-user
+.cargo-home
+.gradle-home
+.tools
+.android-avd
+.android-sysroot
+.rust-target-std
+.emulator-artifacts
+.local
 __pycache__/
 *.keystore
 *.jks

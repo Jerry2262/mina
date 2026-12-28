@@ -1,4 +1,4 @@
-package com.jerry.mina
+package com.jerry.mina.update
 
 import java.io.InputStream
 import java.io.InterruptedIOException

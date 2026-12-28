@@ -30,7 +30,18 @@ for ((key, expected) in mapOf("versionName" to minaVersion, "versionCode" to min
     require(supplied == null || supplied == expected) { "$key 必须与 Cargo.toml 一致：$expected" }
 }
 
-// 保留 Cargo 自己的增量检查：wry 的 build.rs 还负责跟踪并补齐被清理的 Kotlin 源文件。
+// 默认带演示；-Pdemo=false 让宿主脱离演示独立构建（传给 Cargo 的 --no-default-features）。
+val demo = when (project.findProperty("demo")?.toString()) {
+    null, "true" -> true
+    "false" -> false
+    else -> throw GradleException("Gradle 属性 demo 只能是 true 或 false")
+}
+
+// wry 的 build.rs 把 Kotlin 生成到这里；该目录受 .gitignore 忽略（/android/app/build/）。
+val wryKotlinDir = layout.buildDirectory.dir("generated/wry/kotlin")
+
+// Cargo 自己做增量检查；wry 的 build.rs 为每个生成的 Kotlin 发出 rerun-if-changed，
+// 因此 Gradle clean 删除 build/ 后，下次构建会重新生成，输出目录必须先存在。
 val buildRust = tasks.register("buildRust") {
     doLast {
         val ndkDir = System.getenv("ANDROID_NDK_HOME")?.let { File(it) }
@@ -51,7 +62,7 @@ val buildRust = tasks.register("buildRust") {
         }
 
         // wry 的 build.rs 会把 WryActivity 等 Kotlin 源文件写到该目录
-        val kotlinOutDir = File(projectDir, "src/main/kotlin/dev/dioxus/main")
+        val kotlinOutDir = wryKotlinDir.get().asFile
         kotlinOutDir.mkdirs()
 
         val cargoBin = System.getenv("CARGO_HOME")?.let { File(it, "bin/cargo").takeIf { f -> f.exists() }?.absolutePath }
@@ -60,8 +71,12 @@ val buildRust = tasks.register("buildRust") {
                 if (homeCargo.exists()) homeCargo.absolutePath else "cargo"
             }
 
-        println("mina buildRust: cross-compiling libmain.so (arm64-v8a)")
-        val pb = ProcessBuilder(cargoBin, "build", "--locked", "--release", "--lib", "--target", "aarch64-linux-android")
+        println("mina buildRust: cross-compiling libmain.so (arm64-v8a, demo=$demo)")
+        val cargoArgs = buildList {
+            addAll(listOf("build", "--locked", "--release", "--lib", "--target", "aarch64-linux-android"))
+            if (!demo) add("--no-default-features")
+        }
+        val pb = ProcessBuilder(listOf(cargoBin) + cargoArgs)
         pb.directory(repoRoot)
         pb.redirectErrorStream(true)
 
@@ -135,7 +150,7 @@ android {
 
     sourceSets {
         named("main") {
-            java.srcDirs("src/main/kotlin")
+            java.srcDirs("src/main/kotlin", wryKotlinDir.get().asFile.absolutePath)
             jniLibs.srcDirs(layout.buildDirectory.dir("rust-jnilibs").get().asFile.absolutePath)
         }
     }

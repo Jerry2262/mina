@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Dioxus 的本机渲染通道，以及用户主动发起的检查更新和诊断发送。 -->
+    <!-- Dioxus 的本机渲染通道，以及用户主动发起的检查更新。 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 

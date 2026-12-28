@@ -1,5 +1,5 @@
-//! 2048 纯规则与状态机。
-//! 不依赖任何 UI 框架或安卓运行时，可在 PC 上直接 `cargo test`。
+//! 2048 演示的纯规则与状态机。
+//! 不依赖界面、平台或文件 IO，可在 PC 上直接 `cargo test`；随 `demo` feature 一起移除。
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -153,7 +153,12 @@ impl GameState {
         let mut gained: u64 = 0;
         for line in 0..4 {
             let idxs = line_indices(dir, line);
-            let input = [self.board[idxs[0]], self.board[idxs[1]], self.board[idxs[2]], self.board[idxs[3]]];
+            let input = [
+                self.board[idxs[0]],
+                self.board[idxs[1]],
+                self.board[idxs[2]],
+                self.board[idxs[3]],
+            ];
             let (out, score_gained) = slide_line(input);
             gained += score_gained;
             next_board[idxs[0]] = out[0];
@@ -337,14 +342,11 @@ mod tests {
     fn valid_move_spawns_exactly_one_new_tile() {
         let mut rng = Rng::new(1234);
         let mut board = [0u32; 16];
-        // 4 个互不相同的数字放在第一行，避免合并
+        // 第一行 4 个互不相同的数字避免合并；第二行仅末尾 1 个数字以产生位移。
         board[0] = 2;
         board[1] = 4;
         board[2] = 8;
         board[3] = 16;
-        board[4] = 32; // 第二行单独一个 -> 向左滑动时会移动到第 2 行开头（已经在开头所以只上移/左移会变化吗？board[4]=32 左移不动）
-        // 改放到 board[7] 让它左移产生位移
-        board[4] = 0;
         board[7] = 32;
         let mut s = GameState::from_board(board, 0, 0);
         let before_nonzero = 5;

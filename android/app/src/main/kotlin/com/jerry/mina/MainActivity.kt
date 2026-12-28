@@ -1,8 +1,11 @@
 package com.jerry.mina
 
+import android.app.AlertDialog
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.OnBackPressedCallback
+import com.jerry.mina.diagnostics.DiagnosticEvents
+import com.jerry.mina.diagnostics.Diagnostics
 import dev.dioxus.main.WryActivity
 
 class MainActivity : WryActivity() {
@@ -11,7 +14,7 @@ class MainActivity : WryActivity() {
         Diagnostics.install(this)
         nativeInit(filesDir.absolutePath, noBackupFilesDir.absolutePath)
         super.onCreate(savedInstanceState)
-        Diagnostics.remind(this)
+        if (!isFinishing && !isDestroyed && Diagnostics.takePendingReminder()) showCrashReminder()
 
         onBackPressedDispatcher.addCallback(
             this,
@@ -27,12 +30,24 @@ class MainActivity : WryActivity() {
         )
     }
 
+    private fun showCrashReminder() {
+        if (isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setTitle("上次运行异常退出")
+            .setMessage("诊断记录只保存在本机。打开「更新与诊断」可以手动导出。")
+            .setPositiveButton("打开诊断页") { _, _ ->
+                startActivity(Intent(this, MaintenanceActivity::class.java))
+            }
+            .setNegativeButton("暂不处理", null)
+            .show()
+    }
+
     // 由 Rust UI 线程通过 JNI 调用，不让 Android Activity 的生命周期依赖 WebView。
     private fun onMinaEvent(event: String) {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
             Diagnostics.record(this, event)
-            if (event == "maintenance_open") {
+            if (event == DiagnosticEvents.MAINTENANCE_OPEN) {
                 startActivity(Intent(this, MaintenanceActivity::class.java))
             }
         }

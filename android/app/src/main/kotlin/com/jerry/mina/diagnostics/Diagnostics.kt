@@ -1,24 +1,21 @@
-package com.jerry.mina
+package com.jerry.mina.diagnostics
 
 import android.app.Activity
 import android.app.ActivityManager
-import android.app.AlertDialog
 import android.app.ApplicationExitInfo
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.util.AtomicFile
+import com.jerry.mina.BuildConfig
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 
-/** Local breadcrumbs only. Exception text, paths, logcat and app data never enter the report. */
+/** 本地诊断只记录白名单事件；异常文本、路径、logcat 和应用数据绝不进入导出快照。 */
 internal object Diagnostics {
     private const val LIMIT = 64
-    private val allowed = setOf(
-        "start", "game_open", "save_failed", "maintenance_open",
-        "update_check", "update_ready", "update_failed",
-        "rust_panic", "jvm_crash", "native_crash", "anr",
-    )
     private var installed = false
     private var pendingReminder = false
 
@@ -47,8 +44,8 @@ internal object Diagnostics {
             starts.writeText(now.toString())
             val marker = listOf(rust, jvm).firstOrNull { it.exists() && it.lastModified() >= lastStart }
             val crash = when (marker) {
-                rust -> "rust_panic"
-                jvm -> "jvm_crash"
+                rust -> DiagnosticEvents.RUST_PANIC
+                jvm -> DiagnosticEvents.JVM_CRASH
                 else -> if (lastStart > 0) previousExit(activity, lastStart) else null
             }
             rust.delete()
@@ -58,7 +55,7 @@ internal object Diagnostics {
                 record(activity, crash)
             }
         }
-        record(activity, "start")
+        record(activity, DiagnosticEvents.START)
     }
 
     private fun previousExit(activity: Activity, since: Long): String? {
@@ -68,22 +65,18 @@ internal object Diagnostics {
             .firstOrNull { it.processName == activity.applicationInfo.processName } ?: return null
         if (last.timestamp < since) return null
         return when (last.reason) {
-            ApplicationExitInfo.REASON_CRASH -> "jvm_crash"
-            ApplicationExitInfo.REASON_CRASH_NATIVE -> "native_crash"
-            ApplicationExitInfo.REASON_ANR -> "anr"
+            ApplicationExitInfo.REASON_CRASH -> DiagnosticEvents.JVM_CRASH
+            ApplicationExitInfo.REASON_CRASH_NATIVE -> DiagnosticEvents.NATIVE_CRASH
+            ApplicationExitInfo.REASON_ANR -> DiagnosticEvents.ANR
             else -> null // force-stop, low memory and normal shutdown are not crash reports
         }
     }
 
-    fun remind(activity: Activity) {
-        if (!pendingReminder || activity.isFinishing || activity.isDestroyed) return
+    @Synchronized
+    fun takePendingReminder(): Boolean {
+        val pending = pendingReminder
         pendingReminder = false
-        AlertDialog.Builder(activity)
-            .setTitle("上次运行异常退出")
-            .setMessage("诊断记录只保存在本机。可以预览后决定是否发送。")
-            .setPositiveButton("预览诊断") { _, _ -> Reports.preview(activity) }
-            .setNegativeButton("暂不处理", null)
-            .show()
+        return pending
     }
 
     private fun journal(context: Context) = AtomicFile(File(context.noBackupFilesDir, "events.json"))
@@ -100,14 +93,14 @@ internal object Diagnostics {
             val event = item.optString("event")
             val at = item.optLong("at")
             val code = item.optInt("code")
-            if (event in allowed && at > 0 && code > 0) events.put(entry(at, code, event))
+            if (event in DiagnosticEvents.allowed && at > 0 && code > 0) events.put(entry(at, code, event))
         }
         return events
     }
 
     @Synchronized
     fun record(context: Context, event: String) {
-        if (event !in allowed) return
+        if (event !in DiagnosticEvents.allowed) return
         // A full disk or interrupted write must not prevent the app from starting.
         runCatching {
             val events = recent(context, LIMIT - 1)
@@ -130,4 +123,11 @@ internal object Diagnostics {
         .put("androidApi", Build.VERSION.SDK_INT)
         .put("events", recent(context, LIMIT))
         .toString(2)
+
+    /** 把本机快照写入用户经系统文件选择器指定的目标，不经过网络。 */
+    fun export(context: Context, uri: Uri) {
+        val bytes = snapshot(context).toByteArray(Charsets.UTF_8)
+        val output = context.contentResolver.openOutputStream(uri) ?: throw IOException("无法打开目标文件")
+        output.use { it.write(bytes) }
+    }
 }

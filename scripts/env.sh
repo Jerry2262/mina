@@ -1,18 +1,33 @@
-# 本地构建环境变量：所有缓存与 SDK 路径均指向当前仓库目录内（配合 source 使用）
+# 本机构建与设备环境：工具链、AVD、缓存、证据都在仓库被忽略的 .local/ 下。
 # 用法：source scripts/env.sh
 
 _minadir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+_minaenv="${_minadir}/.local/env"
 
-export ANDROID_HOME="${_minadir}/.android-sdk"
+export ANDROID_HOME="${_minaenv}/android-sdk"
 export ANDROID_SDK_ROOT="${ANDROID_HOME}"
 export ANDROID_NDK_ROOT="${ANDROID_HOME}/ndk/30.0.16248370"
 export ANDROID_NDK_HOME="${ANDROID_NDK_ROOT}"
-export ANDROID_USER_HOME="${_minadir}/.android-user"
-export ANDROID_AVD_HOME="${_minadir}/.android-avd"
-export UV_CACHE_DIR="${_minadir}/.tools/uv-cache"
-export CARGO_HOME="${_minadir}/.cargo-home"
-export GRADLE_USER_HOME="${_minadir}/.gradle-home"
+export ANDROID_USER_HOME="${_minaenv}/android-user"
+export ANDROID_AVD_HOME="${_minaenv}/android-avd"
+export UV_CACHE_DIR="${_minaenv}/uv-cache"
+export CARGO_HOME="${_minaenv}/cargo-home"
+export GRADLE_USER_HOME="${_minaenv}/gradle-home"
+export MINA_ARTIFACTS="${_minadir}/.local/artifacts"
 export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-17-openjdk-amd64}"
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+
+# 自动化与人工操作使用独立 AVD 和端口；可用环境变量覆盖，但两者必须互不相同。
+export MINA_AVD="${MINA_AVD:-mina_api34}"
+export ANDROID_SERIAL="${ANDROID_SERIAL:-emulator-5554}"
+export MINA_MANUAL_AVD="${MINA_MANUAL_AVD:-mina_manual}"
+export MINA_MANUAL_SERIAL="${MINA_MANUAL_SERIAL:-emulator-5556}"
+
+mina_require_avd_isolation() {
+    if [[ $MINA_AVD == "$MINA_MANUAL_AVD" || $ANDROID_SERIAL == "$MINA_MANUAL_SERIAL" ]]; then
+        echo "人工 AVD/序列号必须与自动化隔离：自动=$MINA_AVD/$ANDROID_SERIAL，人工=$MINA_MANUAL_AVD/$MINA_MANUAL_SERIAL" >&2
+        return 1
+    fi
+}
 
 export PATH="${HOME}/.cargo/bin:${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/emulator:${ANDROID_HOME}/cmdline-tools/latest/bin:${PATH}"

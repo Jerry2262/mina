@@ -1,4 +1,4 @@
-package com.jerry.mina
+package com.jerry.mina.update
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

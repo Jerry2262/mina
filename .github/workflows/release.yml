@@ -44,7 +44,7 @@ jobs:
             "keyAlias=${KS_ALIAS:?}" "keyPassword=${KEY_PASS:?}" > android/keystore.properties
       - name: Test and sign the release build once
         run: android/gradlew -p android testReleaseUnitTest assembleRelease --console=plain --no-daemon
-      - name: Remove signing inputs before device tests
+      - name: Remove signing inputs after build
         if: always()
         run: |
           rm -f -- "${GITHUB_WORKSPACE:?}/android/keystore.properties" "${RUNNER_TEMP:?}/mina-release.keystore"
@@ -52,7 +52,7 @@ jobs:
         run: |
           apk=$(python3 scripts/release-metadata.py package \
             android/app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/release-artifacts")
-          bash scripts/verify-apk.sh "$apk"
+          python3 scripts/release-metadata.py verify "$apk"
           echo "APK=$apk" >> "$GITHUB_ENV"
       - name: Publish verified APK, checksums and update manifest
         env:
