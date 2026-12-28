@@ -17,9 +17,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/android
       - run: cargo check --locked
-      - run: android/gradlew -p android assembleDebug --console=plain
+      - run: android/gradlew -p android assembleDebug --no-daemon --console=plain
