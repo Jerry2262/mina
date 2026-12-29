@@ -1,15 +1,20 @@
-//! 聊天 JNI 适配：注册 Kotlin `ChatBridge`、调用设置/传输方法、接收异步结果并入队。
+//! 聊天 JNI 适配：注册 Kotlin `ChatBridge`、调用设置/传输方法、接收流式数据与异步结果并入队。
 //! 只传 JSON 与尝试编号；JNI 失败/异常映射为固定状态或错误，不记录正文。
 //!
 //! 与 Kotlin 侧一致的契约（包 `com.jerry.mina.chat`）：
 //! - `MainActivity.nativeRegisterChatBridge(bridge: ChatBridge)`：Rust 保存全局引用。
-//! - `ChatBridge.settingsSummary(): String`：摘要 JSON `{state, baseUrl, model, hasKey}`
-//!   （`state` 为 `ok`/`missing`/`unreadable`，后两者只含 `state`）。
-//! - `ChatBridge.saveSettings(requestJson: String): String`：请求 `{baseUrl, model, apiKey?}`，
-//!   响应 `{ok:true, summary}` 或 `{ok:false, error:"invalid"|"key_required"|"storage"}`。
+//! - `ChatBridge.settingsSummary(): String`：摘要 JSON
+//!   `{state, baseUrl, model, hasKey, streamEnabled}`（`state` 为 `ok`/`missing`/`unreadable`，
+//!   后两者只含 `state`；`streamEnabled` 缺省按开启处理）。
+//! - `ChatBridge.saveSettings(requestJson: String): String`：请求
+//!   `{baseUrl, model, apiKey?, streamEnabled?}`，响应 `{ok:true, summary}` 或
+//!   `{ok:false, error:"invalid"|"key_required"|"storage"}`。
 //! - `ChatBridge.send(attemptId: Long, endpointUrl: String, requestBody: String): Unit`：
-//!   异步发起，之后恰好一次回调；回调 JSON 为 `{ok:true, body}` 或 `{ok:false, error}`。
-//! - Rust 导出 `ChatBridge.nativeOnResult(attemptId: Long, resultJson: String)`：只快速入队。
+//!   异步发起，之后恰好一次终态回调；完整 JSON 为 `{ok:true, body}`，SSE 为 `{ok:true}`，
+//!   失败为 `{ok:false, error}`。SSE 的每个 data 负载（含 `[DONE]`）先经
+//!   `nativeOnStreamData(attemptId, data)` 转发；终态后不再转发数据。
+//! - Rust 导出 `ChatBridge.nativeOnStreamData(attemptId: Long, data: String)` 与
+//!   `ChatBridge.nativeOnResult(attemptId: Long, resultJson: String)`：只快速入队。
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
@@ -84,6 +89,37 @@ pub extern "system" fn Java_com_jerry_mina_chat_ChatBridge_nativeOnResult(
             }
         };
         super::enqueue_result(attempt_id as u64, json);
+    }));
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+}
+
+/// ChatBridge.nativeOnStreamData(attemptId: Long, data: String)
+/// 只复制字符串并入队；跨 FFI 捕获 panic，不阻塞、不回调 Kotlin、不碰界面、不记录正文。
+#[no_mangle]
+pub extern "system" fn Java_com_jerry_mina_chat_ChatBridge_nativeOnStreamData(
+    mut env: JNIEnv,
+    _this: JObject,
+    attempt_id: jlong,
+    data: JString,
+) {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if attempt_id <= 0 {
+            return;
+        }
+        let data: String = match env.get_string(&data) {
+            Ok(text) => text.into(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                super::enqueue_result(
+                    attempt_id as u64,
+                    r#"{"ok":false,"error":"internal"}"#.to_string(),
+                );
+                return;
+            }
+        };
+        super::enqueue_stream_data(attempt_id as u64, data);
     }));
     if result.is_err() {
         let _ = env.exception_clear();
