@@ -44,6 +44,16 @@ runs:
           target
           android/app/build/generated/wry/kotlin
         key: mina-target-v3-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'android/app/build.gradle.kts') }}
+        restore-keys: mina-target-v3-${{ runner.os }}-${{ steps.rust.outputs.version }}-
+    - name: Restore Rust build output and generated wry Kotlin for release builds (read-only)
+      if: github.ref_type == 'tag'
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          target
+          android/app/build/generated/wry/kotlin
+        key: mina-target-v3-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'android/app/build.gradle.kts') }}
+        restore-keys: mina-target-v3-${{ runner.os }}-${{ steps.rust.outputs.version }}-
     - name: Verify required SDK packages
       shell: bash
       run: |
