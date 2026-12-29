@@ -13,6 +13,7 @@ internal data class ChatSettings(
     val model: String,
     val apiKey: String,
     val source: String,
+    val rolePrompt: String = "",
 )
 
 /**
@@ -53,7 +54,23 @@ internal class ChatSettingsStore(
                 current == null || sourceChanged -> return failure("key_required")
                 else -> current.apiKey
             }
-            val settings = ChatSettings(request.baseUrl.canonical, request.model, key, request.baseUrl.source)
+            val rolePrompt = when (val update = request.rolePrompt) {
+                RolePromptUpdate.Omitted -> current?.rolePrompt ?: ""
+                RolePromptUpdate.Clear -> ""
+                RolePromptUpdate.Invalid -> return failure("invalid")
+                is RolePromptUpdate.Value -> when (val normalized = ChatRules.normalizeRolePrompt(update.value)) {
+                    is ChatRules.RolePromptResult.Valid -> normalized.value
+                    ChatRules.RolePromptResult.TooLong -> return failure("role_too_long")
+                    ChatRules.RolePromptResult.Invalid -> return failure("role_invalid")
+                }
+            }
+            val settings = ChatSettings(
+                request.baseUrl.canonical,
+                request.model,
+                key,
+                request.baseUrl.source,
+                rolePrompt,
+            )
             val plaintext = encodeSettings(settings)
             writer(file, seal(plaintext, requireExistingKey = current != null))
             JSONObject()
@@ -104,6 +121,7 @@ internal class ChatSettingsStore(
         .put("base_url", settings.baseUrl)
         .put("model", settings.model)
         .put("api_key", settings.apiKey)
+        .put("role_prompt", settings.rolePrompt)
         .toString()
         .toByteArray(Charsets.UTF_8)
 
@@ -115,7 +133,13 @@ internal class ChatSettingsStore(
             val base = ChatRules.parseBaseUrl(json.opt("base_url") as? String ?: return null) ?: return null
             val model = ChatRules.normalizeModel(json.opt("model") as? String ?: return null) ?: return null
             val apiKey = ChatRules.normalizeApiKey(json.opt("api_key") as? String ?: return null) ?: return null
-            ChatSettings(base.canonical, model, apiKey, base.source)
+            val rolePrompt = (json.opt("role_prompt") as? String)?.let {
+                when (val normalized = ChatRules.normalizeRolePrompt(it)) {
+                    is ChatRules.RolePromptResult.Valid -> normalized.value
+                    else -> ""
+                }
+            } ?: ""
+            ChatSettings(base.canonical, model, apiKey, base.source, rolePrompt)
         } catch (_: Exception) {
             null
         }
@@ -126,6 +150,7 @@ internal class ChatSettingsStore(
         .put("baseUrl", settings.baseUrl)
         .put("model", settings.model)
         .put("hasKey", settings.apiKey.isNotEmpty())
+        .put("rolePrompt", settings.rolePrompt)
 
     private fun parseSaveRequest(requestJson: String): SaveRequest? {
         return try {
@@ -137,15 +162,35 @@ internal class ChatSettingsStore(
                 else -> json.opt("apiKey") as? String ?: return null
             }
             val apiKey = if (rawKey == null || rawKey.isBlank()) null else ChatRules.normalizeApiKey(rawKey) ?: return null
-            SaveRequest(base, model, apiKey)
+            val rolePrompt = parseRolePromptUpdate(json)
+            SaveRequest(base, model, apiKey, rolePrompt)
         } catch (_: Exception) {
             null
         }
     }
 
+    private fun parseRolePromptUpdate(json: JSONObject): RolePromptUpdate {
+        if (!json.has("rolePrompt")) return RolePromptUpdate.Omitted
+        if (json.isNull("rolePrompt")) return RolePromptUpdate.Clear
+        val value = json.opt("rolePrompt") as? String ?: return RolePromptUpdate.Invalid
+        return if (value.isEmpty()) RolePromptUpdate.Clear else RolePromptUpdate.Value(value)
+    }
+
     private fun failure(code: String): String = "{\"ok\":false,\"error\":\"$code\"}"
 
-    private data class SaveRequest(val baseUrl: ChatRules.BaseUrl, val model: String, val apiKey: String?)
+    private sealed interface RolePromptUpdate {
+        data object Omitted : RolePromptUpdate
+        data object Clear : RolePromptUpdate
+        data object Invalid : RolePromptUpdate
+        data class Value(val value: String) : RolePromptUpdate
+    }
+
+    private data class SaveRequest(
+        val baseUrl: ChatRules.BaseUrl,
+        val model: String,
+        val apiKey: String?,
+        val rolePrompt: RolePromptUpdate,
+    )
 
     private sealed interface State {
         data object Missing : State

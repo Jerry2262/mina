@@ -12,6 +12,7 @@ internal object ChatRules {
     const val MAX_BASE_URL_LENGTH = 2048
     const val MAX_MODEL_LENGTH = 200
     const val MAX_API_KEY_LENGTH = 4096
+    const val MAX_ROLE_CHARS = 2000
     const val ENDPOINT_SUFFIX = "/chat/completions"
 
     data class BaseUrl(val canonical: String, val source: String)
@@ -50,6 +51,40 @@ internal object ChatRules {
         if (value.any { Character.isISOControl(it) }) return null
         return value
     }
+
+    sealed interface RolePromptResult {
+        data class Valid(val value: String) : RolePromptResult
+        data object TooLong : RolePromptResult
+        data object Invalid : RolePromptResult
+    }
+
+    /**
+     * 角色校验顺序：裁剪首尾空白 → 全空白清空 → 2000 个 Unicode 标量上限 → 控制字符。
+     * 允许 LF/CR/制表符；长度错误优先于控制字符错误；不静默截断。
+     */
+    fun normalizeRolePrompt(raw: String): RolePromptResult {
+        val value = raw.trim { isRoleTrimWhitespace(it) }
+        if (value.isEmpty()) return RolePromptResult.Valid("")
+        if (value.codePointCount(0, value.length) > MAX_ROLE_CHARS) return RolePromptResult.TooLong
+        if (value.any { Character.isISOControl(it) && it != '\n' && it != '\r' && it != '\t' }) {
+            return RolePromptResult.Invalid
+        }
+        return RolePromptResult.Valid(value)
+    }
+
+    /** 与 Rust `str::trim()` 的 Unicode White_Space 集合对齐。 */
+    private fun isRoleTrimWhitespace(c: Char): Boolean =
+        c == ' ' ||
+            c in '\t'..'\r' ||
+            c == '\u0085' ||
+            c == '\u00A0' ||
+            c == '\u1680' ||
+            c in '\u2000'..'\u200A' ||
+            c == '\u2028' ||
+            c == '\u2029' ||
+            c == '\u202F' ||
+            c == '\u205F' ||
+            c == '\u3000'
 
     private data class ParsedHttps(val canonical: String, val source: String, val path: String)
 
