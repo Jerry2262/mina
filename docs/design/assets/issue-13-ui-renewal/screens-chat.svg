@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="920" viewBox="0 0 1200 920" font-family="'Noto Sans CJK SC', 'Noto Sans SC', sans-serif">
+  <defs>
+    <filter id="phone-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#3E352D" flood-opacity="0.10"/>
+    </filter>
+    <filter id="menu-shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#3E352D" flood-opacity="0.16"/>
+    </filter>
+    <g id="status-bar">
+      <text x="16" y="16" font-size="11" font-weight="500" fill="#6E6257">9:41</text>
+      <rect x="310" y="9" width="3" height="6" rx="1" fill="#6E6257"/>
+      <rect x="315" y="7" width="3" height="8" rx="1" fill="#6E6257"/>
+      <rect x="320" y="5" width="3" height="10" rx="1" fill="#6E6257"/>
+      <rect x="331" y="5" width="19" height="11" rx="3" fill="none" stroke="#6E6257" stroke-width="1.2"/>
+      <rect x="333" y="7" width="13" height="7" rx="1.5" fill="#6E6257"/>
+      <rect x="351" y="8.5" width="2" height="4" rx="1" fill="#6E6257"/>
+    </g>
+    <g id="wordmark">
+      <text x="16" y="61" font-size="22" font-weight="600" letter-spacing="0.3" fill="#3E352D">mina</text>
+    </g>
+    <g id="more-icon">
+      <circle cx="336" cy="43" r="2.2" fill="#3E352D"/>
+      <circle cx="336" cy="52" r="2.2" fill="#3E352D"/>
+      <circle cx="336" cy="61" r="2.2" fill="#3E352D"/>
+    </g>
+    <g id="nav-pill">
+      <rect x="126" y="766" width="108" height="4" rx="2" fill="#CDBFB0"/>
+    </g>
+    <g id="surface-bubble-outline">
+      <rect x="16" y="162" width="288" height="102" rx="18" fill="#FFFDF8" stroke="#D9CCBC" stroke-width="1"/>
+    </g>
+  </defs>
+
+  <rect width="1200" height="920" fill="#E7DFD3"/>
+  <text x="32" y="44" font-size="18" font-weight="600" fill="#3E352D">冷启动与主界面 · 方向 A「暖纸·克制」</text>
+  <text x="1168" y="44" font-size="13" fill="#6E6257" text-anchor="end">高保真示意 · 360 × 780 dp · 仅竖屏</text>
+
+  <!-- 1. Ready -->
+  <g transform="translate(32 64)">
+    <rect width="360" height="780" rx="24" fill="#FAF8EF" filter="url(#phone-shadow)"/>
+    <use href="#status-bar"/>
+    <use href="#wordmark"/>
+    <use href="#more-icon"/>
+
+    <rect x="136" y="100" width="208" height="50" rx="18" fill="#6B513C"/>
+    <text x="152" y="131" font-size="16" fill="#FFF9F2">今天有点累，想早点睡。</text>
+
+    <use href="#surface-bubble-outline"/>
+    <text x="32" y="193" font-size="16" fill="#3E352D">那就把今天收个尾吧。先喝点温水，</text>
+    <text x="32" y="219" font-size="16" fill="#3E352D">把明天最要紧的一件事写下来，</text>
+    <text x="32" y="245" font-size="16" fill="#3E352D">剩下的留给明天。</text>
+
+    <rect x="184" y="278" width="160" height="50" rx="18" fill="#6B513C"/>
+    <text x="200" y="309" font-size="16" fill="#FFF9F2">这样想轻松多了。</text>
+
+    <rect x="16" y="340" width="176" height="50" rx="18" fill="#FFFDF8" stroke="#D9CCBC" stroke-width="1"/>
+    <text x="32" y="371" font-size="16" fill="#3E352D">晚安，明天慢慢来。</text>
+
+    <line x1="0" y1="650" x2="360" y2="650" stroke="#D9CCBC" stroke-width="1"/>
+    <rect x="16" y="660" width="226" height="48" rx="14" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+    <text x="30" y="690" font-size="16" fill="#3E352D">晚安，明天见</text>
+    <rect x="250" y="660" width="94" height="48" rx="14" fill="#6B513C"/>
+    <text x="297" y="690" font-size="16" font-weight="600" fill="#FFF9F2" text-anchor="middle">发送</text>
+    <text x="16" y="728" font-size="13" fill="#6E6257">最多 2000 字</text>
+    <use href="#nav-pill"/>
+  </g>
+  <text x="212" y="876" font-size="15" font-weight="600" fill="#3E352D" text-anchor="middle">冷启动 · 已配置</text>
+  <text x="212" y="898" font-size="13" fill="#6E6257" text-anchor="middle">对话就是主界面：词标 + 更多菜单 + 对话 + 输入区</text>
+
+  <!-- 2. Unconfigured -->
+  <g transform="translate(420 64)">
+    <rect width="360" height="780" rx="24" fill="#FAF8EF" filter="url(#phone-shadow)"/>
+    <use href="#status-bar"/>
+    <use href="#wordmark"/>
+    <use href="#more-icon"/>
+
+    <text x="180" y="342" font-size="17" font-weight="600" fill="#3E352D" text-anchor="middle">尚未连接模型</text>
+    <text x="180" y="376" font-size="15" fill="#6E6257" text-anchor="middle">填写基础地址、模型名和 API Key</text>
+    <text x="180" y="398" font-size="15" fill="#6E6257" text-anchor="middle">后即可开始对话</text>
+    <rect x="104" y="436" width="152" height="48" rx="14" fill="#6B513C"/>
+    <text x="180" y="466" font-size="16" font-weight="600" fill="#FFF9F2" text-anchor="middle">去设置</text>
+    <use href="#nav-pill"/>
+  </g>
+  <text x="600" y="876" font-size="15" font-weight="600" fill="#3E352D" text-anchor="middle">冷启动 · 未配置</text>
+  <text x="600" y="898" font-size="13" fill="#6E6257" text-anchor="middle">配置引导直接放在对话主界面，不再先绕首页</text>
+
+  <!-- 3. Menu open -->
+  <g transform="translate(808 64)">
+    <rect width="360" height="780" rx="24" fill="#FAF8EF" filter="url(#phone-shadow)"/>
+    <use href="#status-bar"/>
+    <use href="#wordmark"/>
+    <circle cx="336" cy="52" r="22" fill="#EFE3D6"/>
+    <g transform="translate(0 0)">
+      <circle cx="336" cy="43" r="2.2" fill="#3D2E22"/>
+      <circle cx="336" cy="52" r="2.2" fill="#3D2E22"/>
+      <circle cx="336" cy="61" r="2.2" fill="#3D2E22"/>
+    </g>
+
+    <rect x="136" y="222" width="208" height="50" rx="18" fill="#6B513C"/>
+    <text x="152" y="253" font-size="16" fill="#FFF9F2">今天有点累，想早点睡。</text>
+    <rect x="16" y="284" width="288" height="76" rx="18" fill="#FFFDF8" stroke="#D9CCBC" stroke-width="1"/>
+    <text x="32" y="315" font-size="16" fill="#3E352D">那就把今天收个尾吧。先喝点温水，</text>
+    <text x="32" y="341" font-size="16" fill="#3E352D">剩下的留给明天。</text>
+
+    <g filter="url(#menu-shadow)">
+      <rect x="136" y="88" width="208" height="112" rx="12" fill="#FFFDF8" stroke="#D9CCBC" stroke-width="1"/>
+    </g>
+    <text x="152" y="126" font-size="16" font-weight="500" fill="#3E352D">设置</text>
+    <text x="152" y="182" font-size="16" font-weight="500" fill="#3E352D">更新与诊断</text>
+
+    <line x1="0" y1="650" x2="360" y2="650" stroke="#D9CCBC" stroke-width="1"/>
+    <rect x="16" y="660" width="226" height="48" rx="14" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+    <text x="30" y="690" font-size="16" fill="#6E6257">输入消息…</text>
+    <rect x="250" y="660" width="94" height="48" rx="14" fill="#E8DFD3"/>
+    <text x="297" y="690" font-size="16" font-weight="600" fill="#9A8C7E" text-anchor="middle">发送</text>
+    <text x="16" y="728" font-size="13" fill="#6E6257">最多 2000 字</text>
+    <use href="#nav-pill"/>
+  </g>
+  <text x="988" y="876" font-size="15" font-weight="600" fill="#3E352D" text-anchor="middle">顶栏「更多」菜单</text>
+  <text x="988" y="898" font-size="13" fill="#6E6257" text-anchor="middle">设置与更新诊断从单一菜单进入，不新增底部导航</text>
+</svg>

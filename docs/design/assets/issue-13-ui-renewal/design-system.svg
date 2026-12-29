@@ -1,0 +1,264 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1512" viewBox="0 0 1440 1512" font-family="'Noto Sans CJK SC', 'Noto Sans SC', sans-serif">
+  <defs>
+    <filter id="dialog-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="#3E352D" flood-opacity="0.14"/>
+    </filter>
+    <style>
+      .section-title { font-size: 17px; font-weight: 600; fill: #3E352D; }
+      .swatch-name { font-size: 13px; font-weight: 600; fill: #3E352D; }
+      .swatch-meta { font-size: 12px; fill: #6E6257; }
+      .note { font-size: 13px; fill: #6E6257; }
+      .label { font-size: 12px; fill: #6E6257; }
+      .sample { fill: #3E352D; }
+    </style>
+  </defs>
+
+  <rect width="1440" height="1512" fill="#E7DFD3"/>
+  <text x="32" y="46" font-size="22" font-weight="600" fill="#3E352D">mina · 设计系统</text>
+  <text x="32" y="70" font-size="13" fill="#6E6257">方向 A「暖纸·克制」· 语义 token 与组件基线 · 仅竖屏 · Android 8.0+</text>
+  <text x="1408" y="46" font-size="13" fill="#6E6257" text-anchor="end">正文对比度按 WCAG AA ≥ 4.5:1 核算；触控目标 ≥ 48dp</text>
+
+  <!-- 01 Colors -->
+  <rect x="32" y="88" width="1376" height="400" rx="20" fill="#FFFDF8" stroke="#E0D5C5"/>
+  <text x="60" y="124" class="section-title">01 · 色彩角色</text>
+  <text x="1380" y="124" font-size="13" fill="#6E6257" text-anchor="end">只使用角色，不直接使用色值；同类元素使用同一角色</text>
+
+  <!-- row 1 -->
+  <g transform="translate(60 140)">
+    <rect width="154" height="78" rx="12" fill="#FAF8EF" stroke="#D9CCBC"/>
+    <text x="0" y="100" class="swatch-name">paper</text>
+    <text x="0" y="118" class="swatch-meta">#FAF8EF · 背景</text>
+    <text x="0" y="134" class="swatch-meta">页面底色</text>
+  </g>
+  <g transform="translate(224 140)">
+    <rect width="154" height="78" rx="12" fill="#FFFDF8" stroke="#D9CCBC"/>
+    <text x="0" y="100" class="swatch-name">surface</text>
+    <text x="0" y="118" class="swatch-meta">#FFFDF8 · 表面</text>
+    <text x="0" y="134" class="swatch-meta">输入 / 助手气泡 / 菜单</text>
+  </g>
+  <g transform="translate(388 140)">
+    <rect width="154" height="78" rx="12" fill="#3E352D"/>
+    <text x="0" y="100" class="swatch-name">ink</text>
+    <text x="0" y="118" class="swatch-meta">#3E352D · 正文</text>
+    <text x="0" y="134" class="swatch-meta">11.27:1 on paper</text>
+  </g>
+  <g transform="translate(552 140)">
+    <rect width="154" height="78" rx="12" fill="#6E6257"/>
+    <text x="0" y="100" class="swatch-name">muted</text>
+    <text x="0" y="118" class="swatch-meta">#6E6257 · 次要</text>
+    <text x="0" y="134" class="swatch-meta">5.56:1 on paper</text>
+  </g>
+  <g transform="translate(716 140)">
+    <rect width="154" height="78" rx="12" fill="#6B513C"/>
+    <text x="0" y="100" class="swatch-name">primary</text>
+    <text x="0" y="118" class="swatch-meta">#6B513C · 主操作</text>
+    <text x="0" y="134" class="swatch-meta">7.0:1 with on-primary</text>
+  </g>
+  <g transform="translate(880 140)">
+    <rect width="154" height="78" rx="12" fill="#FFF9F2" stroke="#D9CCBC"/>
+    <text x="0" y="100" class="swatch-name">on-primary</text>
+    <text x="0" y="118" class="swatch-meta">#FFF9F2 · 主色上文字</text>
+    <text x="0" y="134" class="swatch-meta">用户气泡 / 主按钮</text>
+  </g>
+  <g transform="translate(1044 140)">
+    <rect width="154" height="78" rx="12" fill="#EFE3D6" stroke="#D9CCBC"/>
+    <text x="0" y="100" class="swatch-name">primary-container</text>
+    <text x="0" y="118" class="swatch-meta">#EFE3D6 · 弱强调</text>
+    <text x="0" y="134" class="swatch-meta">选中 / 已保存徽标</text>
+  </g>
+  <g transform="translate(1208 140)">
+    <rect width="154" height="78" rx="12" fill="#9E8A77"/>
+    <text x="0" y="100" class="swatch-name">outline-strong</text>
+    <text x="0" y="118" class="swatch-meta">#9E8A77 · 控件边界</text>
+    <text x="0" y="134" class="swatch-meta">3.11:1 on paper</text>
+  </g>
+
+  <!-- row 2 -->
+  <g transform="translate(60 296)">
+    <rect width="154" height="78" rx="12" fill="#D9CCBC"/>
+    <text x="0" y="100" class="swatch-name">outline</text>
+    <text x="0" y="118" class="swatch-meta">#D9CCBC · 装饰</text>
+    <text x="0" y="134" class="swatch-meta">分隔线 / 气泡描边</text>
+  </g>
+  <g transform="translate(224 296)">
+    <rect width="154" height="78" rx="12" fill="#9B3A2A"/>
+    <text x="0" y="100" class="swatch-name">error</text>
+    <text x="0" y="118" class="swatch-meta">#9B3A2A · 错误</text>
+    <text x="0" y="134" class="swatch-meta">6.51:1 on paper</text>
+  </g>
+  <g transform="translate(388 296)">
+    <rect width="154" height="78" rx="12" fill="#F9E5DF" stroke="#D9CCBC"/>
+    <text x="0" y="100" class="swatch-name">error-container</text>
+    <text x="0" y="118" class="swatch-meta">#F9E5DF · 错误底</text>
+    <text x="0" y="134" class="swatch-meta">error 文字 5.71:1</text>
+  </g>
+  <g transform="translate(552 296)">
+    <rect width="154" height="78" rx="12" fill="#3F6B4A"/>
+    <text x="0" y="100" class="swatch-name">success</text>
+    <text x="0" y="118" class="swatch-meta">#3F6B4A · 成功</text>
+    <text x="0" y="134" class="swatch-meta">5.27:1 on container</text>
+  </g>
+  <g transform="translate(716 296)">
+    <rect width="154" height="78" rx="12" fill="#E7F0E5" stroke="#D9CCBC"/>
+    <text x="0" y="100" class="swatch-name">success-container</text>
+    <text x="0" y="118" class="swatch-meta">#E7F0E5 · 成功底</text>
+    <text x="0" y="134" class="swatch-meta">导出成功等反馈</text>
+  </g>
+  <g transform="translate(880 296)">
+    <rect width="154" height="78" rx="12" fill="#8A5A1F"/>
+    <text x="0" y="100" class="swatch-name">warning</text>
+    <text x="0" y="118" class="swatch-meta">#8A5A1F · 警示</text>
+    <text x="0" y="134" class="swatch-meta">5.22:1 on container</text>
+  </g>
+  <g transform="translate(1044 296)">
+    <rect width="154" height="78" rx="12" fill="#FBF0DD" stroke="#D9CCBC"/>
+    <text x="0" y="100" class="swatch-name">warning-container</text>
+    <text x="0" y="118" class="swatch-meta">#FBF0DD · 警示底</text>
+    <text x="0" y="134" class="swatch-meta">提示 / 暂不可用说明</text>
+  </g>
+  <g transform="translate(1208 296)">
+    <rect width="154" height="78" rx="12" fill="#2A211A"/>
+    <text x="0" y="100" class="swatch-name">focus</text>
+    <text x="0" y="118" class="swatch-meta">#2A211A · 焦点</text>
+    <text x="0" y="134" class="swatch-meta">2dp 环 + 2dp offset</text>
+  </g>
+  <text x="60" y="462" class="note">禁用态：背景 #E8DFD3 / 文字 #9A8C7E；禁用仅表示当前不可用，不用颜色单独传达状态，必须同时禁用交互与读屏动作。深色模式本轮不交付；token 以角色命名，便于未来扩展。</text>
+
+  <!-- 02 Typography -->
+  <rect x="32" y="512" width="780" height="430" rx="20" fill="#FFFDF8" stroke="#E0D5C5"/>
+  <text x="60" y="548" class="section-title">02 · 字体层级</text>
+  <text x="784" y="548" font-size="13" fill="#6E6257" text-anchor="end">Android 系统无衬线 · 不引入网络 / 第三方字体</text>
+
+  <text x="60" y="594" class="label">Wordmark · 22 / 28 · 600</text>
+  <text x="330" y="598" class="sample" font-size="22" font-weight="600" letter-spacing="0.3">mina</text>
+  <text x="60" y="632" class="label">Page title · 20 / 28 · 600</text>
+  <text x="330" y="636" class="sample" font-size="20" font-weight="600">更新与诊断</text>
+  <text x="60" y="670" class="label">Section · 17 / 24 · 600</text>
+  <text x="330" y="674" class="sample" font-size="17" font-weight="600">运行日志</text>
+  <text x="60" y="708" class="label">Body · 16 / 26 · 400</text>
+  <text x="330" y="712" class="sample" font-size="16">今天有点累，想早点睡。</text>
+  <text x="60" y="746" class="label">Label · 14 / 20 · 600</text>
+  <text x="330" y="750" class="sample" font-size="14" font-weight="600">基础地址</text>
+  <text x="60" y="784" class="label">Helper · 13 / 20 · 400</text>
+  <text x="330" y="788" class="sample" font-size="13">应用会追加 /chat/completions，只支持 HTTPS</text>
+  <text x="60" y="822" class="label">Button · 16 / 24 · 600</text>
+  <text x="330" y="826" class="sample" font-size="16" font-weight="600">发送</text>
+  <text x="60" y="860" class="label">State · 15 / 24 · 400</text>
+  <text x="330" y="864" class="sample" font-size="15">正在等待回复…</text>
+  <text x="60" y="900" class="note">正文字号下限 16sp；辅助信息不低于 13sp。系统字体放大时使用可缩放单位，</text>
+  <text x="60" y="920" class="note">容器只设 min-height 并允许换行；不截断消息、标签或按钮文字。</text>
+
+  <!-- 03 Spacing & shape -->
+  <rect x="832" y="512" width="576" height="430" rx="20" fill="#FFFDF8" stroke="#E0D5C5"/>
+  <text x="860" y="548" class="section-title">03 · 间距、圆角与层级</text>
+  <text x="860" y="582" class="label">间距（dp）</text>
+  <g transform="translate(860 594)">
+    <rect x="0" y="0" width="16" height="12" rx="3" fill="#6B513C"/>
+    <text x="8" y="30" font-size="12" fill="#6E6257" text-anchor="middle">4</text>
+    <rect x="32" y="0" width="32" height="12" rx="3" fill="#6B513C"/>
+    <text x="48" y="30" font-size="12" fill="#6E6257" text-anchor="middle">8</text>
+    <rect x="80" y="0" width="48" height="12" rx="3" fill="#6B513C"/>
+    <text x="104" y="30" font-size="12" fill="#6E6257" text-anchor="middle">12</text>
+    <rect x="144" y="0" width="64" height="12" rx="3" fill="#6B513C"/>
+    <text x="176" y="30" font-size="12" fill="#6E6257" text-anchor="middle">16</text>
+    <rect x="224" y="0" width="96" height="12" rx="3" fill="#6B513C"/>
+    <text x="272" y="30" font-size="12" fill="#6E6257" text-anchor="middle">24</text>
+    <rect x="336" y="0" width="128" height="12" rx="3" fill="#6B513C"/>
+    <text x="400" y="30" font-size="12" fill="#6E6257" text-anchor="middle">32</text>
+    <text x="476" y="11" font-size="12" fill="#6E6257">dp</text>
+  </g>
+  <text x="860" y="654" class="note">屏幕边距 16dp（宽度 &lt; 360dp 时 12dp）；顶栏最小 56dp（字体放大可增高）；触控目标 ≥ 48dp。</text>
+  <text x="860" y="680" class="note">正文列最大宽 520dp；用户气泡最大宽 84%，mina 气泡最大宽 92%。</text>
+  <text x="860" y="706" class="note">消息间距 12dp；气泡圆角 18dp；输入 / 菜单 12–14dp；按钮 14dp。</text>
+  <text x="860" y="748" class="label">圆角示意</text>
+  <g transform="translate(860 760)">
+    <rect width="64" height="64" rx="8" fill="#EFE3D6" stroke="#9E8A77"/>
+    <text x="32" y="84" font-size="12" fill="#6E6257" text-anchor="middle">8</text>
+    <rect x="94" width="64" height="64" rx="12" fill="#EFE3D6" stroke="#9E8A77"/>
+    <text x="126" y="84" font-size="12" fill="#6E6257" text-anchor="middle">12</text>
+    <rect x="188" width="64" height="64" rx="16" fill="#EFE3D6" stroke="#9E8A77"/>
+    <text x="220" y="84" font-size="12" fill="#6E6257" text-anchor="middle">16</text>
+    <rect x="282" width="64" height="64" rx="24" fill="#EFE3D6" stroke="#9E8A77"/>
+    <text x="314" y="84" font-size="12" fill="#6E6257" text-anchor="middle">24</text>
+  </g>
+  <text x="860" y="884" class="note">默认无阴影；仅菜单与应用自有对话框使用轻微投影。</text>
+  <text x="860" y="906" class="note">动效仅保留系统按压反馈与淡入淡出，无持续动画。</text>
+
+  <!-- 04 Components -->
+  <rect x="32" y="966" width="900" height="520" rx="20" fill="#FFFDF8" stroke="#E0D5C5"/>
+  <text x="60" y="1002" class="section-title">04 · 组件与状态</text>
+  <text x="904" y="1002" font-size="13" fill="#6E6257" text-anchor="end">全部交互控件最小 48 × 48dp</text>
+
+  <text x="60" y="1038" class="label">主按钮</text>
+  <rect x="60" y="1048" width="124" height="48" rx="14" fill="#6B513C"/>
+  <text x="122" y="1078" font-size="16" font-weight="600" fill="#FFF9F2" text-anchor="middle">发送</text>
+  <text x="218" y="1038" class="label">次按钮</text>
+  <rect x="218" y="1048" width="184" height="48" rx="14" fill="none" stroke="#9E8A77"/>
+  <text x="310" y="1078" font-size="16" font-weight="600" fill="#6B513C" text-anchor="middle">导出诊断记录</text>
+  <text x="436" y="1038" class="label">文本按钮</text>
+  <text x="436" y="1078" font-size="16" font-weight="600" fill="#6B513C">返回对话</text>
+  <text x="574" y="1038" class="label">禁用态</text>
+  <rect x="574" y="1048" width="124" height="48" rx="14" fill="#E8DFD3"/>
+  <text x="636" y="1078" font-size="16" font-weight="600" fill="#9A8C7E" text-anchor="middle">发送</text>
+
+  <text x="60" y="1134" class="label">输入框（默认）</text>
+  <rect x="60" y="1144" width="360" height="50" rx="12" fill="#FFFDF8" stroke="#9E8A77"/>
+  <text x="74" y="1175" font-size="16" fill="#3E352D">https://api.deepseek.com</text>
+  <text x="60" y="1216" font-size="13" fill="#6E6257">应用会追加 /chat/completions，只支持 HTTPS</text>
+  <text x="60" y="1250" class="label">输入框（错误）</text>
+  <rect x="60" y="1260" width="360" height="50" rx="12" fill="#FFFDF8" stroke="#9B3A2A" stroke-width="1.5"/>
+  <text x="74" y="1291" font-size="16" fill="#3E352D">基础地址只支持 HTTPS</text>
+  <text x="60" y="1332" font-size="13" fill="#9B3A2A">错误文字与边框同时出现，不只用颜色</text>
+
+  <text x="470" y="1134" class="label">错误提示</text>
+  <rect x="470" y="1144" width="410" height="48" rx="12" fill="#F9E5DF"/>
+  <text x="486" y="1174" font-size="14" fill="#9B3A2A">API Key 无效或没有访问权限</text>
+  <text x="470" y="1216" class="label">警示提示</text>
+  <rect x="470" y="1226" width="410" height="48" rx="12" fill="#FBF0DD"/>
+  <text x="486" y="1256" font-size="14" fill="#8A5A1F">上一条消息仍在等待回复</text>
+  <text x="470" y="1298" class="label">成功提示</text>
+  <rect x="470" y="1308" width="410" height="48" rx="12" fill="#E7F0E5"/>
+  <text x="486" y="1338" font-size="14" fill="#3F6B4A">诊断记录已导出</text>
+
+  <text x="60" y="1384" class="label">更新进度（原生）</text>
+  <rect x="60" y="1396" width="360" height="6" rx="3" fill="#D9CCBC"/>
+  <rect x="60" y="1396" width="160" height="6" rx="3" fill="#6B513C"/>
+  <text x="436" y="1404" font-size="13" fill="#6E6257">contentDescription = “更新进度”；状态文字同时播报</text>
+  <text x="60" y="1416" class="note">提示统一为页面内提示（非 Toast）；错误 / 警示 / 成功都要有文字说明，并作为实时区域播报。</text>
+  <text x="60" y="1438" class="note">加载、空、等待、失败、不可用、配置不可读、损坏提示见状态矩阵与状态视图。</text>
+
+  <!-- 05 Icons & dialog -->
+  <rect x="948" y="966" width="460" height="520" rx="20" fill="#FFFDF8" stroke="#E0D5C5"/>
+  <text x="976" y="1002" class="section-title">05 · 图标与应用自有对话框</text>
+
+  <g transform="translate(976 1024)">
+    <rect width="48" height="48" rx="12" fill="#FAF8EF" stroke="#9E8A77" stroke-dasharray="4 4"/>
+    <path d="M29 34 L19 43 L29 52" fill="none" stroke="#3E352D" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="24" y="70" font-size="12" fill="#6E6257" text-anchor="middle">返回 / 48dp</text>
+  </g>
+  <g transform="translate(1060 1024)">
+    <rect width="48" height="48" rx="12" fill="#FAF8EF" stroke="#9E8A77" stroke-dasharray="4 4"/>
+    <circle cx="24" cy="16" r="2.2" fill="#3E352D"/>
+    <circle cx="24" cy="24" r="2.2" fill="#3E352D"/>
+    <circle cx="24" cy="32" r="2.2" fill="#3E352D"/>
+    <text x="24" y="70" font-size="12" fill="#6E6257" text-anchor="middle">更多 / 48dp</text>
+  </g>
+  <text x="1140" y="1044" font-size="12" fill="#6E6257">原创 24dp 线性图标，</text>
+  <text x="1140" y="1064" font-size="12" fill="#6E6257">圆头描边 1.75–2dp；</text>
+  <text x="1140" y="1084" font-size="12" fill="#6E6257">不引入外部图标库。</text>
+
+  <text x="976" y="1148" class="label">应用自有对话框（安装确认、异常退出提醒）</text>
+  <g filter="url(#dialog-shadow)">
+    <rect x="976" y="1160" width="404" height="196" rx="20" fill="#FFFDF8" stroke="#D9CCBC"/>
+  </g>
+  <text x="1000" y="1202" font-size="18" font-weight="600" fill="#3E352D">安装包验证通过</text>
+  <text x="1000" y="1232" font-size="15" fill="#6E6257">即将打开系统安装器。</text>
+  <text x="1232" y="1318" font-size="16" font-weight="600" fill="#6B513C">取消</text>
+  <rect x="1284" y="1280" width="76" height="48" rx="14" fill="#6B513C"/>
+  <text x="1322" y="1310" font-size="16" font-weight="600" fill="#FFF9F2" text-anchor="middle">安装</text>
+  <text x="976" y="1384" class="note">系统安装器、权限设置、文件选择器保持系统界面；</text>
+  <text x="976" y="1408" class="note">不自定义系统流程，也不新增权限。</text>
+  <text x="976" y="1432" class="note">应用自有对话框使用相同 token 与 14dp 圆角按钮；</text>
+  <text x="976" y="1456" class="note">更多菜单为锚定菜单，非模态。</text>
+</svg>
