@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1180" viewBox="0 0 1600 1180" role="img" aria-labelledby="title desc">
+  <title id="title">mina #12 应用图标设计：构造、安全区与层拆分</title>
+  <desc id="desc">纸底 #FAF8EF 与墨色原创小写 m 的构造网格、66dp 安全区、背景/前景/单色层拆分，以及与 #13「暖纸·克制」词标和色板的同源关系。</desc>
+
+  <defs>
+    <style>
+      .text { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; }
+      .kicker { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 12px; font-weight: 600; letter-spacing: 1.5px; fill: #6B513C; }
+      .h1 { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 38px; font-weight: 700; fill: #3E352D; }
+      .subtitle { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 15px; fill: #6E6257; }
+      .section { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 17px; font-weight: 600; fill: #3E352D; }
+      .label { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 13px; fill: #6E6257; }
+      .small { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 12px; fill: #6E6257; }
+      .tiny { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 11px; fill: #6E6257; }
+      .strong { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 13px; font-weight: 600; fill: #3E352D; }
+      .wordmark { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 74px; font-weight: 600; letter-spacing: 2px; fill: #3E352D; }
+      .card { fill: #FFFDF8; stroke: #D9CCBC; stroke-width: 1; }
+      .rule { stroke: #D9CCBC; stroke-width: 1; }
+    </style>
+    <pattern id="checker" width="12" height="12" patternUnits="userSpaceOnUse">
+      <rect width="12" height="12" fill="#F7F1E7"/>
+      <rect width="6" height="6" fill="#EDE4D7"/>
+      <rect x="6" y="6" width="6" height="6" fill="#EDE4D7"/>
+    </pattern>
+    <g id="m-mark" fill="none" stroke="#3E352D" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M35 71 V48 C35 28 54 28 54 48 V71"/>
+      <path d="M54 48 C54 28 73 28 73 48 V71"/>
+    </g>
+    <g id="m-mark-mono" fill="none" stroke="#000000" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M35 71 V48 C35 28 54 28 54 48 V71"/>
+      <path d="M54 48 C54 28 73 28 73 48 V71"/>
+    </g>
+    <g id="icon-full">
+      <rect width="108" height="108" fill="#FAF8EF"/>
+      <use href="#m-mark"/>
+    </g>
+    <clipPath id="clip-circle"><circle cx="54" cy="54" r="36"/></clipPath>
+  </defs>
+
+  <rect width="1600" height="1180" fill="#F3EDE3"/>
+
+  <!-- header -->
+  <text x="48" y="52" class="kicker">MINA · APP ICON · #12</text>
+  <text x="48" y="102" class="h1">墨色原创 m</text>
+  <text x="48" y="132" class="subtitle">方向 A「暖纸·克制」 · 纸底 #FAF8EF + 墨色 #3E352D · 108dp 自适应图标 · 单色轮廓与五密度兜底同源</text>
+
+  <!-- card 01: launcher preview -->
+  <rect x="48" y="164" width="480" height="460" rx="20" class="card"/>
+  <text x="76" y="204" class="section">01 / 主图标</text>
+  <text x="76" y="228" class="small">launcher 取 72dp 可见视口；此处为圆形裁切示意</text>
+  <svg x="138" y="252" width="300" height="300" viewBox="18 18 72 72">
+    <g clip-path="url(#clip-circle)">
+      <use href="#icon-full"/>
+    </g>
+  </svg>
+  <circle cx="288" cy="402" r="150" fill="none" stroke="#D9CCBC" stroke-width="1"/>
+  <text x="76" y="580" class="small">纸底满铺 108dp；前景透明，仅保留墨色 m；无渐变、阴影、纸纹或装饰插画。</text>
+  <text x="76" y="602" class="tiny">图标内不放“mina”四字母；launcher 标签继续显示 mina。</text>
+
+  <!-- card 02: construction -->
+  <rect x="552" y="164" width="1000" height="460" rx="20" class="card"/>
+  <text x="580" y="204" class="section">02 / 构造网格与安全区</text>
+  <text x="580" y="228" class="small">108dp 画布 / 72dp 可见视口 / 66dp 安全区 / 每边 18dp 遮罩与视差边距</text>
+
+  <g transform="translate(612 248) scale(3.2)">
+    <rect x="0" y="0" width="108" height="108" fill="#FAF8EF"/>
+    <path d="M0 0 H108 V108 H0 Z M18 18 H90 V90 H18 Z" fill="#EFE3D6" fill-rule="evenodd" opacity="0.72"/>
+    <rect x="18" y="18" width="72" height="72" fill="none" stroke="#9E8A77" stroke-width="0.7" stroke-dasharray="2 1.6"/>
+    <circle cx="54" cy="54" r="33" fill="none" stroke="#6B513C" stroke-width="0.8" stroke-dasharray="2 1.6"/>
+    <line x1="54" y1="0" x2="54" y2="108" stroke="#9E8A77" stroke-width="0.35" stroke-dasharray="1 1.5" opacity="0.8"/>
+    <line x1="0" y1="54" x2="108" y2="54" stroke="#9E8A77" stroke-width="0.35" stroke-dasharray="1 1.5" opacity="0.8"/>
+    <use href="#m-mark"/>
+    <rect x="0" y="0" width="108" height="108" fill="none" stroke="#D9CCBC" stroke-width="0.6"/>
+  </g>
+
+  <!-- construction annotations -->
+  <text x="612" y="616" class="tiny">外圈 18dp 遮罩边距 · 虚线内 72dp 可见视口 · 66dp 安全区（按圆形校核）</text>
+  <text x="1010" y="256" class="strong">原创 m</text>
+  <text x="1010" y="288" class="label">两段圆拱 + 三条圆头竖笔；笔画 12dp，圆头收笔。</text>
+  <text x="1010" y="318" class="label">图形边界约 50 × 50dp，完整落在 66dp 安全区内；</text>
+  <text x="1010" y="344" class="label">视觉中心比画布中心高约 2dp，用于光学居中。</text>
+  <text x="1010" y="380" class="label">全部为自绘几何路径，不描摹系统字体轮廓，</text>
+  <text x="1010" y="406" class="label">不取自任何外部图标、字体或品牌资产。</text>
+  <text x="1010" y="452" class="label">背景：满铺纸色，不烘焙圆角、边框或阴影。</text>
+  <text x="1010" y="478" class="label">前景：透明底，只在安全区内保留 m。</text>
+  <text x="1010" y="504" class="label">外圈 18dp 只服务遮罩与视差，不承载识别信息。</text>
+  <text x="1010" y="550" class="small">图形路径见 icon-master.svg；单色路径见 icon-monochrome.svg。</text>
+
+  <!-- card 03: layers -->
+  <rect x="48" y="652" width="760" height="470" rx="20" class="card"/>
+  <text x="76" y="692" class="section">03 / 层拆分</text>
+  <text x="76" y="716" class="small">背景、前景、单色层均为 108dp；本阶段只产出设计 SVG，不改 Android 资源。</text>
+
+  <rect x="84" y="744" width="190" height="190" rx="12" fill="#FAF8EF" stroke="#D9CCBC" stroke-width="1"/>
+  <text x="84" y="962" class="strong">background</text>
+  <text x="84" y="988" class="small">纸 #FAF8EF / 满铺 108dp</text>
+  <text x="84" y="1012" class="tiny">无圆角、无阴影；由 launcher 决定外形</text>
+
+  <rect x="298" y="744" width="190" height="190" rx="12" fill="url(#checker)" stroke="#D9CCBC" stroke-width="1"/>
+  <svg x="323" y="769" width="140" height="140" viewBox="0 0 108 108">
+    <use href="#m-mark"/>
+  </svg>
+  <text x="298" y="962" class="strong">foreground</text>
+  <text x="298" y="988" class="small">透明底 / 墨 #3E352D</text>
+  <text x="298" y="1012" class="tiny">只保留原创 m；不预烘焙遮罩</text>
+
+  <rect x="512" y="744" width="190" height="190" rx="12" fill="url(#checker)" stroke="#D9CCBC" stroke-width="1"/>
+  <svg x="537" y="769" width="140" height="140" viewBox="0 0 108 108">
+    <use href="#m-mark-mono"/>
+  </svg>
+  <text x="512" y="962" class="strong">monochrome</text>
+  <text x="512" y="988" class="small">透明底 / 仅 m 轮廓</text>
+  <text x="512" y="1012" class="tiny">Android 13+ 主题图标用；无纸底、无强调色</text>
+
+  <text x="76" y="1068" class="small">陶土棕 #6B513C 不进入本图标主方案：避免在 48dp 产生额外小点，并让彩色与单色层的轮廓完全一致。</text>
+  <text x="76" y="1092" class="tiny">#13 的 primary 仍用于界面按钮、用户气泡与进度指示；图标只复用品牌色值 paper / ink。</text>
+
+  <!-- card 04: brand relation -->
+  <rect x="832" y="652" width="720" height="470" rx="20" class="card"/>
+  <text x="860" y="692" class="section">04 / 与 #13「暖纸·克制」同源</text>
+  <text x="860" y="716" class="small">词标仍为系统无衬线文字；图标 m 是独立原创品牌标记，同源但不等同。</text>
+
+  <text x="872" y="838" class="wordmark">mina</text>
+  <text x="872" y="872" class="label">#13 顶栏词标 · 22/28/600 · 系统无衬线</text>
+  <text x="872" y="906" class="tiny">同一词形起点 · 独立几何绘制</text>
+
+  <svg x="1120" y="758" width="150" height="150" viewBox="18 18 72 72">
+    <g clip-path="url(#clip-circle)">
+      <use href="#icon-full"/>
+    </g>
+  </svg>
+  <circle cx="1195" cy="833" r="75" fill="none" stroke="#D9CCBC" stroke-width="1"/>
+  <text x="1120" y="940" class="label">原创图标 m</text>
+  <text x="1120" y="964" class="tiny">两段圆拱 / 圆头收笔</text>
+
+  <rect x="860" y="1000" width="48" height="48" rx="8" fill="#FAF8EF" stroke="#D9CCBC" stroke-width="1"/>
+  <text x="920" y="1020" class="strong">paper</text>
+  <text x="920" y="1042" class="tiny">#FAF8EF</text>
+
+  <rect x="1040" y="1000" width="48" height="48" rx="8" fill="#3E352D"/>
+  <text x="1100" y="1020" class="strong">ink</text>
+  <text x="1100" y="1042" class="tiny">#3E352D</text>
+
+  <rect x="1220" y="1000" width="48" height="48" rx="8" fill="#6B513C"/>
+  <text x="1280" y="1020" class="strong">primary</text>
+  <text x="1280" y="1042" class="tiny">#6B513C · #13 UI 用</text>
+
+  <text x="860" y="1090" class="small">不改 #13 文档/资产；不复制外部品牌；不新增字体或图片依赖。</text>
+
+  <!-- footer -->
+  <line x1="48" y1="1146" x2="1552" y2="1146" class="rule"/>
+  <text x="48" y="1168" class="tiny">#12 设计稿 · 方向 A 已确认 · 最终视觉待用户确认 · 设计阶段，未进入实现</text>
+  <text x="1552" y="1168" class="tiny" text-anchor="end">源：icon-master.svg / icon-monochrome.svg · 预览：icon-system.png</text>
+</svg>

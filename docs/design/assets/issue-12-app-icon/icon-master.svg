@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="108" height="108" viewBox="0 0 108 108" role="img" aria-labelledby="title desc">
+  <title id="title">mina 应用图标母版：纸底、墨色原创 m</title>
+  <desc id="desc">108dp 画布，奶油纸背景，深胡桃墨的原创小写 m。m 由两段圆拱与三条圆头竖笔构成，全部为原创几何路径，不取自任何字体或外部品牌资产。</desc>
+
+  <!-- background layer: full bleed 108 x 108, no baked corners or shadow -->
+  <rect id="background" width="108" height="108" fill="#FAF8EF"/>
+
+  <!-- foreground layer: transparent, ink only. Key visual stays inside the 66 x 66 safe zone. -->
+  <g id="foreground" fill="none" stroke="#3E352D" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+    <path id="m-left-arch" d="M35 71 V48 C35 28 54 28 54 48 V71"/>
+    <path id="m-right-arch" d="M54 48 C54 28 73 28 73 48 V71"/>
+  </g>
+</svg>
