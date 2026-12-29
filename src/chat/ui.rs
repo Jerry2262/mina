@@ -13,34 +13,76 @@ use super::protocol::{SettingsState, DEFAULT_BASE_URL, DEFAULT_MODEL};
 use super::store::UnavailableReason;
 
 const STYLE_CSS: &str = include_str!("style.css");
-/// 仅在用户位于底部时跟随最新内容；上滚后不再强制拉回，完成后也不强行跳回。
-/// 不含任何对话内容。
+/// 仅在用户位于底部时跟随最新内容；跟随状态只由底部位置或用户实际向上滚动改变，
+/// 不被输入法/布局/程序化滚动等非用户 scroll 事件误清；MutationObserver 在内容
+/// 变更布局后补一次跟随。上滚后不再强制拉回，完成后也不强行跳回；不含对话内容。
 const FOLLOW_LATEST_JS: &str = r#"requestAnimationFrame(function () {
   var body = document.querySelector('.chat-body');
   if (!body) { return; }
   if (body.dataset.minaFollowBound !== '1') {
     body.dataset.minaFollowBound = '1';
     body.dataset.minaFollowBottom = '1';
+    body.__minaLastTop = body.scrollTop;
+    body.__minaLastHeight = body.clientHeight;
+    var markUserScroll = function () {
+      body.__minaUserScrolling = true;
+      clearTimeout(body.__minaUserScrollTimer);
+      body.__minaUserScrollTimer = setTimeout(function () {
+        body.__minaUserScrolling = false;
+        body.__minaScrollToLatest(false);
+      }, 180);
+    };
+    body.__minaScrollToLatest = function (force) {
+      if (force) {
+        body.dataset.minaFollowBottom = '1';
+        body.__minaUserScrolling = false;
+        clearTimeout(body.__minaUserScrollTimer);
+      } else if (body.dataset.minaFollowBottom !== '1' || body.__minaUserScrolling === true) {
+        return;
+      }
+      body.scrollTop = body.scrollHeight;
+      body.__minaLastTop = body.scrollTop;
+    };
+    var scheduleFollow = function () {
+      if (body.__minaFollowScheduled) { return; }
+      body.__minaFollowScheduled = true;
+      requestAnimationFrame(function () {
+        body.__minaFollowScheduled = false;
+        body.__minaScrollToLatest(false);
+      });
+    };
+    body.addEventListener('touchmove', markUserScroll, { passive: true });
+    body.addEventListener('wheel', markUserScroll, { passive: true });
     body.addEventListener('scroll', function () {
-      var near = body.scrollHeight - body.scrollTop - body.clientHeight <= 48;
-      body.dataset.minaFollowBottom = near ? '1' : '0';
+      var top = body.scrollTop;
+      var height = body.clientHeight;
+      var near = body.scrollHeight - top - height <= 48;
+      var resized = body.__minaLastHeight !== undefined && body.__minaLastHeight !== height;
+      if (near) {
+        body.dataset.minaFollowBottom = '1';
+      } else if (!resized && (body.__minaUserScrolling === true
+                 || (typeof body.__minaLastTop === 'number' && top < body.__minaLastTop - 1))) {
+        body.dataset.minaFollowBottom = '0';
+      }
+      body.__minaLastTop = top;
+      body.__minaLastHeight = height;
+      if (body.__minaUserScrolling === true) { markUserScroll(); }
     }, { passive: true });
+    new MutationObserver(function () {
+      scheduleFollow();
+    }).observe(body, { childList: true, subtree: true, characterData: true });
   }
-  if (body.dataset.minaFollowBottom === '1') {
-    body.scrollTop = body.scrollHeight;
+  if (body.__minaScrollToLatest) {
+    body.__minaScrollToLatest(false);
   }
 });"#;
 /// 新发送/手动重试进入等待时滚到最新并恢复跟随；沿用 #13 的发送后可见性。
 const FORCE_LATEST_JS: &str = r#"requestAnimationFrame(function () {
   var body = document.querySelector('.chat-body');
   if (!body) { return; }
-  if (body.dataset.minaFollowBound !== '1') {
-    body.dataset.minaFollowBound = '1';
-    body.dataset.minaFollowBottom = '1';
-    body.addEventListener('scroll', function () {
-      var near = body.scrollHeight - body.scrollTop - body.clientHeight <= 48;
-      body.dataset.minaFollowBottom = near ? '1' : '0';
-    }, { passive: true });
+  if (body.__minaScrollToLatest) {
+    body.__minaScrollToLatest(true);
+    return;
   }
   body.dataset.minaFollowBottom = '1';
   body.scrollTop = body.scrollHeight;
