@@ -14,4 +14,4 @@
 - 最高档（max）与 #8 流式限额/超时的交互见设计文档 §5.7；lead 已决定接受现有上限并在文档/必要提示记录，不新增最高档常驻提示；128K 为可能上限、非每次请求必达；不改 #8/#11/共享文档。
 - 画面字体使用渲染环境的 Noto Sans CJK SC；应用实现使用 Android 系统无衬线字体，不引入网络或第三方字体。
 - #13 token：`paper #FAF8EF`、`surface #FFFDF8`、`ink #3E352D`、`muted #6E6257`、`primary #6B513C`、`on-primary #FFF9F2`、`primary-container #EFE3D6`、`on-primary-container #3D2E22`、`outline-strong #9E8A77`、`warning #8A5A1F`、`warning-container #FBF0DD`、禁用背景 `#E8DFD3` / 文字 `#9A8C7E`；板面底色 `#E7DFD3` 仅用于展示。
-- 设计阶段资产，不宣称已实现或已通过设备验收；最终视觉与文案由用户确认后随设计 PR 批准生效。
+- 设计阶段资产，不宣称已实现或已通过设备验收；最终视觉与文案尚待用户确认，批准后生效。
