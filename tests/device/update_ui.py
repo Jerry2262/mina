@@ -57,7 +57,6 @@ EXPECTED_KEYS = ('versionName', 'versionCode', 'size', 'sha256')
 VERSION_PATTERN = re.compile(r'(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]?)){2}')
 
 # 更新页控件与文案（与实现对齐；只在此处维护）。
-STATE_DESC = '更新状态'
 PROGRESS_DESC = '更新进度'
 CHECK = '检查更新'
 DOWNLOAD = '下载'
@@ -222,6 +221,13 @@ def is_busy(status):
     return status in BUSY_STATUSES or bool(PROGRESS_PATTERN.fullmatch(status))
 
 
+def is_status_text(text):
+    """维护页状态由动态 text 暴露（task-215 移除静态 contentDescription）；
+    按固定状态文案、发现版本文案与下载进度文案识别，不依赖 contentDescription。"""
+    return (text in FIXED_STATUSES or text.startswith('发现新版本 ')
+            or PROGRESS_PATTERN.fullmatch(text) is not None)
+
+
 def snapshot(device):
     """一次读取维护页/对话框的当前状态、按钮、进度条与标题。"""
     info = {'status': None, 'progress': None, 'buttons': {},
@@ -232,7 +238,7 @@ def snapshot(device):
         desc = (node.get('content-desc') or '').strip()
         if text:
             info['texts'].add(text)
-        if desc == STATE_DESC and text:
+        if text and is_status_text(text):
             info['status'] = text
         if desc == PROGRESS_DESC:
             info['progress'] = {
