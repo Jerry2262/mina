@@ -2,7 +2,9 @@
 //! 同步、无界面依赖；设置与传输由最小网关注入，方便主机测试。
 
 use super::conversation::{self, Conversation, ErrorCode, InputError, Message, Turn, TurnState};
-use super::protocol::{self, RequestConfig, SaveSettingsError, SettingsError, SettingsState};
+use super::protocol::{
+    self, RequestConfig, RolePromptUpdate, SaveSettingsError, SettingsError, SettingsState,
+};
 use super::store::{LoadOutcome, Store, UnavailableReason};
 
 /// 设置读取/保存网关。实现方负责把 JNI 失败映射为固定状态/错误。
@@ -169,6 +171,10 @@ pub enum SaveSettingsOutcome {
     Saved(SettingsState),
     Invalid,
     KeyRequired,
+    /// 角色设定超过 2000 字（桥错误码 role_too_long）。
+    RoleTooLong,
+    /// 角色设定包含不支持的字符（桥错误码 role_invalid）。
+    RoleInvalid,
     Storage,
     /// 请求进行中禁止改配置；界面同时禁用设置入口，这里是控制器层兜底。
     Busy,
@@ -368,22 +374,41 @@ impl ChatController {
         true
     }
 
-    /// 保存设置：Rust 先校验，Kotlin 权威；只读写设置文件，不碰对话、不发送。
+    /// 旧界面保存入口：省略 rolePrompt，保留当前已保存角色。
     pub fn save_settings(
         &mut self,
         base_url: &str,
         model: &str,
         api_key: &str,
     ) -> SaveSettingsOutcome {
+        self.save_settings_with_role(base_url, model, api_key, RolePromptUpdate::Omitted)
+    }
+
+    /// 保存设置并提交角色更新；`Omitted` 保留旧值，`Clear` 显式清空。Rust 先校验，
+    /// Kotlin 权威；只读写设置文件，不碰对话、不发送。
+    pub fn save_settings_with_role(
+        &mut self,
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+        role_prompt: RolePromptUpdate,
+    ) -> SaveSettingsOutcome {
         if self.has_pending_turn() {
             return SaveSettingsOutcome::Busy;
         }
-        let validated =
-            match protocol::validate_settings(&self.settings_state, base_url, model, api_key) {
-                Ok(validated) => validated,
-                Err(SettingsError::Invalid) => return SaveSettingsOutcome::Invalid,
-                Err(SettingsError::KeyRequired) => return SaveSettingsOutcome::KeyRequired,
-            };
+        let validated = match protocol::validate_settings(
+            &self.settings_state,
+            base_url,
+            model,
+            api_key,
+            role_prompt,
+        ) {
+            Ok(validated) => validated,
+            Err(SettingsError::Invalid) => return SaveSettingsOutcome::Invalid,
+            Err(SettingsError::KeyRequired) => return SaveSettingsOutcome::KeyRequired,
+            Err(SettingsError::RoleTooLong) => return SaveSettingsOutcome::RoleTooLong,
+            Err(SettingsError::RoleInvalid) => return SaveSettingsOutcome::RoleInvalid,
+        };
         let request_json = protocol::save_settings_request_json(&validated);
         match self.settings.save(&request_json) {
             Ok(summary) => {
@@ -392,6 +417,8 @@ impl ChatController {
             }
             Err(SaveSettingsError::Invalid) => SaveSettingsOutcome::Invalid,
             Err(SaveSettingsError::KeyRequired) => SaveSettingsOutcome::KeyRequired,
+            Err(SaveSettingsError::RoleTooLong) => SaveSettingsOutcome::RoleTooLong,
+            Err(SaveSettingsError::RoleInvalid) => SaveSettingsOutcome::RoleInvalid,
             Err(SaveSettingsError::Storage) => SaveSettingsOutcome::Storage,
         }
     }
@@ -402,6 +429,7 @@ impl ChatController {
                 base_url,
                 model,
                 has_key: true,
+                ..
             } => {
                 protocol::prepare_request_config(base_url, model).map_err(|_| SendRejection::Config)
             }
@@ -437,7 +465,11 @@ impl ChatController {
             .as_ref()
             .and_then(|conversation| conversation.context_for_current())
         {
-            Some(context) => protocol::build_request_body(&config.model, &context),
+            Some(context) => protocol::build_request_body(
+                &config.model,
+                &context,
+                self.settings_state.role_prompt(),
+            ),
             None => Err(ErrorCode::Internal),
         };
         let body = match body {
@@ -535,10 +567,22 @@ mod tests {
             let model = value["model"].as_str().unwrap().to_string();
             let has_key = value.get("apiKey").is_some()
                 || matches!(&fake.summary, SettingsState::Ok { has_key: true, .. });
+            let role_prompt = match value.get("rolePrompt") {
+                None => match &fake.summary {
+                    SettingsState::Ok { role_prompt, .. } => role_prompt.clone(),
+                    _ => String::new(),
+                },
+                Some(Value::Null) => String::new(),
+                Some(Value::String(text)) => {
+                    protocol::normalize_role_prompt(text).expect("Rust request carries valid role")
+                }
+                Some(other) => panic!("unexpected rolePrompt in request: {other}"),
+            };
             let summary = SettingsState::Ok {
                 base_url,
                 model,
                 has_key,
+                role_prompt,
             };
             fake.summary = summary.clone();
             Ok(summary)
@@ -574,10 +618,15 @@ mod tests {
     }
 
     fn ok_settings(base_url: &str, model: &str) -> SettingsState {
+        ok_settings_with_role(base_url, model, "")
+    }
+
+    fn ok_settings_with_role(base_url: &str, model: &str, role_prompt: &str) -> SettingsState {
         SettingsState::Ok {
             base_url: base_url.to_string(),
             model: model.to_string(),
             has_key: true,
+            role_prompt: role_prompt.to_string(),
         }
     }
 
@@ -1469,6 +1518,14 @@ mod tests {
                 SaveSettingsError::KeyRequired,
                 SaveSettingsOutcome::KeyRequired,
             ),
+            (
+                SaveSettingsError::RoleTooLong,
+                SaveSettingsOutcome::RoleTooLong,
+            ),
+            (
+                SaveSettingsError::RoleInvalid,
+                SaveSettingsOutcome::RoleInvalid,
+            ),
         ] {
             harness.set_save_override(Some(Err(error)));
             assert_eq!(
@@ -1617,6 +1674,7 @@ mod tests {
             base_url: "https://a.example".to_string(),
             model: "m".to_string(),
             has_key: false,
+            role_prompt: String::new(),
         })
         .load();
         assert_eq!(
@@ -1633,6 +1691,7 @@ mod tests {
             base_url: "http://bad.example".to_string(),
             model: "m".to_string(),
             has_key: true,
+            role_prompt: String::new(),
         })
         .load();
         let calls = invalid.summary_calls();
@@ -1732,6 +1791,15 @@ mod tests {
                 .save_settings("https://a.example", "m", "k"),
             SaveSettingsOutcome::Busy
         );
+        assert_eq!(
+            harness.controller.save_settings_with_role(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "",
+                RolePromptUpdate::explicit("角色"),
+            ),
+            SaveSettingsOutcome::Busy
+        );
         assert_eq!(harness.save_calls(), saves_before);
         assert_eq!(harness.controller.snapshot().settings, default_settings());
         assert_eq!(harness.sends().len(), sends_before);
@@ -1748,5 +1816,706 @@ mod tests {
             SaveSettingsOutcome::Saved(_)
         ));
         assert_eq!(harness.save_calls(), saves_before + 1);
+    }
+
+    #[test]
+    fn role_prompt_system_message_on_send_and_empty_role_omits_system() {
+        let role = "ROLE-UNIQUE-SECRET-11F3\n温和";
+        let mut harness =
+            Harness::new(ok_settings_with_role("https://a.example/v1", "m", role)).load();
+        assert_eq!(harness.controller.snapshot().settings.role_prompt(), role);
+        assert_eq!(
+            harness.controller.send_message("hello"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0],
+            serde_json::json!({"role": "system", "content": role})
+        );
+        assert_eq!(
+            messages[1],
+            serde_json::json!({"role": "user", "content": "hello"})
+        );
+        let object = value.as_object().unwrap();
+        assert_eq!(object.len(), 3);
+        assert_eq!(value["stream"], false);
+        assert!(!object.contains_key("developer"));
+        assert!(!object.contains_key("reasoning_effort"));
+        assert!(messages.iter().all(|m| m["role"] != "developer"));
+        assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), 1);
+
+        harness.controller.on_result(1, &success_result("reply"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Ready);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(snapshot.messages()[0].role, Role::User);
+        assert_eq!(snapshot.messages()[1].role, Role::Assistant);
+        assert_eq!(snapshot.messages()[1].text, "reply");
+        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
+        assert!(!disk.contains(role));
+        assert!(!disk.contains("\"system\""));
+        let conv = harness.on_disk().unwrap();
+        assert_eq!(conv.messages.len(), 2);
+        assert_eq!(conv.messages[0].role, Role::User);
+        assert_eq!(conv.messages[1].role, Role::Assistant);
+
+        for empty_role in ["", " \t\n\r ", "\u{3000}"] {
+            let mut harness = Harness::new(ok_settings_with_role(
+                "https://a.example/v1",
+                "m",
+                empty_role,
+            ))
+            .load();
+            assert_eq!(
+                harness.controller.send_message("hi"),
+                SendOutcome::Accepted { attempt_id: 1 }
+            );
+            let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+            let messages = value["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1, "{empty_role:?}");
+            assert_eq!(
+                messages[0],
+                serde_json::json!({"role": "user", "content": "hi"})
+            );
+            assert_eq!(value.as_object().unwrap().len(), 3);
+            assert_eq!(value["stream"], false);
+        }
+    }
+
+    #[test]
+    fn save_role_prompt_trims_preserves_clears_and_does_not_send() {
+        let mut harness = Harness::new(default_settings()).load();
+        let saved_role = "温和\n简洁";
+        let saved = ok_settings_with_role("https://api.deepseek.com", "deepseek-flash", saved_role);
+        assert_eq!(
+            harness.controller.save_settings_with_role(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "sk-role-1",
+                RolePromptUpdate::explicit("  温和\n简洁  "),
+            ),
+            SaveSettingsOutcome::Saved(saved.clone())
+        );
+        assert_eq!(harness.save_calls(), 1);
+        assert_eq!(harness.sends().len(), 0);
+        let request: Value = serde_json::from_str(&harness.save_requests()[0]).unwrap();
+        assert_eq!(request["rolePrompt"], saved_role);
+        assert_eq!(request["apiKey"], "sk-role-1");
+        assert_eq!(harness.controller.snapshot().settings, saved);
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Empty);
+        assert!(harness.on_disk_bytes().is_none());
+
+        assert_eq!(
+            harness.controller.send_message("q1"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(
+            value["messages"][0],
+            serde_json::json!({"role": "system", "content": saved_role})
+        );
+        harness.controller.on_result(1, &success_result("a1"));
+        let bytes_after_q1 = harness.on_disk_bytes().unwrap();
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+
+        // 旧保存入口/缺省 rolePrompt：保留已保存角色；不请求、不改历史。
+        assert_eq!(
+            harness
+                .controller
+                .save_settings("https://api.deepseek.com", "deepseek-flash", ""),
+            SaveSettingsOutcome::Saved(saved.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert!(request.get("rolePrompt").is_none());
+        assert!(request.get("apiKey").is_none());
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_after_q1);
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        assert_eq!(
+            harness.controller.snapshot().settings.role_prompt(),
+            saved_role
+        );
+
+        assert_eq!(
+            harness.controller.send_message("q2"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(
+            value["messages"][0],
+            serde_json::json!({"role": "system", "content": saved_role})
+        );
+        harness.controller.on_result(2, &success_result("a2"));
+
+        // 保存失败保留旧设置与历史，不触发请求。
+        let bytes_before_failure = harness.on_disk_bytes().unwrap();
+        let role_before_failure = harness.controller.snapshot().settings.clone();
+        harness.set_save_override(Some(Err(SaveSettingsError::Storage)));
+        assert_eq!(
+            harness.controller.save_settings_with_role(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "",
+                RolePromptUpdate::explicit("新角色"),
+            ),
+            SaveSettingsOutcome::Storage
+        );
+        assert_eq!(harness.controller.snapshot().settings, role_before_failure);
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_failure);
+        assert_eq!(harness.controller.snapshot().messages().len(), 4);
+        harness.set_save_override(None);
+
+        // 显式清空写空串（非 null）；摘要与后续请求回到无 system。
+        let cleared = ok_settings("https://api.deepseek.com", "deepseek-flash");
+        let bytes_before_clear = harness.on_disk_bytes().unwrap();
+        assert_eq!(
+            harness.controller.save_settings_with_role(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "",
+                RolePromptUpdate::explicit(" \n\t "),
+            ),
+            SaveSettingsOutcome::Saved(cleared.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert_eq!(request["rolePrompt"], "");
+        assert!(request.get("apiKey").is_none());
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_clear);
+        assert_eq!(harness.controller.snapshot().settings, cleared);
+        assert_eq!(harness.controller.snapshot().settings.role_prompt(), "");
+        assert_eq!(harness.controller.snapshot().messages().len(), 4);
+
+        assert_eq!(
+            harness.controller.send_message("q3"),
+            SendOutcome::Accepted { attempt_id: 3 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(
+            messages.last().unwrap(),
+            &serde_json::json!({"role": "user", "content": "q3"})
+        );
+        assert_eq!(
+            messages[0],
+            serde_json::json!({"role": "user", "content": "q1"})
+        );
+        assert!(messages.iter().all(|m| m["role"] != "system"));
+        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
+        assert!(!disk.contains(saved_role));
+        assert!(!disk.contains("新角色"));
+    }
+
+    #[test]
+    fn role_validation_errors_follow_field_order_and_do_not_call_bridge() {
+        let mut missing = Harness::new(SettingsState::Missing).load();
+        let too_long = "a".repeat(protocol::MAX_ROLE_CHARS + 1);
+        let invalid = "bad\0role";
+        assert_eq!(
+            missing.controller.save_settings_with_role(
+                "http://a.example",
+                "m",
+                "k",
+                RolePromptUpdate::explicit(too_long.as_str()),
+            ),
+            SaveSettingsOutcome::Invalid
+        );
+        assert_eq!(
+            missing.controller.save_settings_with_role(
+                "https://a.example",
+                "",
+                "k",
+                RolePromptUpdate::explicit(too_long.as_str()),
+            ),
+            SaveSettingsOutcome::Invalid
+        );
+        assert_eq!(
+            missing.controller.save_settings_with_role(
+                "https://a.example",
+                "m",
+                "bad\nkey",
+                RolePromptUpdate::explicit(too_long.as_str()),
+            ),
+            SaveSettingsOutcome::Invalid
+        );
+        // API Key 缺失/换源规则先于角色校验。
+        assert_eq!(
+            missing.controller.save_settings_with_role(
+                "https://a.example",
+                "m",
+                "",
+                RolePromptUpdate::explicit(too_long.as_str()),
+            ),
+            SaveSettingsOutcome::KeyRequired
+        );
+        assert_eq!(
+            missing.controller.save_settings_with_role(
+                "https://a.example",
+                "m",
+                "",
+                RolePromptUpdate::explicit(invalid),
+            ),
+            SaveSettingsOutcome::KeyRequired
+        );
+        assert_eq!(
+            missing.controller.save_settings_with_role(
+                "https://a.example",
+                "m",
+                "k",
+                RolePromptUpdate::explicit(too_long.as_str()),
+            ),
+            SaveSettingsOutcome::RoleTooLong
+        );
+        assert_eq!(
+            missing.controller.save_settings_with_role(
+                "https://a.example",
+                "m",
+                "k",
+                RolePromptUpdate::explicit(invalid),
+            ),
+            SaveSettingsOutcome::RoleInvalid
+        );
+        assert_eq!(missing.save_calls(), 0);
+        assert_eq!(missing.sends().len(), 0);
+        assert_eq!(
+            missing.controller.snapshot().settings,
+            SettingsState::Missing
+        );
+
+        // 同源已有密钥时留空：密钥通过后角色错误照常返回，不调用桥。
+        let old = ok_settings_with_role("https://a.example/v1", "m", "旧角色");
+        let mut retained = Harness::new(old.clone()).load();
+        assert_eq!(
+            retained.controller.save_settings_with_role(
+                "https://a.example/v2",
+                "m",
+                "",
+                RolePromptUpdate::explicit(too_long.as_str()),
+            ),
+            SaveSettingsOutcome::RoleTooLong
+        );
+        assert_eq!(retained.save_calls(), 0);
+        assert_eq!(retained.sends().len(), 0);
+        assert_eq!(retained.controller.snapshot().settings, old);
+
+        // 2000 字边界可保存；请求不被截断。
+        let exact = "你".repeat(protocol::MAX_ROLE_CHARS);
+        let target = ok_settings_with_role("https://a.example", "m", &exact);
+        assert_eq!(
+            missing.controller.save_settings_with_role(
+                "https://a.example",
+                "m",
+                "k",
+                RolePromptUpdate::explicit(exact.as_str()),
+            ),
+            SaveSettingsOutcome::Saved(target.clone())
+        );
+        assert_eq!(missing.save_calls(), 1);
+        let request: Value =
+            serde_json::from_str(&missing.save_requests().last().unwrap()).unwrap();
+        assert_eq!(
+            request["rolePrompt"].as_str().unwrap().chars().count(),
+            protocol::MAX_ROLE_CHARS
+        );
+        assert_eq!(request["rolePrompt"], exact);
+        assert_eq!(missing.controller.snapshot().settings, target);
+        assert_eq!(
+            missing
+                .controller
+                .snapshot()
+                .settings
+                .role_prompt()
+                .chars()
+                .count(),
+            protocol::MAX_ROLE_CHARS
+        );
+        assert_eq!(missing.sends().len(), 0);
+    }
+
+    #[test]
+    fn role_survives_source_and_model_switches_without_sending_or_losing_history() {
+        let mut harness =
+            Harness::new(ok_settings_with_role("https://a.example/v1", "m1", "角色A")).load();
+        assert_eq!(
+            harness.controller.send_message("q1"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(
+            value["messages"][0],
+            serde_json::json!({"role": "system", "content": "角色A"})
+        );
+        harness.controller.on_result(1, &success_result("a1"));
+        assert_eq!(harness.sends().len(), 1);
+        let messages_before = harness.controller.snapshot().messages().len();
+        let bytes_before = harness.on_disk_bytes().unwrap();
+
+        // 换模型（同源、留空密钥）：缺省保存不清角色，历史不变，不发送。
+        let model_changed = ok_settings_with_role("https://a.example/v1", "m2", "角色A");
+        assert_eq!(
+            harness
+                .controller
+                .save_settings("https://a.example/v1", "m2", ""),
+            SaveSettingsOutcome::Saved(model_changed.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert!(request.get("rolePrompt").is_none());
+        assert!(request.get("apiKey").is_none());
+        assert_eq!(harness.controller.snapshot().settings, model_changed);
+        assert_eq!(
+            harness.controller.snapshot().settings.role_prompt(),
+            "角色A"
+        );
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
+        assert_eq!(
+            harness.controller.snapshot().messages().len(),
+            messages_before
+        );
+
+        assert_eq!(
+            harness.controller.send_message("q2"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["model"], "m2");
+        assert_eq!(
+            value["messages"][0],
+            serde_json::json!({"role": "system", "content": "角色A"})
+        );
+        harness.controller.on_result(2, &success_result("a2"));
+        assert_eq!(harness.sends().len(), 2);
+        let messages_before = harness.controller.snapshot().messages().len();
+        let bytes_before = harness.on_disk_bytes().unwrap();
+
+        // 换源（需新密钥）：角色保留；换源留空密钥仍被拒绝。
+        assert_eq!(
+            harness
+                .controller
+                .save_settings("https://c.example/v1", "m3", ""),
+            SaveSettingsOutcome::KeyRequired
+        );
+        assert_eq!(
+            harness.controller.snapshot().settings.role_prompt(),
+            "角色A"
+        );
+        assert_eq!(harness.sends().len(), 2);
+        let source_changed = ok_settings_with_role("https://b.example/v1", "m3", "角色A");
+        assert_eq!(
+            harness
+                .controller
+                .save_settings("https://b.example/v1", "m3", "key-b"),
+            SaveSettingsOutcome::Saved(source_changed.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert!(request.get("rolePrompt").is_none());
+        assert_eq!(request["apiKey"], "key-b");
+        assert_eq!(harness.controller.snapshot().settings, source_changed);
+        assert_eq!(
+            harness.controller.snapshot().settings.role_prompt(),
+            "角色A"
+        );
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
+        assert_eq!(
+            harness.controller.snapshot().messages().len(),
+            messages_before
+        );
+
+        assert_eq!(
+            harness.controller.send_message("q3"),
+            SendOutcome::Accepted { attempt_id: 3 }
+        );
+        let send = harness.last_send();
+        assert_eq!(send.endpoint_url, "https://b.example/v1/chat/completions");
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["model"], "m3");
+        assert_eq!(
+            value["messages"][0],
+            serde_json::json!({"role": "system", "content": "角色A"})
+        );
+        harness.controller.on_result(3, &success_result("a3"));
+        assert_eq!(harness.sends().len(), 3);
+        let messages_before = harness.controller.snapshot().messages().len();
+        let bytes_before = harness.on_disk_bytes().unwrap();
+
+        // 显式更新角色（同源空密钥）：不发送、不改历史；后续请求使用新角色。
+        let role_changed = ok_settings_with_role("https://b.example/v1", "m3", "角色B");
+        assert_eq!(
+            harness.controller.save_settings_with_role(
+                "https://b.example/v1",
+                "m3",
+                "",
+                RolePromptUpdate::explicit("  角色B  "),
+            ),
+            SaveSettingsOutcome::Saved(role_changed.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert_eq!(request["rolePrompt"], "角色B");
+        assert!(request.get("apiKey").is_none());
+        assert_eq!(harness.controller.snapshot().settings, role_changed);
+        assert_eq!(harness.sends().len(), 3);
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
+        assert_eq!(
+            harness.controller.snapshot().messages().len(),
+            messages_before
+        );
+
+        assert_eq!(
+            harness.controller.send_message("q4"),
+            SendOutcome::Accepted { attempt_id: 4 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(
+            value["messages"][0],
+            serde_json::json!({"role": "system", "content": "角色B"})
+        );
+        harness.controller.on_result(4, &success_result("a4"));
+        assert_eq!(harness.controller.snapshot().messages().len(), 8);
+        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
+        assert!(!disk.contains("角色A"));
+        assert!(!disk.contains("角色B"));
+        assert!(!disk.contains("\"system\""));
+        assert_eq!(harness.sends().len(), 4);
+    }
+
+    #[test]
+    fn manual_retry_uses_current_role_and_reuses_user_message() {
+        let mut harness =
+            Harness::new(ok_settings_with_role("https://a.example/v1", "m", "角色A")).load();
+        assert_eq!(
+            harness.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(
+            value["messages"][0],
+            serde_json::json!({"role": "system", "content": "角色A"})
+        );
+        harness.controller.on_result(1, &error_result("rejected"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Rejected)
+        );
+        assert_eq!(snapshot.messages().len(), 1);
+        assert_eq!(snapshot.settings.role_prompt(), "角色A");
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.save_calls(), 0);
+
+        let bytes_before = harness.on_disk_bytes().unwrap();
+        let role_b = ok_settings_with_role("https://a.example/v1", "m", "角色B");
+        assert_eq!(
+            harness.controller.save_settings_with_role(
+                "https://a.example/v1",
+                "m",
+                "",
+                RolePromptUpdate::explicit("  角色B  "),
+            ),
+            SaveSettingsOutcome::Saved(role_b.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert_eq!(request["rolePrompt"], "角色B");
+        assert_eq!(harness.controller.snapshot().settings, role_b);
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
+        assert_eq!(harness.controller.snapshot().messages().len(), 1);
+        assert_eq!(
+            harness.controller.snapshot().failed_turn().unwrap().error,
+            Some(ErrorCode::Rejected)
+        );
+
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(
+            value["messages"],
+            serde_json::json!([
+                {"role": "system", "content": "角色B"},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+        assert_eq!(harness.sends().len(), 2);
+        let disk = harness.on_disk().unwrap();
+        assert_eq!(disk.messages.len(), 1);
+        assert_eq!(disk.turn.as_ref().unwrap().attempt_id, 2);
+        harness.controller.on_result(2, &success_result("ok"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
+        assert!(!disk.contains("角色A"));
+        assert!(!disk.contains("角色B"));
+
+        // 再次失败后显式清空角色；重试复用同一用户消息且不带 system。
+        assert_eq!(
+            harness.controller.send_message("second"),
+            SendOutcome::Accepted { attempt_id: 3 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(
+            value["messages"][0],
+            serde_json::json!({"role": "system", "content": "角色B"})
+        );
+        harness.controller.on_result(3, &error_result("server"));
+        let bytes_before_clear = harness.on_disk_bytes().unwrap();
+        assert_eq!(
+            harness.controller.save_settings_with_role(
+                "https://a.example/v1",
+                "m",
+                "",
+                RolePromptUpdate::explicit(""),
+            ),
+            SaveSettingsOutcome::Saved(ok_settings("https://a.example/v1", "m"))
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert_eq!(request["rolePrompt"], "");
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_clear);
+        assert_eq!(harness.sends().len(), 3);
+        assert_eq!(harness.controller.snapshot().messages().len(), 3);
+
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 4 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(
+            value["messages"],
+            serde_json::json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "second"}
+            ])
+        );
+        assert_eq!(harness.sends().len(), 4);
+        let disk = harness.on_disk().unwrap();
+        assert_eq!(disk.messages.len(), 3);
+        assert_eq!(disk.turn.as_ref().unwrap().attempt_id, 4);
+        harness.controller.on_result(4, &success_result("done"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+        assert_eq!(harness.controller.snapshot().messages().len(), 4);
+    }
+
+    #[test]
+    fn role_is_not_stored_in_history_or_counted_against_context_budget() {
+        let secret_role = "ROLE-UNIQUE-SECRET-11F3";
+        let mut harness = Harness::new(ok_settings_with_role(
+            "https://a.example/v1",
+            "m",
+            secret_role,
+        ))
+        .load();
+        assert_eq!(
+            harness.controller.send_message("hello"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(
+            value["messages"][0],
+            serde_json::json!({"role": "system", "content": secret_role})
+        );
+        harness.controller.on_result(1, &success_result("reply"));
+        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
+        assert!(!disk.contains(secret_role));
+        assert!(!disk.contains("\"system\""));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(snapshot.messages()[0].role, Role::User);
+        assert_eq!(snapshot.messages()[1].role, Role::Assistant);
+
+        assert_eq!(
+            harness.controller.send_message("next"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(
+            value["messages"],
+            serde_json::json!([
+                {"role": "system", "content": secret_role},
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "reply"},
+                {"role": "user", "content": "next"}
+            ])
+        );
+        assert_eq!(
+            value["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "system")
+                .count(),
+            1
+        );
+
+        // 6000 字对话上下文 + 2000 字角色：角色不计入 6000 预算，请求仍完整。
+        let mut conversation = Conversation::new();
+        assert_eq!(conversation.begin_new_turn(&"a".repeat(1000)), Ok(1));
+        conversation.complete_turn(1, "b".repeat(1000)).unwrap();
+        assert_eq!(conversation.begin_new_turn(&"c".repeat(1500)), Ok(2));
+        conversation.complete_turn(2, "d".repeat(1500)).unwrap();
+        conversation.validate().unwrap();
+        let role = "r".repeat(protocol::MAX_ROLE_CHARS);
+        let settings = ok_settings_with_role("https://api.deepseek.com", "deepseek-flash", &role);
+        let mut harness = Harness::new(settings.clone());
+        let (controller, settings_handle, transport) =
+            build_controller(&harness.store_dir, settings);
+        harness.controller = controller;
+        harness.settings = settings_handle;
+        harness.transport = transport;
+        Store::new(harness.store_dir.clone())
+            .save(&conversation)
+            .unwrap();
+        harness.controller.load();
+
+        let current = "e".repeat(1000);
+        assert_eq!(
+            harness.controller.send_message(&current),
+            SendOutcome::Accepted { attempt_id: 3 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 6);
+        assert_eq!(
+            messages[0],
+            serde_json::json!({"role": "system", "content": role})
+        );
+        assert_eq!(
+            messages[0]["content"].as_str().unwrap().chars().count(),
+            protocol::MAX_ROLE_CHARS
+        );
+        let context_chars: usize = messages[1..]
+            .iter()
+            .map(|message| message["content"].as_str().unwrap().chars().count())
+            .sum();
+        assert_eq!(context_chars, 6000);
+        let context_lens: Vec<usize> = messages[1..]
+            .iter()
+            .map(|message| message["content"].as_str().unwrap().chars().count())
+            .collect();
+        assert_eq!(context_lens, vec![1000, 1000, 1500, 1500, 1000]);
+        assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), 1);
+        assert!(send.request_body.len() < protocol::MAX_REQUEST_BODY_BYTES);
+        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
+        assert!(!disk.contains(&role));
     }
 }

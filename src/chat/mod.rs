@@ -26,6 +26,8 @@ use self::controller::{
     ChatController, RetryOutcome, RetryRejection, SaveSettingsOutcome, SendOutcome, SendRejection,
 };
 #[cfg(target_os = "android")]
+use self::protocol::RolePromptUpdate;
+#[cfg(target_os = "android")]
 use self::store::Store;
 
 #[cfg(target_os = "android")]
@@ -41,6 +43,7 @@ enum Command {
         base_url: String,
         model: String,
         api_key: String,
+        role_prompt: RolePromptUpdate,
         reply: oneshot::Sender<SaveSettingsOutcome>,
     },
     Result {
@@ -117,9 +120,11 @@ fn worker_loop(
                 base_url,
                 model,
                 api_key,
+                role_prompt,
                 reply,
             } => {
-                let outcome = controller.save_settings(&base_url, &model, &api_key);
+                let outcome =
+                    controller.save_settings_with_role(&base_url, &model, &api_key, role_prompt);
                 let _ = ui_tx.send(controller.snapshot());
                 let _ = reply.send(outcome);
             }
@@ -179,10 +184,22 @@ pub fn request_retry() -> oneshot::Receiver<RetryOutcome> {
 }
 
 #[cfg(target_os = "android")]
+/// 旧界面保存入口：省略 rolePrompt，保留当前已保存角色。
 pub fn request_save_settings(
     base_url: String,
     model: String,
     api_key: String,
+) -> oneshot::Receiver<SaveSettingsOutcome> {
+    request_save_settings_with_role(base_url, model, api_key, RolePromptUpdate::Omitted)
+}
+
+#[cfg(target_os = "android")]
+/// 界面显式提交角色文本（空/全空白由保存校验转为清空）。
+pub fn request_save_settings_with_role(
+    base_url: String,
+    model: String,
+    api_key: String,
+    role_prompt: RolePromptUpdate,
 ) -> oneshot::Receiver<SaveSettingsOutcome> {
     let (reply, rx) = oneshot::channel();
     match RUNTIME.get() {
@@ -191,6 +208,7 @@ pub fn request_save_settings(
                 base_url,
                 model,
                 api_key,
+                role_prompt,
                 reply,
             });
         }

@@ -13,6 +13,23 @@ pub const MAX_MODEL_CHARS: usize = 200;
 pub const MAX_API_KEY_CHARS: usize = 4096;
 pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024;
+/// 角色设定上限（Unicode 标量值）。
+pub const MAX_ROLE_CHARS: usize = 2000;
+
+/// 保存设置时的角色更新：缺省由 Kotlin 保留旧值，清空写空串，值写合法文本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RolePromptUpdate {
+    Omitted,
+    Clear,
+    Value(String),
+}
+
+impl RolePromptUpdate {
+    /// 界面显式提交角色文本；裁剪、空白清空与校验在保存前完成。
+    pub fn explicit(input: impl Into<String>) -> Self {
+        RolePromptUpdate::Value(input.into())
+    }
+}
 
 /// 来自 Kotlin 桥的设置摘要；`Ok` 时不含密钥或可逆材料。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +38,8 @@ pub enum SettingsState {
         base_url: String,
         model: String,
         has_key: bool,
+        /// 已保存并规范化的角色文本；未设置或清空为空串。
+        role_prompt: String,
     },
     Missing,
     Unreadable,
@@ -30,6 +49,13 @@ impl SettingsState {
     pub fn is_configured(&self) -> bool {
         matches!(self, SettingsState::Ok { has_key: true, .. })
     }
+
+    pub fn role_prompt(&self) -> &str {
+        match self {
+            SettingsState::Ok { role_prompt, .. } => role_prompt,
+            _ => "",
+        }
+    }
 }
 
 /// Rust 侧校验错误；Kotlin 的校验为权威。
@@ -37,6 +63,10 @@ impl SettingsState {
 pub enum SettingsError {
     Invalid,
     KeyRequired,
+    /// 角色设定超过 2000 字（role_too_long）。
+    RoleTooLong,
+    /// 角色设定包含不支持的字符（role_invalid）。
+    RoleInvalid,
 }
 
 /// `saveSettings` 响应中的错误码。
@@ -44,6 +74,10 @@ pub enum SettingsError {
 pub enum SaveSettingsError {
     Invalid,
     KeyRequired,
+    /// 角色设定超过 2000 字（role_too_long）。
+    RoleTooLong,
+    /// 角色设定包含不支持的字符（role_invalid）。
+    RoleInvalid,
     Storage,
 }
 
@@ -53,6 +87,7 @@ pub struct ValidatedSettings {
     pub model: String,
     /// 空白输入转为 `None`，请求里省略 `apiKey` 以保留同源旧密钥。
     pub api_key: Option<String>,
+    pub role_prompt: RolePromptUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,12 +192,32 @@ pub fn normalize_api_key(input: &str) -> Result<String, SettingsError> {
     Ok(trimmed.to_string())
 }
 
+/// 角色校验与规范化：裁剪首尾空白 → 全空白清空 → 长度（Unicode 标量）→ 控制字符。
+/// 仅允许 LF/CR/制表符作为控制字符；长度错误优先于控制字符错误。
+pub fn normalize_role_prompt(input: &str) -> Result<String, SettingsError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().count() > MAX_ROLE_CHARS {
+        return Err(SettingsError::RoleTooLong);
+    }
+    if trimmed
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+    {
+        return Err(SettingsError::RoleInvalid);
+    }
+    Ok(trimmed.to_string())
+}
+
 /// 界面保存前的校验与换源密钥规则；最终由 Kotlin 校验。
 pub fn validate_settings(
     current: &SettingsState,
     base_url: &str,
     model: &str,
     api_key: &str,
+    role_prompt: RolePromptUpdate,
 ) -> Result<ValidatedSettings, SettingsError> {
     let base_url = normalize_base_url(base_url)?;
     let model = normalize_model(model)?;
@@ -172,33 +227,41 @@ pub fn validate_settings(
     } else {
         Some(normalize_api_key(trimmed_key)?)
     };
-    if api_key.is_some() {
-        return Ok(ValidatedSettings {
-            base_url,
-            model,
-            api_key,
-        });
-    }
-    let retain_key = match current {
-        SettingsState::Ok {
-            base_url: saved_base,
-            has_key: true,
-            ..
-        } => match (origin_of(saved_base), origin_of(&base_url)) {
-            (Ok(saved_origin), Ok(new_origin)) => saved_origin == new_origin,
+    if api_key.is_none() {
+        let retain_key = match current {
+            SettingsState::Ok {
+                base_url: saved_base,
+                has_key: true,
+                ..
+            } => match (origin_of(saved_base), origin_of(&base_url)) {
+                (Ok(saved_origin), Ok(new_origin)) => saved_origin == new_origin,
+                _ => false,
+            },
             _ => false,
-        },
-        _ => false,
-    };
-    if retain_key {
-        Ok(ValidatedSettings {
-            base_url,
-            model,
-            api_key: None,
-        })
-    } else {
-        Err(SettingsError::KeyRequired)
+        };
+        if !retain_key {
+            return Err(SettingsError::KeyRequired);
+        }
     }
+    // 角色字段位于基础地址/模型/API Key 之后：密钥规则通过后才校验并规范化角色。
+    let role_prompt = match role_prompt {
+        RolePromptUpdate::Omitted => RolePromptUpdate::Omitted,
+        RolePromptUpdate::Clear => RolePromptUpdate::Clear,
+        RolePromptUpdate::Value(text) => {
+            let normalized = normalize_role_prompt(&text)?;
+            if normalized.is_empty() {
+                RolePromptUpdate::Clear
+            } else {
+                RolePromptUpdate::Value(normalized)
+            }
+        }
+    };
+    Ok(ValidatedSettings {
+        base_url,
+        model,
+        api_key,
+        role_prompt,
+    })
 }
 
 pub fn save_settings_request_json(settings: &ValidatedSettings) -> String {
@@ -209,11 +272,19 @@ pub fn save_settings_request_json(settings: &ValidatedSettings) -> String {
         model: &'a str,
         #[serde(rename = "apiKey", skip_serializing_if = "Option::is_none")]
         api_key: Option<&'a str>,
+        #[serde(rename = "rolePrompt", skip_serializing_if = "Option::is_none")]
+        role_prompt: Option<&'a str>,
     }
+    let role_prompt = match &settings.role_prompt {
+        RolePromptUpdate::Omitted => None,
+        RolePromptUpdate::Clear => Some(""),
+        RolePromptUpdate::Value(text) => Some(text.as_str()),
+    };
     serde_json::to_string(&Request {
         base_url: &settings.base_url,
         model: &settings.model,
         api_key: settings.api_key.as_deref(),
+        role_prompt,
     })
     .expect("settings request contains only strings")
 }
@@ -245,6 +316,8 @@ pub fn parse_save_settings_response(json: &str) -> Result<SettingsState, SaveSet
         Err(match raw.error.as_deref() {
             Some("invalid") => SaveSettingsError::Invalid,
             Some("key_required") => SaveSettingsError::KeyRequired,
+            Some("role_too_long") => SaveSettingsError::RoleTooLong,
+            Some("role_invalid") => SaveSettingsError::RoleInvalid,
             _ => SaveSettingsError::Storage,
         })
     }
@@ -259,17 +332,28 @@ fn summary_from_value(value: serde_json::Value) -> SettingsState {
         model: Option<String>,
         #[serde(rename = "hasKey")]
         has_key: Option<bool>,
+        #[serde(rename = "rolePrompt")]
+        role_prompt: Option<serde_json::Value>,
     }
     let Ok(raw) = serde_json::from_value::<Raw>(value) else {
         return SettingsState::Unreadable;
     };
     match raw.state.as_str() {
         "ok" => match (raw.base_url, raw.model, raw.has_key) {
-            (Some(base_url), Some(model), Some(has_key)) => SettingsState::Ok {
-                base_url,
-                model,
-                has_key,
-            },
+            (Some(base_url), Some(model), Some(has_key)) => {
+                let role_prompt = raw
+                    .role_prompt
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|text| normalize_role_prompt(text).ok())
+                    .unwrap_or_default();
+                SettingsState::Ok {
+                    base_url,
+                    model,
+                    has_key,
+                    role_prompt,
+                }
+            }
             _ => SettingsState::Unreadable,
         },
         "missing" => SettingsState::Missing,
@@ -289,8 +373,13 @@ pub fn prepare_request_config(base_url: &str, model: &str) -> Result<RequestConf
     })
 }
 
-/// 构造最小 chat completions 请求体：只含 model、messages、stream:false。
-pub fn build_request_body(model: &str, context: &[ContextMessage]) -> Result<String, ErrorCode> {
+/// 构造 chat completions 请求体：model、messages（首位按需 system）、stream:false。
+/// 空/全空白角色完全省略；角色使用裁剪后的文本，不进入对话上下文或历史。
+pub fn build_request_body(
+    model: &str,
+    context: &[ContextMessage],
+    role_prompt: &str,
+) -> Result<String, ErrorCode> {
     #[derive(Serialize)]
     struct Body<'a> {
         model: &'a str,
@@ -302,15 +391,21 @@ pub fn build_request_body(model: &str, context: &[ContextMessage]) -> Result<Str
         role: &'a str,
         content: &'a str,
     }
+    let role_prompt = role_prompt.trim();
+    let mut messages = Vec::with_capacity(context.len() + usize::from(!role_prompt.is_empty()));
+    if !role_prompt.is_empty() {
+        messages.push(BodyMessage {
+            role: "system",
+            content: role_prompt,
+        });
+    }
+    messages.extend(context.iter().map(|message| BodyMessage {
+        role: message.role.as_str(),
+        content: &message.content,
+    }));
     let body = Body {
         model,
-        messages: context
-            .iter()
-            .map(|message| BodyMessage {
-                role: message.role.as_str(),
-                content: &message.content,
-            })
-            .collect(),
+        messages,
         stream: false,
     };
     let json = serde_json::to_string(&body).map_err(|_| ErrorCode::Internal)?;
@@ -689,43 +784,173 @@ mod tests {
     }
 
     #[test]
+    fn role_prompt_validation_order_and_boundaries() {
+        assert_eq!(normalize_role_prompt(""), Ok(String::new()));
+        assert_eq!(normalize_role_prompt(" \t\r\n "), Ok(String::new()));
+        assert_eq!(normalize_role_prompt("\u{3000}\n"), Ok(String::new()));
+        assert_eq!(
+            normalize_role_prompt("  line1\nline2\tindented  "),
+            Ok("line1\nline2\tindented".to_string())
+        );
+        assert_eq!(
+            normalize_role_prompt("\n  line1\n  line2\n"),
+            Ok("line1\n  line2".to_string())
+        );
+
+        // 2000 个 Unicode 标量允许（即使 UTF-8 字节数超过 2000）；2001 拒绝。
+        let exact = "你".repeat(MAX_ROLE_CHARS);
+        assert_eq!(exact.chars().count(), MAX_ROLE_CHARS);
+        assert_eq!(
+            normalize_role_prompt(&format!("  {exact}  ")),
+            Ok(exact.clone())
+        );
+        assert_eq!(
+            normalize_role_prompt(&"你".repeat(MAX_ROLE_CHARS + 1)),
+            Err(SettingsError::RoleTooLong)
+        );
+        assert_eq!(
+            normalize_role_prompt(&"a".repeat(MAX_ROLE_CHARS + 1)),
+            Err(SettingsError::RoleTooLong)
+        );
+        // 全空白先于长度判定：超长全空白视为清空。
+        assert_eq!(
+            normalize_role_prompt(&" ".repeat(MAX_ROLE_CHARS + 1)),
+            Ok(String::new())
+        );
+        // 首尾裁剪后才计长度。
+        assert_eq!(
+            normalize_role_prompt(&format!(
+                "{}a{}",
+                " ".repeat(10),
+                "b".repeat(MAX_ROLE_CHARS - 1)
+            )),
+            Ok(format!("a{}", "b".repeat(MAX_ROLE_CHARS - 1)))
+        );
+
+        // 允许 LF/CR/制表符；内部其他控制字符拒绝。
+        assert_eq!(
+            normalize_role_prompt("line1\r\n\tline2"),
+            Ok("line1\r\n\tline2".to_string())
+        );
+        for bad in [
+            "\0", "a\0b", "a\u{1}b", "a\u{8}b", "a\u{b}b", "a\u{c}b", "a\u{7f}b", "a\u{85}b",
+            "a\u{9f}b", "  \0  ",
+        ] {
+            assert_eq!(
+                normalize_role_prompt(bad),
+                Err(SettingsError::RoleInvalid),
+                "{bad:?}"
+            );
+        }
+        // 长度错误优先于控制字符错误；恰好 2000 含控制字符报 role_invalid。
+        let over_with_control = format!("{}\0", "a".repeat(MAX_ROLE_CHARS));
+        assert_eq!(over_with_control.chars().count(), MAX_ROLE_CHARS + 1);
+        assert_eq!(
+            normalize_role_prompt(&over_with_control),
+            Err(SettingsError::RoleTooLong)
+        );
+        let exact_with_control = format!("{}\0", "a".repeat(MAX_ROLE_CHARS - 1));
+        assert_eq!(exact_with_control.chars().count(), MAX_ROLE_CHARS);
+        assert_eq!(
+            normalize_role_prompt(&exact_with_control),
+            Err(SettingsError::RoleInvalid)
+        );
+
+        assert_eq!(
+            RolePromptUpdate::explicit("  温和  "),
+            RolePromptUpdate::Value("  温和  ".to_string())
+        );
+        assert_eq!(
+            RolePromptUpdate::explicit(""),
+            RolePromptUpdate::Value(String::new())
+        );
+        assert_ne!(RolePromptUpdate::Clear, RolePromptUpdate::Omitted);
+    }
+
+    #[test]
     fn settings_validation_enforces_key_rules() {
         let ok_saved = SettingsState::Ok {
             base_url: "https://a.example/v1".to_string(),
             model: "m1".to_string(),
             has_key: true,
+            role_prompt: String::new(),
         };
 
         // 首次/缺失/不可读：密钥必填。
         for state in [SettingsState::Missing, SettingsState::Unreadable] {
             assert_eq!(
-                validate_settings(&state, "https://a.example", "m", "  "),
+                validate_settings(
+                    &state,
+                    "https://a.example",
+                    "m",
+                    "  ",
+                    RolePromptUpdate::Omitted
+                ),
                 Err(SettingsError::KeyRequired)
             );
-            let validated = validate_settings(&state, "https://a.example", " m ", " sk ").unwrap();
+            let validated = validate_settings(
+                &state,
+                "https://a.example",
+                " m ",
+                " sk ",
+                RolePromptUpdate::Omitted,
+            )
+            .unwrap();
             assert_eq!(validated.base_url, "https://a.example");
             assert_eq!(validated.model, "m");
             assert_eq!(validated.api_key.as_deref(), Some("sk"));
         }
 
         // 同源只改路径/模型可留空密钥；换源留空必须拒绝。
-        let same = validate_settings(&ok_saved, "https://A.example:443/v2/", "m2", "").unwrap();
+        let same = validate_settings(
+            &ok_saved,
+            "https://A.example:443/v2/",
+            "m2",
+            "",
+            RolePromptUpdate::Omitted,
+        )
+        .unwrap();
         assert_eq!(same.base_url, "https://a.example/v2");
         assert_eq!(same.api_key, None);
         assert_eq!(
-            validate_settings(&ok_saved, "https://a.example:8443/v1", "m2", ""),
+            validate_settings(
+                &ok_saved,
+                "https://a.example:8443/v1",
+                "m2",
+                "",
+                RolePromptUpdate::Omitted
+            ),
             Err(SettingsError::KeyRequired)
         );
         assert_eq!(
-            validate_settings(&ok_saved, "https://b.example/v1", "m2", "  "),
+            validate_settings(
+                &ok_saved,
+                "https://b.example/v1",
+                "m2",
+                "  ",
+                RolePromptUpdate::Omitted
+            ),
             Err(SettingsError::KeyRequired)
         );
 
         // 换源或同源填写新密钥都允许并覆盖。
-        let replaced = validate_settings(&ok_saved, "https://b.example/v1", "m2", " new ").unwrap();
+        let replaced = validate_settings(
+            &ok_saved,
+            "https://b.example/v1",
+            "m2",
+            " new ",
+            RolePromptUpdate::Omitted,
+        )
+        .unwrap();
         assert_eq!(replaced.api_key.as_deref(), Some("new"));
-        let replaced_same =
-            validate_settings(&ok_saved, "https://a.example/v2", "m2", "new").unwrap();
+        let replaced_same = validate_settings(
+            &ok_saved,
+            "https://a.example/v2",
+            "m2",
+            "new",
+            RolePromptUpdate::Omitted,
+        )
+        .unwrap();
         assert_eq!(replaced_same.api_key.as_deref(), Some("new"));
 
         // 已保存但无密钥时留空仍需新密钥。
@@ -733,24 +958,217 @@ mod tests {
             base_url: "https://a.example/v1".to_string(),
             model: "m1".to_string(),
             has_key: false,
+            role_prompt: String::new(),
         };
         assert_eq!(
-            validate_settings(&keyless, "https://a.example/v2", "m2", ""),
+            validate_settings(
+                &keyless,
+                "https://a.example/v2",
+                "m2",
+                "",
+                RolePromptUpdate::Omitted
+            ),
             Err(SettingsError::KeyRequired)
         );
 
         // 非法字段一律 invalid。
         assert_eq!(
-            validate_settings(&ok_saved, "http://a.example", "m2", "k"),
+            validate_settings(
+                &ok_saved,
+                "http://a.example",
+                "m2",
+                "k",
+                RolePromptUpdate::Omitted
+            ),
             Err(SettingsError::Invalid)
         );
         assert_eq!(
-            validate_settings(&ok_saved, "https://a.example", "", "k"),
+            validate_settings(
+                &ok_saved,
+                "https://a.example",
+                "",
+                "k",
+                RolePromptUpdate::Omitted
+            ),
             Err(SettingsError::Invalid)
         );
         assert_eq!(
-            validate_settings(&ok_saved, "https://a.example", "m2", "k\nk"),
+            validate_settings(
+                &ok_saved,
+                "https://a.example",
+                "m2",
+                "k\nk",
+                RolePromptUpdate::Omitted
+            ),
             Err(SettingsError::Invalid)
+        );
+    }
+
+    #[test]
+    fn role_setting_validation_follows_field_order_and_normalizes_role() {
+        let saved_with_key = SettingsState::Ok {
+            base_url: "https://a.example/v1".to_string(),
+            model: "m".to_string(),
+            has_key: true,
+            role_prompt: "旧角色".to_string(),
+        };
+        let too_long = "a".repeat(MAX_ROLE_CHARS + 1);
+        let invalid = "bad\0role".to_string();
+
+        // 字段顺序：基础地址 → 模型名 → API Key/换源规则 → 角色；首个错误优先。
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "http://a.example",
+                "m",
+                "",
+                RolePromptUpdate::explicit(too_long.as_str())
+            ),
+            Err(SettingsError::Invalid)
+        );
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "https://a.example",
+                "",
+                "",
+                RolePromptUpdate::explicit(invalid.as_str())
+            ),
+            Err(SettingsError::Invalid)
+        );
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "https://a.example/v2",
+                "m",
+                "bad\nkey",
+                RolePromptUpdate::explicit(too_long.as_str())
+            ),
+            Err(SettingsError::Invalid)
+        );
+        assert_eq!(
+            validate_settings(
+                &SettingsState::Missing,
+                "https://a.example",
+                "m",
+                "",
+                RolePromptUpdate::explicit(too_long.as_str())
+            ),
+            Err(SettingsError::KeyRequired)
+        );
+        assert_eq!(
+            validate_settings(
+                &SettingsState::Missing,
+                "https://a.example",
+                "m",
+                "",
+                RolePromptUpdate::explicit(invalid.as_str())
+            ),
+            Err(SettingsError::KeyRequired)
+        );
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "https://b.example/v1",
+                "m",
+                "",
+                RolePromptUpdate::explicit(invalid.as_str())
+            ),
+            Err(SettingsError::KeyRequired)
+        );
+
+        // 密钥通过后校验角色；合法角色裁剪首尾空白并保留内部换行/缩进。
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "https://a.example/v2",
+                "m",
+                "",
+                RolePromptUpdate::explicit(too_long.as_str())
+            ),
+            Err(SettingsError::RoleTooLong)
+        );
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "https://a.example/v2",
+                "m",
+                "k",
+                RolePromptUpdate::explicit(invalid.as_str())
+            ),
+            Err(SettingsError::RoleInvalid)
+        );
+        let normalized = validate_settings(
+            &SettingsState::Missing,
+            "https://a.example",
+            "m",
+            "k",
+            RolePromptUpdate::explicit("  第一行\n  第二行  "),
+        )
+        .unwrap();
+        assert_eq!(
+            normalized.role_prompt,
+            RolePromptUpdate::Value("第一行\n  第二行".to_string())
+        );
+        assert_eq!(normalized.api_key.as_deref(), Some("k"));
+
+        let whitespace = validate_settings(
+            &saved_with_key,
+            "https://a.example/v2",
+            "m",
+            "",
+            RolePromptUpdate::explicit(" \n\t "),
+        )
+        .unwrap();
+        assert_eq!(whitespace.role_prompt, RolePromptUpdate::Clear);
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "https://a.example/v2",
+                "m",
+                "",
+                RolePromptUpdate::Omitted
+            )
+            .unwrap()
+            .role_prompt,
+            RolePromptUpdate::Omitted
+        );
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "https://a.example/v2",
+                "m",
+                "",
+                RolePromptUpdate::Clear
+            )
+            .unwrap()
+            .role_prompt,
+            RolePromptUpdate::Clear
+        );
+
+        // 2000 字边界允许；2001 字拒绝且不静默截断。
+        let exact = "你".repeat(MAX_ROLE_CHARS);
+        let max_valid = validate_settings(
+            &SettingsState::Missing,
+            "https://a.example",
+            "m",
+            "k",
+            RolePromptUpdate::explicit(exact.as_str()),
+        )
+        .unwrap();
+        assert_eq!(
+            max_valid.role_prompt,
+            RolePromptUpdate::Value(exact.clone())
+        );
+        assert_eq!(
+            validate_settings(
+                &SettingsState::Missing,
+                "https://a.example",
+                "m",
+                "k",
+                RolePromptUpdate::explicit(&"你".repeat(MAX_ROLE_CHARS + 1))
+            ),
+            Err(SettingsError::RoleTooLong)
         );
     }
 
@@ -760,6 +1178,7 @@ mod tests {
             base_url: "https://a.example/v1".to_string(),
             model: "m".to_string(),
             api_key: None,
+            role_prompt: RolePromptUpdate::Omitted,
         };
         assert_eq!(
             save_settings_request_json(&without_key),
@@ -769,11 +1188,41 @@ mod tests {
             base_url: "https://a.example/v1".to_string(),
             model: "m".to_string(),
             api_key: Some("sk-1".to_string()),
+            role_prompt: RolePromptUpdate::Omitted,
         };
         assert_eq!(
             save_settings_request_json(&with_key),
             r#"{"baseUrl":"https://a.example/v1","model":"m","apiKey":"sk-1"}"#
         );
+    }
+
+    #[test]
+    fn settings_request_json_carries_role_when_explicit() {
+        let cleared = ValidatedSettings {
+            base_url: "https://a.example/v1".to_string(),
+            model: "m".to_string(),
+            api_key: None,
+            role_prompt: RolePromptUpdate::Clear,
+        };
+        assert_eq!(
+            save_settings_request_json(&cleared),
+            r#"{"baseUrl":"https://a.example/v1","model":"m","rolePrompt":""}"#
+        );
+        let with_role = ValidatedSettings {
+            base_url: "https://a.example/v1".to_string(),
+            model: "m".to_string(),
+            api_key: Some("sk-1".to_string()),
+            role_prompt: RolePromptUpdate::Value("温和\n简洁 \"助手\"".to_string()),
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&save_settings_request_json(&with_role)).unwrap();
+        assert_eq!(value["baseUrl"], "https://a.example/v1");
+        assert_eq!(value["model"], "m");
+        assert_eq!(value["apiKey"], "sk-1");
+        assert_eq!(value["rolePrompt"], "温和\n简洁 \"助手\"");
+        assert_eq!(value.as_object().unwrap().len(), 4);
+        assert!(value.get("reasoningEffort").is_none());
+        assert!(value.get("streamEnabled").is_none());
     }
 
     #[test]
@@ -786,6 +1235,7 @@ mod tests {
                 base_url: "https://a.example".to_string(),
                 model: "m".to_string(),
                 has_key: true,
+                role_prompt: String::new(),
             }
         );
         assert_eq!(
@@ -814,6 +1264,64 @@ mod tests {
     }
 
     #[test]
+    fn summary_role_prompt_is_optional_normalized_and_tolerates_invalid_values() {
+        let target = |role_json: &str| {
+            parse_settings_summary(&format!(
+                r#"{{"state":"ok","baseUrl":"https://api.example.com/v1","model":"deepseek-v4-flash","hasKey":true,"rolePrompt":{role_json}}}"#
+            ))
+        };
+        let expected = |role_prompt: String| SettingsState::Ok {
+            base_url: "https://api.example.com/v1".to_string(),
+            model: "deepseek-v4-flash".to_string(),
+            has_key: true,
+            role_prompt,
+        };
+        let valid_json = serde_json::to_string("  第一行\n  第二行  ").unwrap();
+        assert_eq!(
+            target(&valid_json),
+            expected("第一行\n  第二行".to_string())
+        );
+        assert_eq!(target(r#""""#), expected(String::new()));
+        assert_eq!(target(r#"" \n\t ""#), expected(String::new()));
+        assert_eq!(target(r#"null"#), expected(String::new()));
+        assert_eq!(target("1"), expected(String::new()));
+        assert_eq!(target("true"), expected(String::new()));
+        assert_eq!(target("[]"), expected(String::new()));
+        assert_eq!(target("{}"), expected(String::new()));
+        let too_long = serde_json::to_string(&"a".repeat(MAX_ROLE_CHARS + 1)).unwrap();
+        assert_eq!(target(&too_long), expected(String::new()));
+        for invalid in ["bad\0role", "bad\u{0001}role", "bad\u{7f}role"] {
+            let json = serde_json::to_string(invalid).unwrap();
+            assert_eq!(target(&json), expected(String::new()), "{invalid:?}");
+        }
+        // 缺失 rolePrompt 按空；角色不依赖服务/模型目标，也不受 hasKey 影响。
+        let missing = parse_settings_summary(
+            r#"{"state":"ok","baseUrl":"https://api.example.com/v1","model":"deepseek-v4-flash","hasKey":false}"#,
+        );
+        assert_eq!(
+            missing,
+            SettingsState::Ok {
+                base_url: "https://api.example.com/v1".to_string(),
+                model: "deepseek-v4-flash".to_string(),
+                has_key: false,
+                role_prompt: String::new(),
+            }
+        );
+        let role_kept = parse_settings_summary(
+            r#"{"state":"ok","baseUrl":"https://api.example.com/v1","model":"deepseek-v4-flash","hasKey":false,"rolePrompt":"保留角色"}"#,
+        );
+        assert_eq!(
+            role_kept,
+            SettingsState::Ok {
+                base_url: "https://api.example.com/v1".to_string(),
+                model: "deepseek-v4-flash".to_string(),
+                has_key: false,
+                role_prompt: "保留角色".to_string(),
+            }
+        );
+    }
+
+    #[test]
     fn save_settings_response_parsing() {
         let ok = parse_save_settings_response(
             r#"{"ok":true,"summary":{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true}}"#,
@@ -825,6 +1333,7 @@ mod tests {
                 base_url: "https://a.example".to_string(),
                 model: "m".to_string(),
                 has_key: true,
+                role_prompt: String::new(),
             }
         );
         assert_eq!(
@@ -836,8 +1345,28 @@ mod tests {
             Err(SaveSettingsError::KeyRequired)
         );
         assert_eq!(
+            parse_save_settings_response(r#"{"ok":false,"error":"role_too_long"}"#),
+            Err(SaveSettingsError::RoleTooLong)
+        );
+        assert_eq!(
+            parse_save_settings_response(r#"{"ok":false,"error":"role_invalid"}"#),
+            Err(SaveSettingsError::RoleInvalid)
+        );
+        assert_eq!(
             parse_save_settings_response(r#"{"ok":false,"error":"storage"}"#),
             Err(SaveSettingsError::Storage)
+        );
+        assert_eq!(
+            parse_save_settings_response(
+                r#"{"ok":true,"summary":{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true,"rolePrompt":"温和"}}"#
+            )
+            .unwrap(),
+            SettingsState::Ok {
+                base_url: "https://a.example".to_string(),
+                model: "m".to_string(),
+                has_key: true,
+                role_prompt: "温和".to_string(),
+            }
         );
         for bad in [
             "",
@@ -872,7 +1401,7 @@ mod tests {
                 content: "again".to_string(),
             },
         ];
-        let body = build_request_body("m", &context).unwrap();
+        let body = build_request_body("m", &context, "").unwrap();
         assert_eq!(
             body,
             r#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"again"}],"stream":false}"#
@@ -890,6 +1419,129 @@ mod tests {
     }
 
     #[test]
+    fn request_body_puts_optional_system_first_and_omits_empty_role() {
+        let context = vec![
+            ContextMessage {
+                role: Role::User,
+                content: "hi".to_string(),
+            },
+            ContextMessage {
+                role: Role::Assistant,
+                content: "yo".to_string(),
+            },
+            ContextMessage {
+                role: Role::User,
+                content: "again".to_string(),
+            },
+        ];
+        for role in ["", " \t\n\r ", "\u{3000}"] {
+            let body = build_request_body("m", &context, role).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let messages = value["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 3, "{role:?}");
+            assert!(messages.iter().all(|message| message["role"] != "system"));
+            assert_eq!(messages[0]["role"], "user");
+            assert_eq!(messages[0]["content"], "hi");
+            assert_eq!(value.as_object().unwrap().len(), 3);
+        }
+
+        let body = build_request_body("m", &context, "  温和\n简洁\t助手  ").unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(
+            messages[0],
+            serde_json::json!({"role": "system", "content": "温和\n简洁\t助手"})
+        );
+        assert_eq!(
+            messages[1],
+            serde_json::json!({"role": "user", "content": "hi"})
+        );
+        assert_eq!(
+            messages[2],
+            serde_json::json!({"role": "assistant", "content": "yo"})
+        );
+        assert_eq!(
+            messages[3],
+            serde_json::json!({"role": "user", "content": "again"})
+        );
+        assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), 1);
+        assert!(messages.iter().all(|m| m["role"] != "developer"));
+        let object = value.as_object().unwrap();
+        assert_eq!(object.len(), 3);
+        assert!(!object.contains_key("system"));
+        assert!(!object.contains_key("reasoning_effort"));
+        assert!(!object.contains_key("stream_options"));
+        assert_eq!(value["stream"], false);
+        for message in messages {
+            assert_eq!(message.as_object().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn request_body_role_max_and_context_budget_fit_request_limit() {
+        let role = "你".repeat(MAX_ROLE_CHARS);
+        let context = vec![
+            ContextMessage {
+                role: Role::User,
+                content: "你".repeat(2000),
+            },
+            ContextMessage {
+                role: Role::Assistant,
+                content: "你".repeat(2000),
+            },
+            ContextMessage {
+                role: Role::User,
+                content: "你".repeat(2000),
+            },
+        ];
+        let body = build_request_body("m", &context, &role).unwrap();
+        assert!(body.len() < MAX_REQUEST_BODY_BYTES);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(
+            messages[0]["content"].as_str().unwrap().chars().count(),
+            MAX_ROLE_CHARS
+        );
+        let context_chars: usize = messages[1..]
+            .iter()
+            .map(|message| message["content"].as_str().unwrap().chars().count())
+            .sum();
+        assert_eq!(context_chars, 6000);
+
+        // 高转义上下文 + 最大角色仍在 64 KiB 内。
+        let control_context = vec![
+            ContextMessage {
+                role: Role::User,
+                content: "\0".repeat(2000),
+            },
+            ContextMessage {
+                role: Role::Assistant,
+                content: "\0".repeat(2000),
+            },
+            ContextMessage {
+                role: Role::User,
+                content: "\0".repeat(2000),
+            },
+        ];
+        let body = build_request_body("m", &control_context, &role).unwrap();
+        assert!(body.len() < MAX_REQUEST_BODY_BYTES);
+
+        // 角色计入 64 KiB 总限：同一内容无角色可发，加最大角色后超限。
+        let large_context = vec![ContextMessage {
+            role: Role::User,
+            content: "x".repeat(65_000),
+        }];
+        assert!(build_request_body("m", &large_context, "").is_ok());
+        assert_eq!(
+            build_request_body("m", &large_context, &"r".repeat(MAX_ROLE_CHARS)),
+            Err(ErrorCode::TooLarge)
+        );
+    }
+
+    #[test]
     fn request_body_escapes_content_and_enforces_size_limit() {
         let tricky = "quote \" backslash \\ newline \n unicode 你好 😀".to_string();
         let body = build_request_body(
@@ -898,6 +1550,7 @@ mod tests {
                 role: Role::User,
                 content: tricky.clone(),
             }],
+            "",
         )
         .unwrap();
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -912,7 +1565,8 @@ mod tests {
             &[ContextMessage {
                 role: Role::User,
                 content: fits
-            }]
+            }],
+            ""
         )
         .is_ok());
         let too_big = "x".repeat(66_000);
@@ -922,7 +1576,8 @@ mod tests {
                 &[ContextMessage {
                     role: Role::User,
                     content: too_big
-                }]
+                }],
+                ""
             ),
             Err(ErrorCode::TooLarge)
         );
