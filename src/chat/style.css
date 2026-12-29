@@ -67,6 +67,32 @@
   border: 1px solid var(--outline);
 }
 
+.chat-bubble-partial {
+  border: 1px dashed var(--outline-strong);
+}
+
+.chat-partial {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.chat-partial-badge {
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 4px 12px;
+  border-radius: var(--radius-bubble);
+  background-color: var(--warning-container);
+  color: var(--warning);
+  font-size: 0.8125rem;
+  line-height: 1.538;
+  font-weight: 500;
+  text-align: center;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+
 .chat-banner {
   width: 100%;
   padding: 12px 16px;
@@ -126,6 +152,15 @@
   justify-content: center;
   padding: 8px 0;
   text-align: center;
+  color: var(--muted);
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.chat-streaming-status {
+  padding: 0;
+  text-align: left;
   color: var(--muted);
   font-size: 0.9375rem;
   line-height: 1.6;
@@ -374,4 +409,79 @@
 
 .settings-save {
   width: 100%;
+}
+
+.settings-toggle-group {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.settings-toggle-state {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.538;
+  overflow-wrap: anywhere;
+}
+
+.settings-switch {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 52px;
+  height: var(--tap);
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-m);
+  background-color: transparent;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.settings-switch-track {
+  position: relative;
+  display: block;
+  width: 52px;
+  height: 30px;
+  box-sizing: border-box;
+  border: 1px solid var(--outline-strong);
+  border-radius: var(--radius-bubble);
+  background-color: var(--disabled-bg);
+}
+
+.settings-switch-knob {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background-color: var(--on-primary);
+}
+
+.settings-switch-on .settings-switch-track {
+  border-color: var(--primary);
+  background-color: var(--primary);
+}
+
+.settings-switch-on .settings-switch-knob {
+  left: 25px;
+}
+
+.settings-switch:disabled {
+  cursor: default;
+}
+
+.settings-switch:disabled .settings-switch-track {
+  border-color: var(--outline);
+  background-color: var(--disabled-bg);
+}
+
+.settings-switch:disabled .settings-switch-knob {
+  background-color: var(--surface);
 }
