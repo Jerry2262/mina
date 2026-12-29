@@ -39,8 +39,9 @@ import time
 import traceback
 import urllib.request
 
-from harness import (HOME_TEXT, MAINTENANCE_LABEL, PKG, Session, find_text_node,
-                     node_center, pkg_nodes, require, sha256, until)
+from harness import (PKG, Session, assert_chat_root, find_text_node,
+                     node_center, open_maintenance_from_menu, pkg_nodes,
+                     require, sha256, until, wait_chat_root)
 from host import installed_version
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -256,15 +257,15 @@ def click(session, label, timeout=10):
 
 
 def open_maintenance(session, timeout=15):
-    node = find_text_node(session.device, (MAINTENANCE_LABEL,), timeout=timeout)
-    session.device.click(*node_center(node))
-    find_text_node(session.device, (CHECK,), timeout=timeout)
+    open_maintenance_from_menu(session.device, timeout=timeout)
 
 
-def leave_to_home(session, timeout=10):
+def leave_to_chat(session, timeout=10):
+    """维护页系统返回应回到对话主界面（#13 后无首页）。"""
     session.device.press('back')
-    require(session.device(text=HOME_TEXT, packageName=PKG).wait(timeout=timeout),
-            '维护页返回未回到首页')
+    wait_chat_root(session.device, timeout=timeout)
+    require(session.device.app_current().get('package') == PKG,
+            '维护页返回未回到应用对话主界面')
 
 
 class DeviceNetwork:
@@ -515,8 +516,7 @@ class UpdateRun:
 
     def run(self):
         self.session.launch()
-        require(self.session.device(text=HOME_TEXT, packageName=PKG).wait(timeout=10),
-                '首页未显示')
+        assert_chat_root(self.session.device)
         open_maintenance(self.session)
         self.initial_state()
         self.scenario_online_check()
@@ -554,7 +554,7 @@ class UpdateRun:
         session.device.screenshot(str(self.out / 'found.png'))
 
         obs.start_phase('leave-finished')
-        leave_to_home(session)
+        leave_to_chat(session)
         open_maintenance(session)
         self.initial_state('离开维护页再返回后出现过期状态')
         self.pass_scenario(
@@ -681,7 +681,7 @@ class UpdateRun:
             lambda s: bool(PROGRESS_PATTERN.fullmatch(s['status'] or '')),
             '第二次下载未显示真实字节进度', 20)
         require(snap['progress'] is not None, '下载中未显示进度条')
-        leave_to_home(session)
+        leave_to_chat(session)
         obs.start_phase('after-leave')
         open_maintenance(session)
         self.initial_state('下载中离开维护页，返回后出现过期进行中状态或虚假进度')

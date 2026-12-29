@@ -1,8 +1,8 @@
 """覆盖验证：已发布旧 APK → 新候选 APK（支持同版本回归与真实升级）。
 
 仅用于专用自动化 AVD（需要 adb root 读取发布包私有文件）。脚本从两个 APK 读取版本，
-验证同签名覆盖安装（不卸载、不清数据）保留旧 2048 存档与诊断文件、首页显示对话/
-维护入口且无 2048/演示、聊天配置为未配置、安装后的版本与 APK 哈希匹配，并复用发布包
+验证同签名覆盖安装（不卸载、不清数据）保留旧 2048 存档与诊断文件、对话主界面经“更多”
+可达设置/更新与诊断且无 2048/演示/旧首页、聊天配置为未配置、安装后的版本与 APK 哈希匹配，并复用发布包
 的测试 CA 排除检查。本地验收不等于公开发布。
 
 用法：
@@ -25,9 +25,8 @@ import traceback
 
 import uiautomator2 as u2
 
-from harness import (CHAT_ENTRY_LABELS, MAINTENANCE_LABEL, PKG,
-                     assert_home_entries, find_text_node, node_center, require,
-                     sha256, until)
+from harness import (PKG, assert_chat_root, find_text_node, open_more_menu,
+                     close_more_menu, require, sha256, until)
 from smoke import assert_release_payload
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -165,16 +164,16 @@ def execute(old_apk, new_apk, out, serial, avd):
 
         adb.text('shell', 'am', 'start', '-W', '-n', f'{PKG}/.MainActivity', timeout=60)
         device = u2.connect(serial)
-        require(device(text='mina', packageName=PKG).wait(timeout=25), '新包首页未渲染')
-        assert_home_entries(device)
-        (out / 'home.xml').write_text(device.dump_hierarchy())
-        device.screenshot(str(out / 'home.png'))
-        chat_node = find_text_node(device, CHAT_ENTRY_LABELS, timeout=10)
-        device.click(*node_center(chat_node))
+        find_text_node(device, ('更多',), timeout=25)
+        assert_chat_root(device)
+        (out / 'root.xml').write_text(device.dump_hierarchy())
+        device.screenshot(str(out / 'root.png'))
         find_text_node(device, ('尚未连接模型',), timeout=10, exact=False)
+        find_text_node(device, ('去设置',), timeout=10)
         (out / 'chat-unconfigured.xml').write_text(device.dump_hierarchy())
-        device.press('back')
-        find_text_node(device, (MAINTENANCE_LABEL,), timeout=10)
+        settings, maintenance = open_more_menu(device)
+        require(settings.get('enabled') != 'false', '升级后“设置”菜单项不可用')
+        close_more_menu(device)
 
         save_after = root_file(adb, OLD_SAVE_PATH)
         require(save_after is not None, '覆盖后旧 2048 存档丢失')
@@ -216,13 +215,13 @@ def execute(old_apk, new_apk, out, serial, avd):
             'sameSignatureInstallR': True,
             'eventsBefore': [event.get('event') for event in before_events],
             'eventsAfter': [event.get('event') for event in after_events],
-            'homeHasChatAndMaintenanceNoDemo': True,
+            'rootHasMoreMenuSettingsAndMaintenanceNoDemo': True,
             'elapsedSeconds': round(time.monotonic() - started, 1),
         })
         status = 'PASS'
         kind = '升级' if upgrade_kind == 'upgrade' else '同版本覆盖'
         print(f'PASS 覆盖{kind}：旧 {old_version}/{old_code} → 新 {new_version}/{new_code} '
-              f'同签名，旧 2048 存档与诊断文件保留，首页对话/维护入口且无 2048/演示，'
+              f'同签名，旧 2048 存档与诊断文件保留，对话主界面更多菜单含设置/更新与诊断且无 2048/演示，'
               '聊天配置未配置，测试 CA 未泄漏', flush=True)
     except Exception as exc:
         failure = exc
