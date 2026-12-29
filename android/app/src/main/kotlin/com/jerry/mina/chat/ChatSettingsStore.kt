@@ -13,6 +13,7 @@ internal data class ChatSettings(
     val model: String,
     val apiKey: String,
     val source: String,
+    val reasoningEffort: String? = null,
 )
 
 /**
@@ -53,7 +54,27 @@ internal class ChatSettingsStore(
                 current == null || sourceChanged -> return failure("key_required")
                 else -> current.apiKey
             }
-            val settings = ChatSettings(request.baseUrl.canonical, request.model, key, request.baseUrl.source)
+            val preservedEffort = if (
+                current != null &&
+                ChatRules.isReasoningEffortTarget(request.baseUrl.canonical, request.model) &&
+                ChatRules.isReasoningEffortTarget(current.baseUrl, current.model)
+            ) {
+                current.reasoningEffort
+            } else {
+                null
+            }
+            val reasoningEffort = when (val update = request.reasoningEffort) {
+                ReasoningEffortUpdate.Omitted -> preservedEffort
+                ReasoningEffortUpdate.Clear -> null
+                is ReasoningEffortUpdate.Value -> update.value
+            }
+            val settings = ChatSettings(
+                request.baseUrl.canonical,
+                request.model,
+                key,
+                request.baseUrl.source,
+                reasoningEffort,
+            )
             val plaintext = encodeSettings(settings)
             writer(file, seal(plaintext, requireExistingKey = current != null))
             JSONObject()
@@ -99,13 +120,15 @@ internal class ChatSettingsStore(
         return cipher.decrypt(sealed, AAD)
     }
 
-    private fun encodeSettings(settings: ChatSettings): ByteArray = JSONObject()
-        .put("version", SETTINGS_VERSION)
-        .put("base_url", settings.baseUrl)
-        .put("model", settings.model)
-        .put("api_key", settings.apiKey)
-        .toString()
-        .toByteArray(Charsets.UTF_8)
+    private fun encodeSettings(settings: ChatSettings): ByteArray {
+        val json = JSONObject()
+            .put("version", SETTINGS_VERSION)
+            .put("base_url", settings.baseUrl)
+            .put("model", settings.model)
+            .put("api_key", settings.apiKey)
+        effectiveReasoningEffort(settings)?.let { json.put("reasoning_effort", it) }
+        return json.toString().toByteArray(Charsets.UTF_8)
+    }
 
     private fun decodeSettings(plaintext: ByteArray): ChatSettings? {
         return try {
@@ -115,17 +138,31 @@ internal class ChatSettingsStore(
             val base = ChatRules.parseBaseUrl(json.opt("base_url") as? String ?: return null) ?: return null
             val model = ChatRules.normalizeModel(json.opt("model") as? String ?: return null) ?: return null
             val apiKey = ChatRules.normalizeApiKey(json.opt("api_key") as? String ?: return null) ?: return null
-            ChatSettings(base.canonical, model, apiKey, base.source)
+            val reasoningEffort = (json.opt("reasoning_effort") as? String)?.takeIf {
+                ChatRules.isValidReasoningEffort(it) &&
+                    ChatRules.isReasoningEffortTarget(base.canonical, model)
+            }
+            ChatSettings(base.canonical, model, apiKey, base.source, reasoningEffort)
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun summaryJson(settings: ChatSettings): JSONObject = JSONObject()
-        .put("state", "ok")
-        .put("baseUrl", settings.baseUrl)
-        .put("model", settings.model)
-        .put("hasKey", settings.apiKey.isNotEmpty())
+    private fun summaryJson(settings: ChatSettings): JSONObject {
+        val json = JSONObject()
+            .put("state", "ok")
+            .put("baseUrl", settings.baseUrl)
+            .put("model", settings.model)
+            .put("hasKey", settings.apiKey.isNotEmpty())
+        effectiveReasoningEffort(settings)?.let { json.put("reasoningEffort", it) }
+        return json
+    }
+
+    private fun effectiveReasoningEffort(settings: ChatSettings): String? {
+        val effort = settings.reasoningEffort ?: return null
+        if (!ChatRules.isValidReasoningEffort(effort)) return null
+        return effort.takeIf { ChatRules.isReasoningEffortTarget(settings.baseUrl, settings.model) }
+    }
 
     private fun parseSaveRequest(requestJson: String): SaveRequest? {
         return try {
@@ -137,15 +174,37 @@ internal class ChatSettingsStore(
                 else -> json.opt("apiKey") as? String ?: return null
             }
             val apiKey = if (rawKey == null || rawKey.isBlank()) null else ChatRules.normalizeApiKey(rawKey) ?: return null
-            SaveRequest(base, model, apiKey)
+            val target = ChatRules.isReasoningEffortTarget(base.canonical, model)
+            val reasoningEffort = parseReasoningEffortUpdate(json, target) ?: return null
+            SaveRequest(base, model, apiKey, reasoningEffort)
         } catch (_: Exception) {
             null
         }
     }
 
+    private fun parseReasoningEffortUpdate(json: JSONObject, target: Boolean): ReasoningEffortUpdate? {
+        if (!json.has("reasoningEffort")) return ReasoningEffortUpdate.Omitted
+        if (json.isNull("reasoningEffort")) return ReasoningEffortUpdate.Clear
+        val value = json.opt("reasoningEffort") as? String ?: return null
+        if (value.isEmpty()) return ReasoningEffortUpdate.Clear
+        if (!target || !ChatRules.isValidReasoningEffort(value)) return null
+        return ReasoningEffortUpdate.Value(value)
+    }
+
     private fun failure(code: String): String = "{\"ok\":false,\"error\":\"$code\"}"
 
-    private data class SaveRequest(val baseUrl: ChatRules.BaseUrl, val model: String, val apiKey: String?)
+    private sealed interface ReasoningEffortUpdate {
+        data object Omitted : ReasoningEffortUpdate
+        data object Clear : ReasoningEffortUpdate
+        data class Value(val value: String) : ReasoningEffortUpdate
+    }
+
+    private data class SaveRequest(
+        val baseUrl: ChatRules.BaseUrl,
+        val model: String,
+        val apiKey: String?,
+        val reasoningEffort: ReasoningEffortUpdate,
+    )
 
     private sealed interface State {
         data object Missing : State

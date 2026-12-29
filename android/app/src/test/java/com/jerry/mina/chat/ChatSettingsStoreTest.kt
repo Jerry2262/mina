@@ -1,5 +1,6 @@
 package com.jerry.mina.chat
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -35,6 +36,20 @@ class ChatSettingsStoreTest {
         return json.toString()
     }
 
+    private fun effortRequest(
+        baseUrl: String,
+        model: String,
+        reasoningEffort: Any?,
+        apiKey: String? = null,
+    ): String {
+        val json = JSONObject()
+            .put("baseUrl", baseUrl)
+            .put("model", model)
+            .put("reasoningEffort", if (reasoningEffort == null) JSONObject.NULL else reasoningEffort)
+        if (apiKey != null) json.put("apiKey", apiKey)
+        return json.toString()
+    }
+
     private fun saveError(store: ChatSettingsStore, json: String): String {
         val result = JSONObject(store.save(json))
         assertFalse(result.getBoolean("ok"))
@@ -46,13 +61,21 @@ class ChatSettingsStoreTest {
         baseUrl: String,
         model: String,
         hasKey: Boolean = true,
+        reasoningEffort: String? = null,
     ) {
         val summary = JSONObject(store.summary())
-        assertEquals(setOf("state", "baseUrl", "model", "hasKey"), summary.keySet())
+        val expectedKeys = mutableSetOf("state", "baseUrl", "model", "hasKey")
+        if (reasoningEffort != null) expectedKeys += "reasoningEffort"
+        assertEquals(expectedKeys, summary.keySet())
         assertEquals("ok", summary.getString("state"))
         assertEquals(baseUrl, summary.getString("baseUrl"))
         assertEquals(model, summary.getString("model"))
         assertEquals(hasKey, summary.getBoolean("hasKey"))
+        if (reasoningEffort != null) {
+            assertEquals(reasoningEffort, summary.getString("reasoningEffort"))
+        } else {
+            assertFalse(summary.has("reasoningEffort"))
+        }
     }
 
     @Test
@@ -390,12 +413,291 @@ class ChatSettingsStoreTest {
             (snapshot.model == "m2" && snapshot.apiKey == "sk-key-2222")
         assertTrue("mixed configuration: ${snapshot.model}/${snapshot.apiKey}", consistent)
     }
+
+    @Test
+    fun targetReasoningEffortRoundTripsAndKeepsKey() {
+        val store = store()
+        val key = "sk-effort-secret-1111"
+        assertTrue(
+            JSONObject(store.save(request("https://api.deepseek.com", "deepseek-flash", key))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash")
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals(1, cipher.generations)
+        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
+
+        assertTrue(
+            JSONObject(
+                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "max")),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "max")
+        assertEquals("max", store.snapshot()!!.reasoningEffort)
+        assertEquals(key, store.snapshot()!!.apiKey)
+        assertEquals(1, cipher.generations)
+        val summaryText = store.summary()
+        assertFalse(summaryText.contains(key))
+        assertFalse(summaryText.contains("apiKey"))
+        val stored = JSONObject(cipher.plaintexts.last())
+        assertEquals(1, stored.getInt("version"))
+        assertEquals("https://api.deepseek.com", stored.getString("base_url"))
+        assertEquals("deepseek-flash", stored.getString("model"))
+        assertEquals("max", stored.getString("reasoning_effort"))
+
+        // 缺省 = 保留旧档位；同源密钥继续复用。
+        assertTrue(
+            JSONObject(store.save(request("https://api.deepseek.com", "deepseek-flash"))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "max")
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 显式空串或 null = 清空，可再设置其他档位。
+        assertTrue(
+            JSONObject(
+                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "low")),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "low")
+        assertTrue(
+            JSONObject(
+                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "")),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash")
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
+        assertTrue(
+            JSONObject(
+                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "high")),
+            ).getBoolean("ok"),
+        )
+        assertTrue(
+            JSONObject(
+                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", null)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash")
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
+        assertEquals(key, store.snapshot()!!.apiKey)
+        assertEquals(1, cipher.generations)
+    }
+
+    @Test
+    fun nonTargetConfigAndSwitchesClearReasoningEffort() {
+        val store = store()
+        val key1 = "sk-effort-key-2222"
+        assertTrue(
+            JSONObject(
+                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "max", key1)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "max")
+
+        // 改为非目标模型，同源密钥保留；缺省不保留档位。
+        assertTrue(
+            JSONObject(store.save(request("https://api.deepseek.com", "deepseek-v4-flash"))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-v4-flash")
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals(key1, store.snapshot()!!.apiKey)
+        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
+
+        // 非目标配置提交显式 null / 空串是允许的清空，不是无效设置。
+        assertTrue(
+            JSONObject(
+                store.save(effortRequest("https://api.deepseek.com", "deepseek-v4-flash", null)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-v4-flash")
+        assertTrue(
+            JSONObject(
+                store.save(effortRequest("https://api.deepseek.com", "deepseek-v4-flash", "")),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-v4-flash")
+
+        // 切回目标但未提交档位：已清除的档位不会恢复。
+        assertTrue(
+            JSONObject(store.save(request("https://api.deepseek.com", "deepseek-flash"))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash")
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals(key1, store.snapshot()!!.apiKey)
+
+        // 换源为非目标：缺省清除旧档位；新源按既有规则使用新密钥。
+        assertTrue(
+            JSONObject(
+                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "high")),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "high")
+        val key2 = "sk-effort-key-3333"
+        assertTrue(
+            JSONObject(
+                store.save(request("https://api.example.com/v1", "deepseek-flash", key2)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "deepseek-flash")
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals(key2, store.snapshot()!!.apiKey)
+        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
+    }
+
+    @Test
+    fun invalidReasoningEffortRequestsLeaveSettingsUnchanged() {
+        val store = store()
+        val key = "sk-invalid-effort-4444"
+        assertTrue(
+            JSONObject(
+                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "high", key)),
+            ).getBoolean("ok"),
+        )
+        val before = settingsFile.readBytes()
+        val invalid = listOf(
+            effortRequest("https://api.deepseek.com", "deepseek-flash", "none"),
+            effortRequest("https://api.deepseek.com", "deepseek-flash", "medium"),
+            effortRequest("https://api.deepseek.com", "deepseek-flash", "LOW"),
+            effortRequest("https://api.deepseek.com", "deepseek-flash", " low"),
+            effortRequest("https://api.deepseek.com", "deepseek-flash", "low "),
+            effortRequest("https://api.deepseek.com", "deepseek-flash", "max\n"),
+            effortRequest("https://api.deepseek.com", "deepseek-flash", 1),
+            effortRequest("https://api.deepseek.com", "deepseek-flash", true),
+            effortRequest("https://api.deepseek.com", "deepseek-flash", JSONObject()),
+            effortRequest("https://api.deepseek.com", "deepseek-flash", JSONArray()),
+            effortRequest("https://api.deepseek.com", "deepseek-v4-flash", "low"),
+            effortRequest("https://api.deepseek.com/v1", "deepseek-flash", "low", key),
+            effortRequest("https://api.example.com/v1", "deepseek-flash", "low", key),
+        )
+        for (json in invalid) {
+            val result = JSONObject(store.save(json))
+            assertFalse("expected invalid for $json", result.getBoolean("ok"))
+            assertEquals("invalid", result.getString("error"))
+        }
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "high")
+        assertEquals("high", store.snapshot()!!.reasoningEffort)
+        assertEquals(key, store.snapshot()!!.apiKey)
+    }
+
+    @Test
+    fun oldAndInvalidStoredReasoningEffortAreIgnoredWithoutLosingKey() {
+        val store = store()
+        val key = "sk-old-effort-5555"
+        assertTrue(
+            JSONObject(store.save(request("https://api.deepseek.com", "deepseek-flash", key))).getBoolean("ok"),
+        )
+        fun writePlaintext(json: JSONObject) {
+            val sealed = cipher.encrypt(
+                json.toString().toByteArray(Charsets.UTF_8),
+                "com.jerry.mina.chat.settings:v1".toByteArray(Charsets.UTF_8),
+                requireExistingKey = true,
+            )
+            settingsFile.writeBytes("MCS1".toByteArray(Charsets.US_ASCII) + byteArrayOf(1) + sealed)
+        }
+        fun oldTarget() = JSONObject()
+            .put("version", 1)
+            .put("base_url", "https://api.deepseek.com")
+            .put("model", "deepseek-flash")
+            .put("api_key", key)
+
+        writePlaintext(oldTarget())
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash")
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        val invalidValues = listOf(
+            "none", "medium", "LOW", " low", "", 1, true, JSONObject(), JSONArray(), JSONObject.NULL,
+        )
+        for (value in invalidValues) {
+            writePlaintext(oldTarget().put("reasoning_effort", value))
+            assertSummary(store, "https://api.deepseek.com", "deepseek-flash")
+            assertNull(store.snapshot()!!.reasoningEffort)
+            assertEquals(key, store.snapshot()!!.apiKey)
+        }
+
+        writePlaintext(oldTarget().put("reasoning_effort", "low"))
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "low")
+        assertEquals("low", store.snapshot()!!.reasoningEffort)
+
+        // 旧文件读取后仍可用保留的密钥更新档位。
+        assertTrue(
+            JSONObject(
+                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "max")),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "max")
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 非目标文件即使带有效档位也视为未设置；下一次保存清除。
+        writePlaintext(
+            JSONObject()
+                .put("version", 1)
+                .put("base_url", "https://api.example.com/v1")
+                .put("model", "deepseek-flash")
+                .put("api_key", key)
+                .put("reasoning_effort", "high"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "deepseek-flash")
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals(key, store.snapshot()!!.apiKey)
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v1", "deepseek-flash"))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "deepseek-flash")
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
+    }
+
+    @Test
+    fun reasoningEffortWriteFailureKeepsOldFile() {
+        var failWrites = false
+        val store = store { target, bytes ->
+            if (failWrites) throw IOException("disk full")
+            writeSettingsAtomically(target, bytes)
+        }
+        val key = "sk-effort-failure-6666"
+        assertTrue(
+            JSONObject(
+                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "high", key)),
+            ).getBoolean("ok"),
+        )
+        val before = settingsFile.readBytes()
+
+        failWrites = true
+        assertEquals(
+            "storage",
+            saveError(store, effortRequest("https://api.deepseek.com", "deepseek-flash", "max")),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "high")
+        assertEquals("high", store.snapshot()!!.reasoningEffort)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        failWrites = false
+        cipher.failNextEncrypt = true
+        assertEquals(
+            "storage",
+            saveError(store, effortRequest("https://api.deepseek.com", "deepseek-flash", "low")),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "high")
+
+        assertTrue(
+            JSONObject(
+                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "max")),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "max")
+        assertEquals("max", store.snapshot()!!.reasoningEffort)
+    }
 }
 
 private class FakeSettingsCipher : SettingsCipher {
     private var key: ByteArray? = null
     private val random = SecureRandom()
     val requireExistingCalls = mutableListOf<Boolean>()
+    val plaintexts = mutableListOf<String>()
 
     var generations = 0
         private set
@@ -416,7 +718,9 @@ private class FakeSettingsCipher : SettingsCipher {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(current, "AES"), GCMParameterSpec(128, iv))
         cipher.updateAAD(aad)
-        return iv + cipher.doFinal(plaintext)
+        val sealed = iv + cipher.doFinal(plaintext)
+        plaintexts += String(plaintext, Charsets.UTF_8)
+        return sealed
     }
 
     override fun decrypt(sealed: ByteArray, aad: ByteArray): ByteArray {
