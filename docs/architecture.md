@@ -1,35 +1,22 @@
 # 架构与维护边界
 
-箭头表示依赖方向。规则与存档属于具体功能边界，当前只在演示内；宿主不承载它们。
+以下五张 4+1 视图描述首版对话的目标架构；当前发布版仍是工程演示。五图以 `.drawio.png` 保存，可直接在 draw.io 中编辑，是这些视图的唯一维护源；本页只补充关键不变量。
 
-```mermaid
-flowchart TB
-    subgraph removable["工程演示：可整体移除"]
-        demo_ui["演示界面：意图与状态投影"]
-        demo_rules["演示规则：纯逻辑"]
-        demo_store["演示存档"]
-    end
-    host["产品宿主：外壳、导航、维护入口"]
-    bridge["平台桥接：目录、返回、事件"]
-    native["Android 宿主与原生维护页"]
-    private_store[("应用私有存储")]
-    external["发布源 / 系统安装器"]
-    chooser["系统文件选择"]
-    demo_ui --> demo_rules
-    demo_ui --> demo_store
-    demo_store --> demo_rules
-    demo_store --> private_store
-    host -.->|"启用演示时挂载"| demo_ui
-    host --> bridge
-    demo_ui --> bridge
-    bridge --> native
-    native --> private_store
-    native -->|"用户主动检查更新；完整校验后交系统确认"| external
-    native -->|"用户手动导出"| chooser
-    style removable stroke-dasharray: 5 5
-```
+![场景视图：和 Mina 聊聊天](architecture/scenarios.drawio.png)
 
-- 规则不依赖界面、平台或文件 IO；平台桥接不含产品与演示概念；状态真源归规则与存档，界面只渲染投影并发出意图。
-- 个人数据保存在应用私有目录，升级必须保留。诊断只记录白名单事件，仅存本机，由用户在维护页手动导出。
+![逻辑视图：组件职责与调用关系](architecture/logical.drawio.png)
+
+![进程视图：一次发送的完整过程](architecture/process.drawio.png)
+
+![物理视图：密钥与数据的位置](architecture/physical.drawio.png)
+
+![开发视图：代码模块与依赖](architecture/development.drawio.png)
+
+## 关键不变量
+
+- 功能规则与存档归功能自身，宿主不承载它们；规则不依赖界面、平台或文件 IO。平台桥接只提供通用能力，不含对话概念。状态真源在规则与存档，界面只渲染投影并发出意图。
+- 对话与设置只保存在应用私有存储，不进系统备份，升级必须保留。密钥加密保存，换用模型服务须重新填写；已保存的密钥不回显、不写进对话，只在原生层解封，用于向已保存地址发送请求。模型请求只发往已保存地址，使用 HTTPS，只携带有限上下文。
+- 一次只处理一轮发送：先保存消息与等待状态，再发起请求；回复保存成功后才显示。离开对话页时草稿保留、请求继续；应用被系统结束或请求失败后，已保存内容与这一轮的未完成状态保留，不自动重发，由用户手动重试同一轮，重试不新增消息。
+- 诊断只记录白名单事件，仅存本机，由用户在维护页手动导出。
 - 更新只在用户主动操作时访问发布源；来源、版本严格递增、包名、签名与当前安装一致、大小与 SHA-256 全部校验通过后，交 Android 系统确认安装。
 - 包名与签名长期固定，升级沿用同一签名。
