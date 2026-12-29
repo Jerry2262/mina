@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1220" viewBox="0 0 1600 1220" role="img" aria-labelledby="title desc">
+  <title id="title">mina #12 应用图标设计：五密度兜底、启动画面风险与切换</title>
+  <desc id="desc">48/72/96/144/192 五密度 legacy 兜底预览；Android 12+ 启动画面中纸底图标与纸色窗口同色的风险；现状图标与新图标的对比及设计源到实现资源的映射。</desc>
+
+  <defs>
+    <style>
+      .kicker { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 12px; font-weight: 600; letter-spacing: 1.5px; fill: #6B513C; }
+      .h1 { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 38px; font-weight: 700; fill: #3E352D; }
+      .subtitle { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 15px; fill: #6E6257; }
+      .section { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 17px; font-weight: 600; fill: #3E352D; }
+      .label { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 13px; fill: #6E6257; }
+      .small { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 12px; fill: #6E6257; }
+      .tiny { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 11px; fill: #6E6257; }
+      .strong { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 13px; font-weight: 600; fill: #3E352D; }
+      .center { text-anchor: middle; }
+      .card { fill: #FFFDF8; stroke: #D9CCBC; stroke-width: 1; }
+      .rule { stroke: #D9CCBC; stroke-width: 1; }
+      .mono { font-family: 'DejaVu Sans Mono', 'Noto Sans Mono', monospace; font-size: 11px; fill: #6E6257; }
+    </style>
+    <g id="m-mark" fill="none" stroke="#3E352D" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M33 72 V48 C33 28 54 28 54 48 V72"/>
+      <path d="M54 48 C54 28 75 28 75 48 V72"/>
+    </g>
+    <g id="icon-full">
+      <rect width="108" height="108" fill="#FAF8EF"/>
+      <use href="#m-mark"/>
+    </g>
+    <clipPath id="clip-circle"><circle cx="54" cy="54" r="36"/></clipPath>
+    <clipPath id="viewport-72"><rect x="18" y="18" width="72" height="72"/></clipPath>
+  </defs>
+
+  <rect width="1600" height="1220" fill="#F3EDE3"/>
+
+  <text x="48" y="52" class="kicker">MINA · APP ICON · #12</text>
+  <text x="48" y="102" class="h1">落地与验证</text>
+  <text x="48" y="132" class="subtitle">五密度 legacy 兜底、Android 12+ 启动画面的同色风险，以及从现状图标到新图标的切换范围。</text>
+
+  <!-- legacy card -->
+  <rect x="48" y="164" width="900" height="520" rx="20" class="card"/>
+  <text x="76" y="204" class="section">01 / 五密度 legacy 兜底</text>
+  <text x="76" y="228" class="small">按 72dp 可见视口比例重排为 48/72/96/144/192 PNG；纸底满铺，不烘焙遮罩。以下为实际像素大小预览。</text>
+
+  <!-- five legacy icons, bottom aligned at y=518 -->
+  <svg x="80" y="470" width="48" height="48" viewBox="18 18 72 72">
+    <use href="#icon-full"/>
+    <rect x="18" y="18" width="72" height="72" fill="none" stroke="#D9CCBC" stroke-width="0.5"/>
+  </svg>
+  <text x="104" y="548" class="tiny center">48 × 48 mdpi</text>
+
+  <svg x="168" y="446" width="72" height="72" viewBox="18 18 72 72">
+    <use href="#icon-full"/>
+    <rect x="18" y="18" width="72" height="72" fill="none" stroke="#D9CCBC" stroke-width="0.5"/>
+  </svg>
+  <text x="204" y="548" class="tiny center">72 × 72 hdpi</text>
+
+  <svg x="280" y="422" width="96" height="96" viewBox="18 18 72 72">
+    <use href="#icon-full"/>
+    <rect x="18" y="18" width="72" height="72" fill="none" stroke="#D9CCBC" stroke-width="0.5"/>
+  </svg>
+  <text x="328" y="548" class="tiny center">96 × 96 xhdpi</text>
+
+  <svg x="416" y="374" width="144" height="144" viewBox="18 18 72 72">
+    <use href="#icon-full"/>
+    <rect x="18" y="18" width="72" height="72" fill="none" stroke="#D9CCBC" stroke-width="0.5"/>
+  </svg>
+  <text x="488" y="548" class="tiny center">144 × 144 xxhdpi</text>
+
+  <svg x="600" y="326" width="192" height="192" viewBox="18 18 72 72">
+    <use href="#icon-full"/>
+    <rect x="18" y="18" width="72" height="72" fill="none" stroke="#D9CCBC" stroke-width="0.5"/>
+  </svg>
+  <text x="696" y="548" class="tiny center">192 × 192 xxxhdpi</text>
+
+  <text x="76" y="596" class="small">legacy 以 72dp 可见视口比例重排，视觉大小与自适应图标在 launcher 中一致；</text>
+  <text x="76" y="620" class="small">五张均使用完整纸底，不出现透明边；minSdk 26 下自适应层为主，legacy 仅作兼容兜底。</text>
+  <text x="76" y="644" class="tiny">发布包不包含设计预览或测试资产；实际 Android 资源在获批后的实现任务中生成。</text>
+
+  <!-- splash card -->
+  <rect x="972" y="164" width="580" height="520" rx="20" class="card"/>
+  <text x="1000" y="204" class="section">02 / Android 12+ 启动画面</text>
+  <text x="1000" y="228" class="small">系统默认使用 launcher 图标；不改 #13 的 windowBackground 或启动视觉。</text>
+
+  <rect x="1147" y="258" width="230" height="360" rx="30" fill="#FAF8EF" stroke="#D9CCBC" stroke-width="1"/>
+  <rect x="1224" y="270" width="76" height="8" rx="4" fill="#E8DFD3"/>
+  <svg x="1198" y="370" width="128" height="128" viewBox="18 18 72 72">
+    <g clip-path="url(#clip-circle)"><use href="#icon-full"/></g>
+  </svg>
+  <circle cx="1262" cy="434" r="64" fill="none" stroke="#9E8A77" stroke-width="1" stroke-dasharray="4 4"/>
+  <text x="1262" y="592" class="tiny center">窗口底与图标纸底同为 #FAF8EF</text>
+
+  <text x="1000" y="652" class="small">纸底可能与窗口底融合；墨色 m 仍可见。此风险只列为真机/模拟器验证项，</text>
+  <text x="1000" y="676" class="small">不新增启动视觉或改主题；若实际不可接受，另报 SE/lead 处理。</text>
+
+  <!-- before after / mapping card, shifted down to clear the splash note -->
+  <g transform="translate(0 20)">
+  <rect x="48" y="688" width="1504" height="460" rx="20" class="card"/>
+  <text x="76" y="728" class="section">03 / 现状 → 新图标与资源映射</text>
+  <text x="76" y="752" class="small">现状按当前 mipmap 重绘，用于设计对比；新图标为最终设计方向，最终视觉仍待用户确认。</text>
+
+  <!-- old icon redraw -->
+  <g transform="translate(108 792) scale(3.75)">
+    <rect x="0" y="0" width="48" height="48" rx="8" fill="#BBADA0"/>
+    <rect x="22" y="0" width="4" height="48" fill="#FAF8EF"/>
+    <rect x="0" y="22" width="48" height="4" fill="#FAF8EF"/>
+  </g>
+  <text x="198" y="1018" class="strong center">现状</text>
+  <text x="198" y="1042" class="tiny center">透明底米灰四瓣 / 五张单层 PNG</text>
+
+  <path d="M330 882 H392" stroke="#6B513C" stroke-width="2" fill="none"/>
+  <path d="M392 882 L380 875 V889 Z" fill="#6B513C"/>
+  <text x="360" y="866" class="tiny center">替换</text>
+
+  <!-- new icon -->
+  <svg x="448" y="792" width="180" height="180" viewBox="18 18 72 72">
+    <g clip-path="url(#clip-circle)"><use href="#icon-full"/></g>
+    <circle cx="54" cy="54" r="36" fill="none" stroke="#D9CCBC" stroke-width="1"/>
+  </svg>
+  <text x="538" y="1018" class="strong center">新图标</text>
+  <text x="538" y="1042" class="tiny center">纸底 + 墨色 m / 自适应 + 单色 + round + 五密度</text>
+
+  <!-- mapping -->
+  <text x="760" y="796" class="strong">设计源（本 PR 入库）</text>
+  <text x="760" y="826" class="mono">icon-master.svg</text>
+  <text x="900" y="826" class="small">108dp 背景 + 前景矢量路径</text>
+  <text x="760" y="852" class="mono">icon-monochrome.svg</text>
+  <text x="900" y="852" class="small">仅 m 轮廓，供 monochrome 层</text>
+  <text x="760" y="878" class="mono">legacy-*.png</text>
+  <text x="900" y="878" class="small">48/72/96/144/192 兜底预览</text>
+  <text x="760" y="904" class="mono">icon-*.svg / .png</text>
+  <text x="900" y="904" class="small">构造、裁切、启动与对比视图</text>
+
+  <text x="760" y="960" class="strong">后续实现映射（不在本 PR 操作）</text>
+  <text x="760" y="988" class="small">icon-master.svg → 背景/前景矢量资源；icon-monochrome.svg → monochrome 层；</text>
+  <text x="760" y="1012" class="small">ic_launcher.xml 与 ic_launcher_round.xml 共用同一套层；legacy-*.png → 五密度 PNG；</text>
+  <text x="760" y="1036" class="small">Manifest 仅增加 android:roundIcon；包名、签名、权限、版本规则不变。</text>
+
+  <text x="76" y="1100" class="small">旧图标不再作为入口：实现时替换现有五张 PNG，并确保不存在旧 ic_launcher 资源；启动器缓存延迟按实际刷新方式验证。</text>
+  <text x="76" y="1124" class="tiny">设计 SVG 为几何来源；实现不得手改到与源稿漂移。未覆盖的 launcher / 密度 / 裁切须在实现验收中如实记录。</text>
+  </g>
+
+  <line x1="48" y1="1190" x2="1552" y2="1190" class="rule"/>
+  <text x="48" y="1208" class="tiny">#12 设计稿 · 纸底/墨色 m · 主方案不加入陶土棕强调 · 最终视觉待用户确认</text>
+  <text x="1552" y="1208" class="tiny" text-anchor="end">预览：icon-rollout.png · 源：docs/design/assets/issue-12-app-icon/</text>
+</svg>

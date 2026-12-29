@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1160" viewBox="0 0 1600 1160" role="img" aria-labelledby="title desc">
+  <title id="title">mina #12 应用图标设计：裁切、48dp 小尺寸、共用圆形与单色主题</title>
+  <desc id="desc">同一套 108dp 背景/前景层在圆形、squircle、圆角方形、方形和 full-bleed 下的示意；48dp 小尺寸；共用同一套层的 roundIcon；Android 13+ 主题图标的单色 m 模拟。</desc>
+
+  <defs>
+    <style>
+      .kicker { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 12px; font-weight: 600; letter-spacing: 1.5px; fill: #6B513C; }
+      .h1 { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 38px; font-weight: 700; fill: #3E352D; }
+      .subtitle { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 15px; fill: #6E6257; }
+      .section { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 17px; font-weight: 600; fill: #3E352D; }
+      .label { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 13px; fill: #6E6257; }
+      .small { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 12px; fill: #6E6257; }
+      .tiny { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 11px; fill: #6E6257; }
+      .strong { font-family: 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; font-size: 13px; font-weight: 600; fill: #3E352D; }
+      .center { text-anchor: middle; }
+      .card { fill: #FFFDF8; stroke: #D9CCBC; stroke-width: 1; }
+      .rule { stroke: #D9CCBC; stroke-width: 1; }
+    </style>
+    <g id="m-mark" fill="none" stroke="#3E352D" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M33 72 V48 C33 28 54 28 54 48 V72"/>
+      <path d="M54 48 C54 28 75 28 75 48 V72"/>
+    </g>
+    <g id="m-mark-mono" fill="none" stroke="#000000" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M33 72 V48 C33 28 54 28 54 48 V72"/>
+      <path d="M54 48 C54 28 75 28 75 48 V72"/>
+    </g>
+    <g id="icon-full">
+      <rect width="108" height="108" fill="#FAF8EF"/>
+      <use href="#m-mark"/>
+    </g>
+    <clipPath id="clip-circle"><circle cx="54" cy="54" r="36"/></clipPath>
+    <clipPath id="clip-squircle"><rect x="18" y="18" width="72" height="72" rx="28"/></clipPath>
+    <clipPath id="clip-rounded"><rect x="18" y="18" width="72" height="72" rx="13"/></clipPath>
+    <clipPath id="clip-square"><rect x="18" y="18" width="72" height="72"/></clipPath>
+  </defs>
+
+  <rect width="1600" height="1160" fill="#F3EDE3"/>
+
+  <text x="48" y="52" class="kicker">MINA · APP ICON · #12</text>
+  <text x="48" y="102" class="h1">裁切与小尺寸</text>
+  <text x="48" y="132" class="subtitle">同一套 108dp 自适应层交给设备 launcher 遮罩；不预烘焙圆形、圆角或阴影，关键图形集中在 66dp 安全区。</text>
+
+  <!-- masks card -->
+  <rect x="48" y="164" width="1504" height="350" rx="20" class="card"/>
+  <text x="76" y="204" class="section">01 / 裁切形状（示意）</text>
+  <text x="76" y="228" class="small">以下为 72dp 可见视口；full-bleed 展示完整 108dp 层。遮罩形状最终由 OEM / launcher 决定。</text>
+
+  <!-- five mask previews, centers 216 / 496 / 776 / 1056 / 1336 -->
+  <svg x="121" y="256" width="190" height="190" viewBox="18 18 72 72">
+    <g clip-path="url(#clip-circle)"><use href="#icon-full"/></g>
+    <circle cx="54" cy="54" r="36" fill="none" stroke="#D9CCBC" stroke-width="0.6"/>
+  </svg>
+  <text x="216" y="478" class="strong center">圆形 / circle</text>
+  <text x="216" y="500" class="tiny center">72dp 可见视口</text>
+
+  <svg x="401" y="256" width="190" height="190" viewBox="18 18 72 72">
+    <g clip-path="url(#clip-squircle)"><use href="#icon-full"/></g>
+    <rect x="18" y="18" width="72" height="72" rx="28" fill="none" stroke="#D9CCBC" stroke-width="0.6"/>
+  </svg>
+  <text x="496" y="478" class="strong center">squircle</text>
+  <text x="496" y="500" class="tiny center">72dp 可见视口 / 示意</text>
+
+  <svg x="681" y="256" width="190" height="190" viewBox="18 18 72 72">
+    <g clip-path="url(#clip-rounded)"><use href="#icon-full"/></g>
+    <rect x="18" y="18" width="72" height="72" rx="13" fill="none" stroke="#D9CCBC" stroke-width="0.6"/>
+  </svg>
+  <text x="776" y="478" class="strong center">圆角方形 / rounded</text>
+  <text x="776" y="500" class="tiny center">72dp 可见视口 / 示意</text>
+
+  <svg x="961" y="256" width="190" height="190" viewBox="18 18 72 72">
+    <g clip-path="url(#clip-square)"><use href="#icon-full"/></g>
+    <rect x="18" y="18" width="72" height="72" fill="none" stroke="#D9CCBC" stroke-width="0.6"/>
+  </svg>
+  <text x="1056" y="478" class="strong center">方形 / square</text>
+  <text x="1056" y="500" class="tiny center">72dp 可见视口</text>
+
+  <svg x="1241" y="256" width="190" height="190" viewBox="0 0 108 108">
+    <use href="#icon-full"/>
+    <rect x="0" y="0" width="108" height="108" fill="none" stroke="#D9CCBC" stroke-width="0.6"/>
+  </svg>
+  <text x="1336" y="478" class="strong center">full-bleed</text>
+  <text x="1336" y="500" class="tiny center">108dp 完整层</text>
+
+  <!-- small sizes card -->
+  <rect x="48" y="538" width="760" height="300" rx="20" class="card"/>
+  <text x="76" y="578" class="section">02 / 48dp 小尺寸</text>
+  <text x="76" y="602" class="small">48dp 是 launcher 入口的基准显示尺寸；左侧为 1× 实际大小，右侧为放大检查。</text>
+
+  <rect x="76" y="622" width="120" height="120" rx="14" fill="#FFFDF8" stroke="#D9CCBC" stroke-width="1"/>
+  <svg x="112" y="658" width="48" height="48" viewBox="18 18 72 72">
+    <g clip-path="url(#clip-circle)"><use href="#icon-full"/></g>
+    <circle cx="54" cy="54" r="36" fill="none" stroke="#D9CCBC" stroke-width="2"/>
+  </svg>
+  <text x="136" y="766" class="tiny center">48dp · 1× · 浅底</text>
+
+  <rect x="216" y="622" width="120" height="120" rx="14" fill="#3E352D"/>
+  <svg x="252" y="658" width="48" height="48" viewBox="18 18 72 72">
+    <g clip-path="url(#clip-circle)"><use href="#icon-full"/></g>
+    <circle cx="54" cy="54" r="36" fill="none" stroke="#D9CCBC" stroke-width="2"/>
+  </svg>
+  <text x="276" y="766" class="tiny center">48dp · 1× · 深底</text>
+
+  <svg x="410" y="622" width="144" height="144" viewBox="18 18 72 72">
+    <g clip-path="url(#clip-circle)"><use href="#icon-full"/></g>
+    <circle cx="54" cy="54" r="36" fill="none" stroke="#D9CCBC" stroke-width="1"/>
+  </svg>
+  <text x="482" y="790" class="small center">48dp 放大 3×（示意）</text>
+  <text x="76" y="820" class="tiny">m 的三条圆头竖笔与两段圆拱在小尺寸仍保持分离；纸底形成稳定轮廓，不依赖颜色或细线。</text>
+
+  <!-- roundIcon card -->
+  <rect x="832" y="538" width="720" height="300" rx="20" class="card"/>
+  <text x="860" y="578" class="section">03 / 共用圆形资源</text>
+  <text x="860" y="602" class="small">roundIcon 与主图标使用同一套前景/背景，不另画一套图形。</text>
+  <svg x="886" y="626" width="180" height="180" viewBox="18 18 72 72">
+    <g clip-path="url(#clip-circle)"><use href="#icon-full"/></g>
+    <circle cx="54" cy="54" r="36" fill="none" stroke="#D9CCBC" stroke-width="1"/>
+  </svg>
+  <text x="976" y="824" class="tiny center">ic_launcher_round / 同层</text>
+  <text x="1100" y="640" class="label">对 launcher 的边界</text>
+  <text x="1100" y="668" class="small">roundIcon 是可选属性，只有使用它的 launcher 才会读取；</text>
+  <text x="1100" y="692" class="small">多数 launcher 直接对自适应图标施加本机遮罩。</text>
+  <text x="1100" y="728" class="small">因此不承诺“所有 launcher 都会显示圆形图标”，</text>
+  <text x="1100" y="752" class="small">也不为圆形裁切额外放大 m；保持 66dp 安全区。</text>
+  <text x="1100" y="790" class="tiny">若某 launcher 不读取 roundIcon，仍由自适应层按自身遮罩显示。</text>
+
+  <!-- monochrome / themed card -->
+  <rect x="48" y="862" width="1504" height="258" rx="20" class="card"/>
+  <text x="76" y="902" class="section">04 / 单色层与 Android 13+ 主题图标（示意）</text>
+  <text x="76" y="926" class="small">主题图标只取 monochrome 层；单色层仅 m 轮廓，不含纸底或陶土棕。以下底色与着色为系统/壁纸效果的示意。</text>
+
+  <circle cx="150" cy="1008" r="58" fill="#D7B59B"/>
+  <svg x="92" y="950" width="116" height="116" viewBox="18 18 72 72">
+    <g opacity="0.78"><use href="#m-mark-mono"/></g>
+  </svg>
+  <text x="150" y="1096" class="tiny center">暖橙壁纸</text>
+
+  <circle cx="316" cy="1008" r="58" fill="#C8B69F"/>
+  <svg x="258" y="950" width="116" height="116" viewBox="18 18 72 72">
+    <g opacity="0.78"><use href="#m-mark-mono"/></g>
+  </svg>
+  <text x="316" y="1096" class="tiny center">米灰壁纸</text>
+
+  <circle cx="482" cy="1008" r="58" fill="#B7C4AE"/>
+  <svg x="424" y="950" width="116" height="116" viewBox="18 18 72 72">
+    <g opacity="0.78"><use href="#m-mark-mono"/></g>
+  </svg>
+  <text x="482" y="1096" class="tiny center">灰绿壁纸</text>
+
+  <circle cx="648" cy="1008" r="58" fill="#B8A7B5"/>
+  <svg x="590" y="950" width="116" height="116" viewBox="18 18 72 72">
+    <g opacity="0.78"><use href="#m-mark-mono"/></g>
+  </svg>
+  <text x="648" y="1096" class="tiny center">灰紫壁纸</text>
+
+  <text x="790" y="974" class="strong">主题图标的显示条件</text>
+  <text x="790" y="1002" class="small">用户开启“主题图标”且 launcher 支持时，系统用壁纸与主题为该 m 着色；</text>
+  <text x="790" y="1026" class="small">若用户未开启或 launcher 不支持，则显示普通彩色自适应图标。</text>
+  <text x="790" y="1060" class="small">Android 16 QPR 2 起，系统也会为未提供单色层的应用自动设主题；</text>
+  <text x="790" y="1084" class="small">本设计仍提供单色层，保证 Android 13 至 15 的主题入口与轮廓可控。</text>
+
+  <line x1="48" y1="1138" x2="1552" y2="1138" class="rule"/>
+  <text x="48" y="1154" class="tiny">#12 设计稿 · 裁切/主题形状为示意，真实效果以 launcher 为准 · 最终视觉待用户确认</text>
+</svg>
