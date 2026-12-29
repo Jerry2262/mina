@@ -165,6 +165,14 @@ flowchart TD
 
 *可编辑源：[screens-settings-role-states.svg](assets/issue-11-role-setting/screens-settings-role-states.svg)。*
 
+![共享设置页完整组合预览：顶部与向下滚动后](assets/issue-11-role-setting/screens-settings-combined.png)
+
+*可编辑源：[screens-settings-combined.svg](assets/issue-11-role-setting/screens-settings-combined.svg)。本图由 #11 维护，复用 #8“流式输出”开关、#10“思考强度”控件与 #11 角色字段元素，展示真实顺序 基础地址→模型名→API Key→思考强度→流式输出→角色设定、同一页面顶部 / 向下滚动后的位置与保存按钮可达性；不重复定义 #8/#10 控件规范。*
+
+![共享设置页组合状态：保存中与校验失败](assets/issue-11-role-setting/screens-settings-combined-states.png)
+
+*可编辑源：[screens-settings-combined-states.svg](assets/issue-11-role-setting/screens-settings-combined-states.svg)。展示组合页下半部的保存中（全部字段与返回禁用、仅写设置文件、不请求）与校验失败（错误面板位于保存按钮上方、保留输入与旧设置、不静默截断）；控件规范仍以 #8/#10/#11 各自设计为准。*
+
 ### 4.2 角色字段规范（沿用 #13）
 
 | 项目 | 规格 |
@@ -296,6 +304,7 @@ flowchart TD
 - 设计 PR 待独立复核、lead 批准、用户确认最终视觉；批准/合并前不标 approved、不进入实现。
 - 共享文档（`docs/product.md`、`docs/architecture.md`、架构视图）按 #8→#10→#11 顺序在 SE 通知后更新；当前未修改。
 - #8 流式开关字段/位置已对齐（`stream_enabled`/`streamEnabled`，默认 true，位于思考强度与角色设定之间）；#10 最终字段/错误码以 #10 设计为准（当前已对齐）。
+- 完整设置页组合预览已增加（4.1），复用 #8/#10 当前控件元素；若 #8/#10 设计定稿调整字段、文案或控件，本 PR 需同步更新并重新复核。
 - 真实模型对 system 角色的支持与人格效果、token 用量需人工确认；不自动回退/探测。
 - `README.md` 留到实现 PR；不改 #13 文档/资产。
 
@@ -304,3 +313,4 @@ flowchart TD
 | 日期 | 设计 PR | 变更 | 批准 / 说明 |
 | --- | --- | --- | --- |
 | 2026-12-29 | #16 | 初稿：角色设定纳入、2000 字多行、messages 首位可选 system、独立预算、加密 settings.bin 版本 1 可选字段、与 #8/#10 共享设置/请求契约、与 #13 关系、验收映射与验证思路 | 用户已确认可信服务方向；本设计选择及来源见 2.3；最终视觉/独立复核/lead 批准/合并待进行；共享文档待 #8/#10 合并后更新 |
+| 2026-12-29 | #16 | 区分用户确认的可信服务方向与团队设计选择（2.3 来源表）；增加完整设置页组合预览及保存中/校验失败组合状态（4.1，复用 #8/#10/#11 元素，展示真实顺序、滚动与保存可达） | 用户确认可信服务方向；设计选择来源见 2.3；组合预览为团队设计整合，待复核与最终视觉确认 |
