@@ -19,6 +19,8 @@
 - limits：64 KiB 单帧、65,600 事件、20 MiB 原始流、256 KiB 最终内容与完整 JSON；
 - timeout-json：stream:true 收到 200 JSON 沿用完整 JSON 90s 时限，原请求计时/迟到丢弃；
 - timeout-idle：实际 SSE 首段后无数据 90s；timeout-total：持续有数据但总时限 300s。
+- eof-long：先用 5 轮正常流式回复建立长会话，再触发无终止 EOF，复验失败面板/重试
+  自动进入视口（F1 修复回归）；短会话 eof 保留在核心场景。
 默认核心场景不含这些数分钟等待；连接 10s、请求体 64 KiB 与主机/JVM 边界测试复用
 #8 的 Rust/Kotlin 测试，不重复实现。所有场景断言单请求/不自动重发/不自动回退。
 """
@@ -698,6 +700,59 @@ class StreamingRun:
         self.pass_scenario('完整 JSON/非流式响应 > 256 KiB：too_large 失败、不保存；'
                            '重试成功')
 
+    def quick_saved_round(self, tag):
+        """建立长会话用的一轮快速成功流式回复（只保存一条助手消息）。"""
+        session = self.session
+        user = self.next_user(tag)
+        reply = f'{self.prefix}-reply-{tag}'
+        script = sc.typical_sse_script(
+            self.model, (reply,), finish_reason='stop', include_usage=False,
+            include_role=False)
+        mark, record = self.send(user, stream=True, script=script)
+        ui.wait_contains(session, reply, timeout=20,
+                         reason=f'长会话准备轮 {tag} 未显示完整回复')
+        self.wait_convo(self.saved + [('user', user), ('assistant', reply)],
+                        timeout=20)
+        self.server.wait_for_request_completed(mark, timeout=15)
+        self.no_extra_request(mark + 1, f'长会话准备轮 {tag}')
+        self.saved.extend([('user', user), ('assistant', reply)])
+
+    def scenario_long_eof(self):
+        """F1 回归：长会话（5 轮已保存消息）后无终止 EOF，失败面板/重试须自动可见。"""
+        session = self.session
+        for index in range(5):
+            self.quick_saved_round(f'long-{index}')
+        user = self.next_user('long-eof')
+        partial = f'{self.prefix}-long-eof-partial'
+        script = sc.no_termination_script(self.model, content=partial)
+        mark, _ = self.send(user, stream=True, script=script)
+        # 不手动滚动：修复后失败文案与重试按钮应自动进入聊天视口。
+        ui.wait_hint(session, NETWORK_HINTS,
+                     '长会话 EOF 失败面板/文案未自动进入视口', timeout=12)
+        ui._find_chat_text(session, ('重试',), True, 3,
+                           '长会话 EOF 后重试按钮未自动进入视口',
+                           require_full=True)
+        ui.wait_hint(session, PARTIAL_HINTS,
+                     '长会话 EOF 后未显示“未完成 · 未保存”残文标记', timeout=8)
+        ui.wait_contains(session, partial, timeout=10, reason='长会话 EOF 残文不可见')
+        self.capture('long-eof-failure')
+        self.wait_turn(self.saved + [('user', user)], 'network')
+        self.no_extra_request(mark + 1, '长会话 EOF 失败')
+        reply = f'{self.prefix}-retry-long-eof'
+        script2 = sc.typical_sse_script(
+            self.model, (reply,), finish_reason='stop', include_usage=False,
+            include_role=False)
+        mark2, _ = self.retry(user, stream=True, script=script2)
+        ui.wait_contains(session, reply, timeout=20,
+                         reason='长会话 EOF 失败后手动重试未显示完整回复')
+        self.wait_convo(self.saved + [('user', user), ('assistant', reply)],
+                        timeout=20)
+        self.server.wait_for_request_completed(mark2, timeout=15)
+        self.no_extra_request(mark2 + 1, '长会话 EOF 手动重试完成')
+        self.saved.extend([('user', user), ('assistant', reply)])
+        self.pass_scenario('长会话（5 轮已保存）EOF 失败：失败面板与重试自动可见/可点，'
+                           '残文未保存、不自动重发；手动重试成功')
+
     def _timeout_retry(self, user, *, error_label, partial, timeout):
         session = self.session
         self.wait_turn(self.saved + [('user', user)], 'timeout',
@@ -821,6 +876,7 @@ class StreamingRun:
             'eof': self.scenario_no_termination_retry,
             'json200': self.scenario_json_200_compat,
             'strict': self.scenario_strict_400_off_retry_and_stream_false_sse,
+            'eof-long': self.scenario_long_eof,
             'limits': self.scenario_limits,
             'timeout-json': self.scenario_timeout_json_retry,
             'timeout-idle': self.scenario_timeout_idle_retry,
@@ -840,7 +896,7 @@ CORE_SCENARIOS = (
     'strict',
 )
 ALL_SCENARIOS = CORE_SCENARIOS + (
-    'limits', 'timeout-json', 'timeout-idle', 'timeout-total',
+    'eof-long', 'limits', 'timeout-json', 'timeout-idle', 'timeout-total',
 )
 
 
@@ -906,7 +962,7 @@ def main():
     parser.add_argument('--test-chat', type=Path, default=None)
     parser.add_argument(
         '--scenarios', default='',
-        help='逗号分隔场景名；all=核心+限额+超时；默认只跑核心（不含数分钟超时）')
+        help='逗号分隔场景名；all=核心+长会话eof+限额+超时；默认只跑核心（不含数分钟超时）')
     args = parser.parse_args()
     selected = None
     if args.scenarios:
