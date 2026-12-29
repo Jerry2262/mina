@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="108" height="108" viewBox="0 0 108 108" role="img" aria-labelledby="title desc">
+  <title id="title">mina 应用图标单色层：仅 m 轮廓</title>
+  <desc id="desc">透明背景，仅保留原创小写 m 的几何轮廓；不含纸底、陶土棕或其他颜色。用于 Android 13+ monochrome / 主题图标层。</desc>
+
+  <g id="monochrome" fill="none" stroke="#000000" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M35 71 V48 C35 28 54 28 54 48 V71"/>
+    <path d="M54 48 C54 28 73 28 73 48 V71"/>
+  </g>
+</svg>
