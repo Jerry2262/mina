@@ -55,7 +55,7 @@
       <rect x="184" y="474" width="160" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
       <circle cx="206" cy="498" r="8" fill="none" stroke="#9E8A77" stroke-width="1.5"/>
       <text x="222" y="504" font-size="15" fill="#3E352D">最高</text>
-      <text x="16" y="546" font-size="13" fill="#6E6257">默认由模型决定，当前为高。</text>
+      <text x="16" y="546" font-size="13" fill="#6E6257">模型默认档位为高。</text>
 
       <text x="16" y="604" font-size="14" font-weight="600" fill="#3E352D">流式输出</text>
       <text x="276" y="602" font-size="13" fill="#6E6257" text-anchor="end">开启（默认）</text>

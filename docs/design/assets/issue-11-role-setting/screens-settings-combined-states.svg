@@ -48,7 +48,7 @@
     <rect x="184" y="186" width="160" height="48" rx="12" fill="#E8DFD3" stroke="#D9CCBC" stroke-width="1"/>
     <circle cx="206" cy="210" r="8" fill="none" stroke="#9A8C7E" stroke-width="1.5"/>
     <text x="222" y="216" font-size="15" fill="#9A8C7E">最高</text>
-    <text x="16" y="258" font-size="13" fill="#6E6257">默认由模型决定，当前为高。</text>
+    <text x="16" y="258" font-size="13" fill="#6E6257">模型默认档位为高。</text>
 
     <text x="16" y="320" font-size="14" font-weight="600" fill="#3E352D">流式输出</text>
     <text x="276" y="318" font-size="13" fill="#9A8C7E" text-anchor="end">开启（默认）</text>
@@ -94,7 +94,7 @@
     <rect x="184" y="186" width="160" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
     <circle cx="206" cy="210" r="8" fill="none" stroke="#9E8A77" stroke-width="1.5"/>
     <text x="222" y="216" font-size="15" fill="#3E352D">最高</text>
-    <text x="16" y="258" font-size="13" fill="#6E6257">默认由模型决定，当前为高。</text>
+    <text x="16" y="258" font-size="13" fill="#6E6257">模型默认档位为高。</text>
 
     <text x="16" y="320" font-size="14" font-weight="600" fill="#3E352D">流式输出</text>
     <text x="276" y="318" font-size="13" fill="#6E6257" text-anchor="end">开启（默认）</text>
