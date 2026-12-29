@@ -14,6 +14,51 @@ pub const MAX_API_KEY_CHARS: usize = 4096;
 pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024;
 
+/// 思考强度档位；只允许 low/high/max，严格区分大小写且不 trim。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    Low,
+    High,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::High => "high",
+            ReasoningEffort::Max => "max",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "low" => Some(ReasoningEffort::Low),
+            "high" => Some(ReasoningEffort::High),
+            "max" => Some(ReasoningEffort::Max),
+            _ => None,
+        }
+    }
+}
+
+/// 保存设置时的档位更新：缺省由 Kotlin 保留/清除，清空显式写 null，值写档位字符串。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningEffortUpdate {
+    Omitted,
+    Clear,
+    Value(ReasoningEffort),
+}
+
+impl ReasoningEffortUpdate {
+    /// 界面显式提交：选中档位则设置，未选档位则显式清空，不触发缺省保留。
+    pub fn explicit(value: Option<ReasoningEffort>) -> Self {
+        match value {
+            Some(effort) => ReasoningEffortUpdate::Value(effort),
+            None => ReasoningEffortUpdate::Clear,
+        }
+    }
+}
+
 /// 来自 Kotlin 桥的设置摘要；`Ok` 时不含密钥或可逆材料。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsState {
@@ -21,6 +66,8 @@ pub enum SettingsState {
         base_url: String,
         model: String,
         has_key: bool,
+        /// 仅目标配置且有效档位的已保存值。
+        reasoning_effort: Option<ReasoningEffort>,
     },
     Missing,
     Unreadable,
@@ -29,6 +76,19 @@ pub enum SettingsState {
 impl SettingsState {
     pub fn is_configured(&self) -> bool {
         matches!(self, SettingsState::Ok { has_key: true, .. })
+    }
+
+    /// 仅目标配置且有有效档位时返回档位；非目标或未设置返回 None。
+    pub fn reasoning_effort(&self) -> Option<ReasoningEffort> {
+        match self {
+            SettingsState::Ok {
+                base_url,
+                model,
+                reasoning_effort,
+                ..
+            } if is_reasoning_effort_target(base_url, model) => *reasoning_effort,
+            _ => None,
+        }
     }
 }
 
@@ -53,6 +113,8 @@ pub struct ValidatedSettings {
     pub model: String,
     /// 空白输入转为 `None`，请求里省略 `apiKey` 以保留同源旧密钥。
     pub api_key: Option<String>,
+    /// 保存时提交的档位更新；决定请求 JSON 省略、写 null 或写档位。
+    pub reasoning_effort: ReasoningEffortUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,15 +219,32 @@ pub fn normalize_api_key(input: &str) -> Result<String, SettingsError> {
     Ok(trimmed.to_string())
 }
 
+/// 目标配置：按现有规则规范化后，基础地址精确为官方地址且模型精确为 deepseek-flash。
+pub fn is_reasoning_effort_target(base_url: &str, model: &str) -> bool {
+    let Ok(base_url) = normalize_base_url(base_url) else {
+        return false;
+    };
+    let Ok(model) = normalize_model(model) else {
+        return false;
+    };
+    base_url == DEFAULT_BASE_URL && model == DEFAULT_MODEL
+}
+
 /// 界面保存前的校验与换源密钥规则；最终由 Kotlin 校验。
 pub fn validate_settings(
     current: &SettingsState,
     base_url: &str,
     model: &str,
     api_key: &str,
+    reasoning_effort: ReasoningEffortUpdate,
 ) -> Result<ValidatedSettings, SettingsError> {
     let base_url = normalize_base_url(base_url)?;
     let model = normalize_model(model)?;
+    let target = base_url == DEFAULT_BASE_URL && model == DEFAULT_MODEL;
+    // 档位设置只允许目标配置；非法组合优先于密钥要求。显式清空/缺省对非目标仍合法。
+    if matches!(reasoning_effort, ReasoningEffortUpdate::Value(_)) && !target {
+        return Err(SettingsError::Invalid);
+    }
     let trimmed_key = api_key.trim();
     let api_key = if trimmed_key.is_empty() {
         None
@@ -177,6 +256,7 @@ pub fn validate_settings(
             base_url,
             model,
             api_key,
+            reasoning_effort,
         });
     }
     let retain_key = match current {
@@ -195,6 +275,7 @@ pub fn validate_settings(
             base_url,
             model,
             api_key: None,
+            reasoning_effort,
         })
     } else {
         Err(SettingsError::KeyRequired)
@@ -209,11 +290,19 @@ pub fn save_settings_request_json(settings: &ValidatedSettings) -> String {
         model: &'a str,
         #[serde(rename = "apiKey", skip_serializing_if = "Option::is_none")]
         api_key: Option<&'a str>,
+        #[serde(rename = "reasoningEffort", skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<Option<&'a str>>,
     }
+    let reasoning_effort = match settings.reasoning_effort {
+        ReasoningEffortUpdate::Omitted => None,
+        ReasoningEffortUpdate::Clear => Some(None),
+        ReasoningEffortUpdate::Value(effort) => Some(Some(effort.as_str())),
+    };
     serde_json::to_string(&Request {
         base_url: &settings.base_url,
         model: &settings.model,
         api_key: settings.api_key.as_deref(),
+        reasoning_effort,
     })
     .expect("settings request contains only strings")
 }
@@ -259,17 +348,30 @@ fn summary_from_value(value: serde_json::Value) -> SettingsState {
         model: Option<String>,
         #[serde(rename = "hasKey")]
         has_key: Option<bool>,
+        #[serde(rename = "reasoningEffort")]
+        reasoning_effort: Option<serde_json::Value>,
     }
     let Ok(raw) = serde_json::from_value::<Raw>(value) else {
         return SettingsState::Unreadable;
     };
     match raw.state.as_str() {
         "ok" => match (raw.base_url, raw.model, raw.has_key) {
-            (Some(base_url), Some(model), Some(has_key)) => SettingsState::Ok {
-                base_url,
-                model,
-                has_key,
-            },
+            (Some(base_url), Some(model), Some(has_key)) => {
+                let reasoning_effort = if is_reasoning_effort_target(&base_url, &model) {
+                    raw.reasoning_effort
+                        .as_ref()
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(ReasoningEffort::parse)
+                } else {
+                    None
+                };
+                SettingsState::Ok {
+                    base_url,
+                    model,
+                    has_key,
+                    reasoning_effort,
+                }
+            }
             _ => SettingsState::Unreadable,
         },
         "missing" => SettingsState::Missing,
@@ -289,19 +391,32 @@ pub fn prepare_request_config(base_url: &str, model: &str) -> Result<RequestConf
     })
 }
 
-/// 构造最小 chat completions 请求体：只含 model、messages、stream:false。
-pub fn build_request_body(model: &str, context: &[ContextMessage]) -> Result<String, ErrorCode> {
+/// 构造 chat completions 请求体：model、messages、stream:false；目标配置且非默认档位时
+/// 追加顶层 reasoning_effort；未启用的档位或其他可选字段（如 #11 system）完全省略。
+pub fn build_request_body(
+    base_url: &str,
+    model: &str,
+    context: &[ContextMessage],
+    reasoning_effort: Option<ReasoningEffort>,
+) -> Result<String, ErrorCode> {
     #[derive(Serialize)]
     struct Body<'a> {
         model: &'a str,
         messages: Vec<BodyMessage<'a>>,
         stream: bool,
+        #[serde(rename = "reasoning_effort", skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<&'a str>,
     }
     #[derive(Serialize)]
     struct BodyMessage<'a> {
         role: &'a str,
         content: &'a str,
     }
+    let reasoning_effort = if is_reasoning_effort_target(base_url, model) {
+        reasoning_effort.map(ReasoningEffort::as_str)
+    } else {
+        None
+    };
     let body = Body {
         model,
         messages: context
@@ -312,6 +427,7 @@ pub fn build_request_body(model: &str, context: &[ContextMessage]) -> Result<Str
             })
             .collect(),
         stream: false,
+        reasoning_effort,
     };
     let json = serde_json::to_string(&body).map_err(|_| ErrorCode::Internal)?;
     if json.len() > MAX_REQUEST_BODY_BYTES {
@@ -689,43 +805,146 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_target_and_values_match_kotlin_vectors() {
+        for (base, model) in [
+            ("https://api.deepseek.com", "deepseek-flash"),
+            ("https://api.deepseek.com/", "deepseek-flash"),
+            ("  https://API.DeepSeek.COM:443/  ", "  deepseek-flash  "),
+            ("https://api.deepseek.com:443", "deepseek-flash"),
+        ] {
+            assert!(is_reasoning_effort_target(base, model), "{base} / {model}");
+        }
+        for (base, model) in [
+            ("https://api.deepseek.com/v1", "deepseek-flash"),
+            ("https://api.deepseek.com/openai", "deepseek-flash"),
+            ("https://api.deepseek.com:8443", "deepseek-flash"),
+            ("https://api.deepseek.com", "deepseek-v4-flash"),
+            ("https://api.deepseek.com", "deepseek-v4-pro"),
+            ("https://api.deepseek.com", "DeepSeek-Flash"),
+            ("https://api.deepseek.com", "deepseek-flash-v2"),
+            ("https://api.deepseek.com", "deepseek\nflash"),
+            ("https://api.example.com", "deepseek-flash"),
+            ("https://proxy.example/v1", "deepseek-flash"),
+            ("http://api.deepseek.com", "deepseek-flash"),
+            ("https://api.deepseek.com./", "deepseek-flash"),
+            (
+                "https://api.deepseek.com/chat/completions",
+                "deepseek-flash",
+            ),
+            ("not a url", "deepseek-flash"),
+            ("", "deepseek-flash"),
+        ] {
+            assert!(!is_reasoning_effort_target(base, model), "{base} / {model}");
+        }
+        for (wire, effort) in [
+            ("low", ReasoningEffort::Low),
+            ("high", ReasoningEffort::High),
+            ("max", ReasoningEffort::Max),
+        ] {
+            assert_eq!(ReasoningEffort::parse(wire), Some(effort));
+            assert_eq!(effort.as_str(), wire);
+        }
+        for invalid in [
+            "", "none", "medium", "minimal", "xhigh", "default", "LOW", "High", "Max", " low",
+            "high ", "max\n", "null",
+        ] {
+            assert_eq!(ReasoningEffort::parse(invalid), None, "{invalid:?}");
+        }
+        assert_eq!(
+            ReasoningEffortUpdate::explicit(Some(ReasoningEffort::High)),
+            ReasoningEffortUpdate::Value(ReasoningEffort::High)
+        );
+        assert_eq!(
+            ReasoningEffortUpdate::explicit(None),
+            ReasoningEffortUpdate::Clear
+        );
+        assert_ne!(ReasoningEffortUpdate::Clear, ReasoningEffortUpdate::Omitted);
+    }
+
+    #[test]
     fn settings_validation_enforces_key_rules() {
         let ok_saved = SettingsState::Ok {
             base_url: "https://a.example/v1".to_string(),
             model: "m1".to_string(),
             has_key: true,
+            reasoning_effort: None,
         };
 
         // 首次/缺失/不可读：密钥必填。
         for state in [SettingsState::Missing, SettingsState::Unreadable] {
             assert_eq!(
-                validate_settings(&state, "https://a.example", "m", "  "),
+                validate_settings(
+                    &state,
+                    "https://a.example",
+                    "m",
+                    "  ",
+                    ReasoningEffortUpdate::Omitted
+                ),
                 Err(SettingsError::KeyRequired)
             );
-            let validated = validate_settings(&state, "https://a.example", " m ", " sk ").unwrap();
+            let validated = validate_settings(
+                &state,
+                "https://a.example",
+                " m ",
+                " sk ",
+                ReasoningEffortUpdate::Omitted,
+            )
+            .unwrap();
             assert_eq!(validated.base_url, "https://a.example");
             assert_eq!(validated.model, "m");
             assert_eq!(validated.api_key.as_deref(), Some("sk"));
         }
 
         // 同源只改路径/模型可留空密钥；换源留空必须拒绝。
-        let same = validate_settings(&ok_saved, "https://A.example:443/v2/", "m2", "").unwrap();
+        let same = validate_settings(
+            &ok_saved,
+            "https://A.example:443/v2/",
+            "m2",
+            "",
+            ReasoningEffortUpdate::Omitted,
+        )
+        .unwrap();
         assert_eq!(same.base_url, "https://a.example/v2");
         assert_eq!(same.api_key, None);
         assert_eq!(
-            validate_settings(&ok_saved, "https://a.example:8443/v1", "m2", ""),
+            validate_settings(
+                &ok_saved,
+                "https://a.example:8443/v1",
+                "m2",
+                "",
+                ReasoningEffortUpdate::Omitted
+            ),
             Err(SettingsError::KeyRequired)
         );
         assert_eq!(
-            validate_settings(&ok_saved, "https://b.example/v1", "m2", "  "),
+            validate_settings(
+                &ok_saved,
+                "https://b.example/v1",
+                "m2",
+                "  ",
+                ReasoningEffortUpdate::Omitted
+            ),
             Err(SettingsError::KeyRequired)
         );
 
         // 换源或同源填写新密钥都允许并覆盖。
-        let replaced = validate_settings(&ok_saved, "https://b.example/v1", "m2", " new ").unwrap();
+        let replaced = validate_settings(
+            &ok_saved,
+            "https://b.example/v1",
+            "m2",
+            " new ",
+            ReasoningEffortUpdate::Omitted,
+        )
+        .unwrap();
         assert_eq!(replaced.api_key.as_deref(), Some("new"));
-        let replaced_same =
-            validate_settings(&ok_saved, "https://a.example/v2", "m2", "new").unwrap();
+        let replaced_same = validate_settings(
+            &ok_saved,
+            "https://a.example/v2",
+            "m2",
+            "new",
+            ReasoningEffortUpdate::Omitted,
+        )
+        .unwrap();
         assert_eq!(replaced_same.api_key.as_deref(), Some("new"));
 
         // 已保存但无密钥时留空仍需新密钥。
@@ -733,25 +952,209 @@ mod tests {
             base_url: "https://a.example/v1".to_string(),
             model: "m1".to_string(),
             has_key: false,
+            reasoning_effort: None,
         };
         assert_eq!(
-            validate_settings(&keyless, "https://a.example/v2", "m2", ""),
+            validate_settings(
+                &keyless,
+                "https://a.example/v2",
+                "m2",
+                "",
+                ReasoningEffortUpdate::Omitted
+            ),
             Err(SettingsError::KeyRequired)
         );
 
         // 非法字段一律 invalid。
         assert_eq!(
-            validate_settings(&ok_saved, "http://a.example", "m2", "k"),
+            validate_settings(
+                &ok_saved,
+                "http://a.example",
+                "m2",
+                "k",
+                ReasoningEffortUpdate::Omitted
+            ),
             Err(SettingsError::Invalid)
         );
         assert_eq!(
-            validate_settings(&ok_saved, "https://a.example", "", "k"),
+            validate_settings(
+                &ok_saved,
+                "https://a.example",
+                "",
+                "k",
+                ReasoningEffortUpdate::Omitted
+            ),
             Err(SettingsError::Invalid)
         );
         assert_eq!(
-            validate_settings(&ok_saved, "https://a.example", "m2", "k\nk"),
+            validate_settings(
+                &ok_saved,
+                "https://a.example",
+                "m2",
+                "k\nk",
+                ReasoningEffortUpdate::Omitted
+            ),
             Err(SettingsError::Invalid)
         );
+    }
+
+    #[test]
+    fn reasoning_effort_validation_enforces_target_and_key_rules() {
+        let target_saved = SettingsState::Ok {
+            base_url: "https://API.DeepSeek.COM:443/".to_string(),
+            model: "  deepseek-flash  ".to_string(),
+            has_key: true,
+            reasoning_effort: Some(ReasoningEffort::Max),
+        };
+        for effort in [
+            ReasoningEffort::Low,
+            ReasoningEffort::High,
+            ReasoningEffort::Max,
+        ] {
+            let validated = validate_settings(
+                &target_saved,
+                "https://api.deepseek.com/",
+                "deepseek-flash",
+                "",
+                ReasoningEffortUpdate::Value(effort),
+            )
+            .unwrap();
+            assert_eq!(validated.base_url, "https://api.deepseek.com");
+            assert_eq!(validated.model, "deepseek-flash");
+            assert_eq!(validated.api_key, None);
+            assert_eq!(
+                validated.reasoning_effort,
+                ReasoningEffortUpdate::Value(effort)
+            );
+        }
+        let omitted = validate_settings(
+            &target_saved,
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            "",
+            ReasoningEffortUpdate::Omitted,
+        )
+        .unwrap();
+        assert_eq!(omitted.reasoning_effort, ReasoningEffortUpdate::Omitted);
+        let cleared = validate_settings(
+            &target_saved,
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            "",
+            ReasoningEffortUpdate::Clear,
+        )
+        .unwrap();
+        assert_eq!(cleared.reasoning_effort, ReasoningEffortUpdate::Clear);
+        assert_eq!(target_saved.reasoning_effort(), Some(ReasoningEffort::Max));
+
+        // 非目标配置设置档位一律 invalid，且优先于密钥要求。
+        for (base, model) in [
+            ("https://api.deepseek.com/v1", "deepseek-flash"),
+            ("https://api.deepseek.com", "deepseek-v4-flash"),
+            ("https://api.example.com", "deepseek-flash"),
+        ] {
+            assert_eq!(
+                validate_settings(
+                    &SettingsState::Missing,
+                    base,
+                    model,
+                    "k",
+                    ReasoningEffortUpdate::Value(ReasoningEffort::Low)
+                ),
+                Err(SettingsError::Invalid),
+                "{base} / {model}"
+            );
+            assert_eq!(
+                validate_settings(
+                    &target_saved,
+                    base,
+                    model,
+                    "",
+                    ReasoningEffortUpdate::Value(ReasoningEffort::Low)
+                ),
+                Err(SettingsError::Invalid),
+                "{base} / {model}"
+            );
+            assert_eq!(
+                validate_settings(
+                    &SettingsState::Missing,
+                    base,
+                    model,
+                    "",
+                    ReasoningEffortUpdate::Value(ReasoningEffort::Low)
+                ),
+                Err(SettingsError::Invalid),
+                "{base} / {model}"
+            );
+        }
+        // 非目标的显式清空与缺省合法，但仍遵循密钥规则。
+        let clear_with_key = validate_settings(
+            &SettingsState::Missing,
+            "https://api.deepseek.com/v1",
+            "deepseek-flash",
+            "k",
+            ReasoningEffortUpdate::Clear,
+        )
+        .unwrap();
+        assert_eq!(clear_with_key.api_key.as_deref(), Some("k"));
+        assert_eq!(
+            clear_with_key.reasoning_effort,
+            ReasoningEffortUpdate::Clear
+        );
+        let omitted_with_key = validate_settings(
+            &SettingsState::Missing,
+            "https://api.deepseek.com/v1",
+            "deepseek-flash",
+            "k",
+            ReasoningEffortUpdate::Omitted,
+        )
+        .unwrap();
+        assert_eq!(
+            omitted_with_key.reasoning_effort,
+            ReasoningEffortUpdate::Omitted
+        );
+        assert_eq!(
+            validate_settings(
+                &SettingsState::Missing,
+                "https://api.deepseek.com/v1",
+                "deepseek-flash",
+                "",
+                ReasoningEffortUpdate::Clear
+            ),
+            Err(SettingsError::KeyRequired)
+        );
+        let clear_same_origin = validate_settings(
+            &target_saved,
+            "https://api.deepseek.com",
+            "deepseek-v4-flash",
+            "",
+            ReasoningEffortUpdate::Clear,
+        )
+        .unwrap();
+        assert_eq!(clear_same_origin.api_key, None);
+        assert_eq!(
+            clear_same_origin.reasoning_effort,
+            ReasoningEffortUpdate::Clear
+        );
+        // 目标配置设档位时密钥规则不变。
+        assert_eq!(
+            validate_settings(
+                &SettingsState::Missing,
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "",
+                ReasoningEffortUpdate::Value(ReasoningEffort::High)
+            ),
+            Err(SettingsError::KeyRequired)
+        );
+        assert_eq!(target_saved.reasoning_effort(), Some(ReasoningEffort::Max));
+        let non_target = SettingsState::Ok {
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            model: "deepseek-flash".to_string(),
+            has_key: true,
+            reasoning_effort: Some(ReasoningEffort::Max),
+        };
+        assert_eq!(non_target.reasoning_effort(), None);
     }
 
     #[test]
@@ -760,6 +1163,7 @@ mod tests {
             base_url: "https://a.example/v1".to_string(),
             model: "m".to_string(),
             api_key: None,
+            reasoning_effort: ReasoningEffortUpdate::Omitted,
         };
         assert_eq!(
             save_settings_request_json(&without_key),
@@ -769,11 +1173,40 @@ mod tests {
             base_url: "https://a.example/v1".to_string(),
             model: "m".to_string(),
             api_key: Some("sk-1".to_string()),
+            reasoning_effort: ReasoningEffortUpdate::Omitted,
         };
         assert_eq!(
             save_settings_request_json(&with_key),
             r#"{"baseUrl":"https://a.example/v1","model":"m","apiKey":"sk-1"}"#
         );
+        let cleared = ValidatedSettings {
+            base_url: "https://api.deepseek.com".to_string(),
+            model: "deepseek-flash".to_string(),
+            api_key: None,
+            reasoning_effort: ReasoningEffortUpdate::Clear,
+        };
+        assert_eq!(
+            save_settings_request_json(&cleared),
+            r#"{"baseUrl":"https://api.deepseek.com","model":"deepseek-flash","reasoningEffort":null}"#
+        );
+        let set_max = ValidatedSettings {
+            base_url: "https://api.deepseek.com".to_string(),
+            model: "deepseek-flash".to_string(),
+            api_key: Some("sk-1".to_string()),
+            reasoning_effort: ReasoningEffortUpdate::Value(ReasoningEffort::Max),
+        };
+        assert_eq!(
+            save_settings_request_json(&set_max),
+            r#"{"baseUrl":"https://api.deepseek.com","model":"deepseek-flash","apiKey":"sk-1","reasoningEffort":"max"}"#
+        );
+        for (effort, wire) in [
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Max, "max"),
+        ] {
+            assert_eq!(effort.as_str(), wire);
+            assert_eq!(ReasoningEffort::parse(wire), Some(effort));
+        }
     }
 
     #[test]
@@ -786,6 +1219,7 @@ mod tests {
                 base_url: "https://a.example".to_string(),
                 model: "m".to_string(),
                 has_key: true,
+                reasoning_effort: None,
             }
         );
         assert_eq!(
@@ -814,6 +1248,99 @@ mod tests {
     }
 
     #[test]
+    fn summary_reasoning_effort_is_target_only_and_optional() {
+        let target_none = parse_settings_summary(
+            r#"{"state":"ok","baseUrl":"https://api.deepseek.com","model":"deepseek-flash","hasKey":true}"#,
+        );
+        assert_eq!(
+            target_none,
+            SettingsState::Ok {
+                base_url: "https://api.deepseek.com".to_string(),
+                model: "deepseek-flash".to_string(),
+                has_key: true,
+                reasoning_effort: None,
+            }
+        );
+        let target_effort = |effort: &str| {
+            parse_settings_summary(&format!(
+                r#"{{"state":"ok","baseUrl":"https://api.deepseek.com","model":"deepseek-flash","hasKey":true,"reasoningEffort":"{effort}"}}"#
+            ))
+        };
+        for (wire, effort) in [
+            ("low", ReasoningEffort::Low),
+            ("high", ReasoningEffort::High),
+            ("max", ReasoningEffort::Max),
+        ] {
+            assert_eq!(
+                target_effort(wire),
+                SettingsState::Ok {
+                    base_url: "https://api.deepseek.com".to_string(),
+                    model: "deepseek-flash".to_string(),
+                    has_key: true,
+                    reasoning_effort: Some(effort),
+                }
+            );
+        }
+        // 未知/非法可选值按未设置处理，不使整份摘要不可读。
+        for extra in [
+            r#","reasoningEffort":null"#,
+            r#","reasoningEffort":"none""#,
+            r#","reasoningEffort":"medium""#,
+            r#","reasoningEffort":"LOW""#,
+            r#","reasoningEffort":" low""#,
+            r#","reasoningEffort":1"#,
+            r#","reasoningEffort":true"#,
+            r#","reasoningEffort":[]"#,
+            r#","reasoningEffort":{}"#,
+        ] {
+            assert_eq!(
+                parse_settings_summary(&format!(
+                    r#"{{"state":"ok","baseUrl":"https://api.deepseek.com","model":"deepseek-flash","hasKey":true{extra}}}"#
+                )),
+                SettingsState::Ok {
+                    base_url: "https://api.deepseek.com".to_string(),
+                    model: "deepseek-flash".to_string(),
+                    has_key: true,
+                    reasoning_effort: None,
+                },
+                "{extra}"
+            );
+        }
+        // 非目标配置即使带有效档位也视为未设置。
+        for (base, model) in [
+            ("https://api.deepseek.com/v1", "deepseek-flash"),
+            ("https://api.deepseek.com", "deepseek-v4-flash"),
+            ("https://api.deepseek.com", "deepseek-v4-pro"),
+            ("https://api.example.com", "deepseek-flash"),
+        ] {
+            assert_eq!(
+                parse_settings_summary(&format!(
+                    r#"{{"state":"ok","baseUrl":"{base}","model":"{model}","hasKey":true,"reasoningEffort":"max"}}"#
+                )),
+                SettingsState::Ok {
+                    base_url: base.to_string(),
+                    model: model.to_string(),
+                    has_key: true,
+                    reasoning_effort: None,
+                },
+                "{base} / {model}"
+            );
+        }
+        // 目标判定按规范化值；hasKey=false 不丢失有效档位。
+        assert_eq!(
+            parse_settings_summary(
+                r#"{"state":"ok","baseUrl":"https://API.DeepSeek.COM:443/","model":"  deepseek-flash  ","hasKey":false,"reasoningEffort":"high"}"#
+            ),
+            SettingsState::Ok {
+                base_url: "https://API.DeepSeek.COM:443/".to_string(),
+                model: "  deepseek-flash  ".to_string(),
+                has_key: false,
+                reasoning_effort: Some(ReasoningEffort::High),
+            }
+        );
+    }
+
+    #[test]
     fn save_settings_response_parsing() {
         let ok = parse_save_settings_response(
             r#"{"ok":true,"summary":{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true}}"#,
@@ -825,6 +1352,19 @@ mod tests {
                 base_url: "https://a.example".to_string(),
                 model: "m".to_string(),
                 has_key: true,
+                reasoning_effort: None,
+            }
+        );
+        assert_eq!(
+            parse_save_settings_response(
+                r#"{"ok":true,"summary":{"state":"ok","baseUrl":"https://api.deepseek.com","model":"deepseek-flash","hasKey":true,"reasoningEffort":"max"}}"#
+            )
+            .unwrap(),
+            SettingsState::Ok {
+                base_url: "https://api.deepseek.com".to_string(),
+                model: "deepseek-flash".to_string(),
+                has_key: true,
+                reasoning_effort: Some(ReasoningEffort::Max),
             }
         );
         assert_eq!(
@@ -857,7 +1397,7 @@ mod tests {
     }
 
     #[test]
-    fn request_body_has_only_model_messages_and_stream_false() {
+    fn request_body_has_only_model_messages_stream_and_optional_reasoning_effort() {
         let context = vec![
             ContextMessage {
                 role: Role::User,
@@ -872,7 +1412,7 @@ mod tests {
                 content: "again".to_string(),
             },
         ];
-        let body = build_request_body("m", &context).unwrap();
+        let body = build_request_body("https://a.example/v1", "m", &context, None).unwrap();
         assert_eq!(
             body,
             r#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"again"}],"stream":false}"#
@@ -883,9 +1423,70 @@ mod tests {
         assert!(object.contains_key("model"));
         assert!(object.contains_key("messages"));
         assert_eq!(object.get("stream"), Some(&serde_json::Value::Bool(false)));
+        assert!(!object.contains_key("reasoning_effort"));
         assert!(!object.contains_key("system"));
         for message in object.get("messages").unwrap().as_array().unwrap() {
             assert_eq!(message.as_object().unwrap().len(), 2);
+        }
+
+        // 目标配置 + 非默认档位：追加顶层 reasoning_effort，字段集合保持最小。
+        for (effort, wire) in [
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Max, "max"),
+        ] {
+            let body = build_request_body(
+                "https://API.DeepSeek.COM:443/",
+                "deepseek-flash",
+                &context,
+                Some(effort),
+            )
+            .unwrap();
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let object = value.as_object().unwrap();
+            assert_eq!(object.len(), 4);
+            assert_eq!(value["model"], "deepseek-flash");
+            assert_eq!(value["stream"], false);
+            assert_eq!(value["reasoning_effort"], wire);
+            for forbidden in [
+                "system",
+                "thinking",
+                "temperature",
+                "top_p",
+                "reasoning_content",
+                "stream_options",
+                "tools",
+            ] {
+                assert!(
+                    !object.contains_key(forbidden),
+                    "unexpected field {forbidden}"
+                );
+            }
+        }
+
+        // 目标配置默认档位：省略 reasoning_effort。
+        let default_target =
+            build_request_body("https://api.deepseek.com", "deepseek-flash", &context, None)
+                .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&default_target).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("reasoning_effort"));
+        assert_eq!(value["stream"], false);
+
+        // 非目标配置即使调用方传入档位也不发送 reasoning_effort。
+        for (base, model) in [
+            ("https://api.deepseek.com/v1", "deepseek-flash"),
+            ("https://api.deepseek.com", "deepseek-v4-flash"),
+            ("https://api.deepseek.com", "deepseek-v4-pro"),
+            ("https://proxy.example/v1", "deepseek-flash"),
+            ("http://api.deepseek.com", "deepseek-flash"),
+        ] {
+            let body =
+                build_request_body(base, model, &context, Some(ReasoningEffort::Max)).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let object = value.as_object().unwrap();
+            assert_eq!(object.len(), 3, "{base} / {model}");
+            assert!(!object.contains_key("reasoning_effort"), "{base} / {model}");
+            assert!(!object.contains_key("system"));
         }
     }
 
@@ -893,11 +1494,13 @@ mod tests {
     fn request_body_escapes_content_and_enforces_size_limit() {
         let tricky = "quote \" backslash \\ newline \n unicode 你好 😀".to_string();
         let body = build_request_body(
+            "https://a.example/v1",
             "m",
             &[ContextMessage {
                 role: Role::User,
                 content: tricky.clone(),
             }],
+            None,
         )
         .unwrap();
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -908,21 +1511,25 @@ mod tests {
 
         let fits = "x".repeat(65_000);
         assert!(build_request_body(
+            "https://a.example/v1",
             "m",
             &[ContextMessage {
                 role: Role::User,
                 content: fits
-            }]
+            }],
+            None
         )
         .is_ok());
         let too_big = "x".repeat(66_000);
         assert_eq!(
             build_request_body(
+                "https://a.example/v1",
                 "m",
                 &[ContextMessage {
                     role: Role::User,
                     content: too_big
-                }]
+                }],
+                None
             ),
             Err(ErrorCode::TooLarge)
         );
@@ -932,6 +1539,19 @@ mod tests {
     fn response_parsing_extracts_first_choice_content_only() {
         let body = r#"{"id":"x","choices":[{"message":{"role":"assistant","content":"  hello  "},"finish_reason":"stop"},{"message":{"content":"second"}}],"usage":{}}"#;
         assert_eq!(parse_chat_response(body), Ok("  hello  ".to_string()));
+        // 思考内容不展示、不保存，解析只取最终 content。
+        assert_eq!(
+            parse_chat_response(
+                r#"{"choices":[{"message":{"role":"assistant","content":"answer","reasoning_content":"secret thinking"}}]}"#
+            ),
+            Ok("answer".to_string())
+        );
+        assert_eq!(
+            parse_chat_response(
+                r#"{"choices":[{"message":{"reasoning_content":"secret thinking"}}]}"#
+            ),
+            Err(ErrorCode::InvalidResponse)
+        );
 
         for bad in [
             "",
