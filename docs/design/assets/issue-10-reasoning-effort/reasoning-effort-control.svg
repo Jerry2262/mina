@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1192" height="390" viewBox="0 0 1192 390" font-family="'Noto Sans CJK SC', 'Noto Sans SC', sans-serif">
+  <defs>
+    <filter id="card-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#3E352D" flood-opacity="0.10"/>
+    </filter>
+  </defs>
+
+  <rect width="1192" height="390" fill="#E7DFD3"/>
+  <text x="32" y="40" font-size="18" font-weight="600" fill="#3E352D">思考强度控件元素（#10）</text>
+  <text x="1160" y="40" font-size="13" fill="#6E6257" text-anchor="end">供 #11 设置页整页组合复用 · 不含 #8/#11 控件</text>
+
+  <!-- Available: default -->
+  <g transform="translate(32 64)">
+    <rect width="360" height="250" rx="20" fill="#FAF8EF" filter="url(#card-shadow)"/>
+    <text x="16" y="38" font-size="14" font-weight="600" fill="#3E352D">思考强度</text>
+
+    <rect x="16" y="48" width="160" height="48" rx="12" fill="#EFE3D6" stroke="#6B513C" stroke-width="1"/>
+    <circle cx="38" cy="72" r="8" fill="none" stroke="#6B513C" stroke-width="1.5"/>
+    <circle cx="38" cy="72" r="3.5" fill="#6B513C"/>
+    <text x="54" y="78" font-size="15" fill="#3E352D">默认</text>
+
+    <rect x="184" y="48" width="160" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+    <circle cx="206" cy="72" r="8" fill="none" stroke="#9E8A77" stroke-width="1.5"/>
+    <text x="222" y="78" font-size="15" fill="#3E352D">低</text>
+
+    <rect x="16" y="104" width="160" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+    <circle cx="38" cy="128" r="8" fill="none" stroke="#9E8A77" stroke-width="1.5"/>
+    <text x="54" y="134" font-size="15" fill="#3E352D">高</text>
+
+    <rect x="184" y="104" width="160" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+    <circle cx="206" cy="128" r="8" fill="none" stroke="#9E8A77" stroke-width="1.5"/>
+    <text x="222" y="134" font-size="15" fill="#3E352D">最高</text>
+
+    <text x="16" y="176" font-size="13" fill="#6E6257">模型默认档位为高。</text>
+  </g>
+  <text x="212" y="342" font-size="15" font-weight="600" fill="#3E352D" text-anchor="middle">可用 · 默认</text>
+  <text x="212" y="364" font-size="13" fill="#6E6257" text-anchor="middle">模型默认档位为高</text>
+
+  <!-- Available: max -->
+  <g transform="translate(416 64)">
+    <rect width="360" height="250" rx="20" fill="#FAF8EF" filter="url(#card-shadow)"/>
+    <text x="16" y="38" font-size="14" font-weight="600" fill="#3E352D">思考强度</text>
+
+    <rect x="16" y="48" width="160" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+    <circle cx="38" cy="72" r="8" fill="none" stroke="#9E8A77" stroke-width="1.5"/>
+    <text x="54" y="78" font-size="15" fill="#3E352D">默认</text>
+
+    <rect x="184" y="48" width="160" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+    <circle cx="206" cy="72" r="8" fill="none" stroke="#9E8A77" stroke-width="1.5"/>
+    <text x="222" y="78" font-size="15" fill="#3E352D">低</text>
+
+    <rect x="16" y="104" width="160" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+    <circle cx="38" cy="128" r="8" fill="none" stroke="#9E8A77" stroke-width="1.5"/>
+    <text x="54" y="134" font-size="15" fill="#3E352D">高</text>
+
+    <rect x="184" y="104" width="160" height="48" rx="12" fill="#EFE3D6" stroke="#6B513C" stroke-width="1"/>
+    <circle cx="206" cy="128" r="8" fill="none" stroke="#6B513C" stroke-width="1.5"/>
+    <circle cx="206" cy="128" r="3.5" fill="#6B513C"/>
+    <text x="222" y="134" font-size="15" fill="#3E352D">最高</text>
+
+    <text x="16" y="176" font-size="13" fill="#6E6257">模型默认档位为高。</text>
+  </g>
+  <text x="596" y="342" font-size="15" font-weight="600" fill="#3E352D" text-anchor="middle">可用 · 最高</text>
+  <text x="596" y="364" font-size="13" fill="#6E6257" text-anchor="middle">请求值 reasoning_effort: max</text>
+
+  <!-- Unavailable -->
+  <g transform="translate(800 64)">
+    <rect width="360" height="250" rx="20" fill="#FAF8EF" filter="url(#card-shadow)"/>
+    <text x="16" y="38" font-size="14" font-weight="600" fill="#3E352D">思考强度</text>
+
+    <rect x="16" y="48" width="160" height="48" rx="12" fill="#E8DFD3" stroke="#D9CCBC" stroke-width="1"/>
+    <circle cx="38" cy="72" r="8" fill="none" stroke="#9A8C7E" stroke-width="1.5"/>
+    <circle cx="38" cy="72" r="3.5" fill="#9A8C7E"/>
+    <text x="54" y="78" font-size="15" fill="#9A8C7E">默认</text>
+
+    <rect x="184" y="48" width="160" height="48" rx="12" fill="#E8DFD3" stroke="#D9CCBC" stroke-width="1"/>
+    <circle cx="206" cy="72" r="8" fill="none" stroke="#9A8C7E" stroke-width="1.5"/>
+    <text x="222" y="78" font-size="15" fill="#9A8C7E">低</text>
+
+    <rect x="16" y="104" width="160" height="48" rx="12" fill="#E8DFD3" stroke="#D9CCBC" stroke-width="1"/>
+    <circle cx="38" cy="128" r="8" fill="none" stroke="#9A8C7E" stroke-width="1.5"/>
+    <text x="54" y="134" font-size="15" fill="#9A8C7E">高</text>
+
+    <rect x="184" y="104" width="160" height="48" rx="12" fill="#E8DFD3" stroke="#D9CCBC" stroke-width="1"/>
+    <circle cx="206" cy="128" r="8" fill="none" stroke="#9A8C7E" stroke-width="1.5"/>
+    <text x="222" y="134" font-size="15" fill="#9A8C7E">最高</text>
+
+    <rect x="16" y="160" width="328" height="52" rx="12" fill="#FBF0DD"/>
+    <text x="30" y="180" font-size="13" fill="#8A5A1F">基础地址或模型名已变化：思考强度已回到默认。</text>
+    <text x="30" y="200" font-size="13" fill="#8A5A1F">仅 DeepSeek 官方 Flash 支持此设置。</text>
+  </g>
+  <text x="980" y="342" font-size="15" font-weight="600" fill="#3E352D" text-anchor="middle">不可用 · 仅官方 Flash 支持</text>
+  <text x="980" y="364" font-size="13" fill="#6E6257" text-anchor="middle">整组禁用；角色字段仍可编辑</text>
+</svg>
