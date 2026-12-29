@@ -1,7 +1,7 @@
 ---
 issue: 10
 status: draft
-design_pr: ""
+design_pr: "#17"
 approved_by: []
 approved_at: ""
 ---
