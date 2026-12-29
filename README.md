@@ -2,7 +2,7 @@
 
 mina 是作者个人自用、长期使用的 Android 生活伴侣 AI Agent，独立于严肃工作。
 
-当前源码已实现首版单对话：用户在首页进入对话，自行填写模型 API Key 后与 OpenAI 兼容服务对话。设置页默认预填 DeepSeek 官方 Flash 的基础地址 `https://api.deepseek.com` 和模型名 `deepseek-flash`，API Key 由用户填写，三项均可修改并指向其他 OpenAI 兼容服务。对话历史与模型配置只保存在应用私有存储、不进系统备份，设置中的 API Key 由 Android Keystore 内的密钥加密保存；首页保留“更新与诊断”入口。包含该能力的新版本尚未发布，当前公开的最新版本仍是 0.1.2 工程演示。
+当前源码已实现首版单对话：用户在首页进入对话，自行填写模型 API Key 后与 OpenAI 兼容服务对话。设置页默认预填 DeepSeek 官方 Flash 的基础地址 `https://api.deepseek.com` 和模型名 `deepseek-flash`，API Key 由用户填写，三项均可修改并指向其他 OpenAI 兼容服务。对话历史与模型配置只保存在应用私有存储、不进系统备份，设置中的 API Key 由 Android Keystore 内的密钥加密保存；首页保留“更新与诊断”入口。正式发布与下载以 [GitHub 最新正式 Release](https://github.com/Jerry2262/mina/releases/latest) 为准；源码中的能力与修复在通过发布流程后随正式版本提供。
 
 ## 入口
 

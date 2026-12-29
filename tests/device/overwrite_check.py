@@ -1,12 +1,13 @@
-"""同版本覆盖验证：本地已发布 0.1.2 APK → 当前 0.1.2 同签名新构建。
+"""覆盖验证：已发布旧 APK → 新候选 APK（支持同版本回归与真实升级）。
 
-仅用于专用自动化 AVD（需要 adb root 读取发布包私有文件）。不是公开发布或版本递增：
-两个 APK 都是 0.1.2（versionCode 102），只验证覆盖安装保留旧 2048 存档与诊断文件，
-首页显示对话/维护入口且无 2048/演示，聊天配置为未配置，安装包与候选同源。
+仅用于专用自动化 AVD（需要 adb root 读取发布包私有文件）。脚本从两个 APK 读取版本，
+验证同签名覆盖安装（不卸载、不清数据）保留旧 2048 存档与诊断文件、首页显示对话/
+维护入口且无 2048/演示、聊天配置为未配置、安装后的版本与 APK 哈希匹配，并复用发布包
+的测试 CA 排除检查。本地验收不等于公开发布。
 
 用法：
   uv run --no-project --python 3.12 --with uiautomator2==3.15.4 \
-      python tests/device/overwrite_check.py <旧 0.1.2 APK> <新 0.1.2 APK>
+      python tests/device/overwrite_check.py <已发布旧 APK> <新候选 APK>
 """
 
 import argparse
@@ -27,6 +28,7 @@ import uiautomator2 as u2
 from harness import (CHAT_ENTRY_LABELS, MAINTENANCE_LABEL, PKG,
                      assert_home_entries, find_text_node, node_center, require,
                      sha256, until)
+from smoke import assert_release_payload
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ARTIFACTS = ROOT / '.local/artifacts'
@@ -73,6 +75,23 @@ def parse_events(data):
     return value
 
 
+def apk_version(apk):
+    sdk = Path(os.environ.get('ANDROID_HOME', ROOT / '.local/env/android-sdk'))
+    aapt = sdk / 'build-tools/35.0.0/aapt'
+    require(aapt.is_file() and os.access(aapt, os.X_OK), f'缺少 aapt：{aapt}')
+    result = subprocess.run([str(aapt), 'dump', 'badging', str(apk)],
+                            capture_output=True, text=True, timeout=60)
+    require(result.returncode == 0, f'无法读取 APK 版本：{apk.name}')
+    first = result.stdout.splitlines()[0] if result.stdout else ''
+    fields = dict(re.findall(r"(\w+)='([^']*)'", first))
+    version = fields.get('versionName')
+    code = fields.get('versionCode')
+    require(fields.get('name') == PKG, f'APK 包名不符：{fields.get("name")}')
+    require(version and code and re.fullmatch(r'[0-9]+', code),
+            f'APK 版本字段无效：{apk.name}')
+    return version, int(code)
+
+
 def execute(old_apk, new_apk, out, serial, avd):
     started = time.monotonic()
     adb = Adb(serial)
@@ -80,16 +99,29 @@ def execute(old_apk, new_apk, out, serial, avd):
     new_digest = sha256(new_apk)
     (out / 'apk.sha256').write_text(
         f'{old_digest}  old:{old_apk.name}\n{new_digest}  new:{new_apk.name}\n')
-    print(f'{serial} 同版本覆盖验证（0.1.2 → 0.1.2）：old={old_digest} new={new_digest} '
-          f'证据目录：{out}', flush=True)
-
     status = 'FAIL'
     failure = None
     device = None
     report = {'status': 'FAIL', 'oldApk': str(old_apk), 'newApk': str(new_apk),
               'oldSha256': old_digest, 'newSha256': new_digest,
-              'note': '同版本覆盖验证，不是公开发布'}
+              'note': '覆盖验证，非公开发布'}
     try:
+        assert_release_payload(new_apk)
+        old_version, old_code = apk_version(old_apk)
+        new_version, new_code = apk_version(new_apk)
+        require(new_code >= old_code,
+                f'新包 versionCode {new_code} 低于旧包 {old_code}')
+        upgrade_kind = 'upgrade' if new_code > old_code else 'same-version'
+        report.update({
+            'oldVersionName': old_version, 'oldVersionCode': old_code,
+            'newVersionName': new_version, 'newVersionCode': new_code,
+            'upgradeKind': upgrade_kind,
+            'testCaAbsent': True,
+            'note': '本地覆盖升级验证，非公开发布'
+                    if upgrade_kind == 'upgrade' else '同版本覆盖验证，不是公开发布',
+        })
+        print(f'{serial} 覆盖验证（{old_version}/{old_code} → {new_version}/{new_code}）：'
+              f'old={old_digest} new={new_digest} 证据目录：{out}', flush=True)
         require(adb.text('shell', 'getprop', 'ro.boot.qemu.avd_name') == avd,
                 '拒绝操作非指定测试 AVD')
         adb.run('root', timeout=30, check=False)
@@ -98,12 +130,16 @@ def execute(old_apk, new_apk, out, serial, avd):
                 '专用自动化 AVD 不允许 adb root，无法读取私有存档；升级保留未验证')
         adb.run('shell', 'getprop', 'ro.boot.qemu.avd_name')
 
-        # 干净的旧 0.1.2。
+        # 干净的已发布旧包。
         adb.run('uninstall', PKG, timeout=60, check=False)
         installed = adb.text('install', str(old_apk), timeout=180)
-        require('Success' in installed, '安装旧 0.1.2 失败')
+        require('Success' in installed, f'安装旧包 {old_version}/{old_code} 失败')
         adb.text('shell', 'am', 'start', '-W', '-n', f'{PKG}/.MainActivity', timeout=60)
-        until(lambda: adb.text('shell', 'pidof', '-s', PKG), '旧 0.1.2 未启动', 25)
+        until(lambda: adb.text('shell', 'pidof', '-s', PKG), '旧包未启动', 25)
+        old_dump = adb.text('shell', 'dumpsys', 'package', PKG)
+        require(f'versionName={old_version}' in old_dump
+                and f'versionCode={old_code}' in old_dump,
+                f'旧包安装后版本不是 {old_version}/{old_code}')
         time.sleep(2)
 
         # 写入合法旧 2048 存档（设计允许由测试写入），并记录诊断文件现状。
@@ -116,7 +152,7 @@ def execute(old_apk, new_apk, out, serial, avd):
         save_before = root_file(adb, OLD_SAVE_PATH)
         require(save_before == OLD_SAVE, '播种旧 2048 存档失败')
         events_before = root_file(adb, EVENTS_PATH)
-        require(events_before is not None, '旧 0.1.2 未生成诊断文件')
+        require(events_before is not None, '旧包未生成诊断文件')
         before_events = parse_events(events_before)
         (out / 'old-save-before.json').write_bytes(save_before)
         (out / 'events-before.json').write_bytes(events_before)
@@ -158,8 +194,10 @@ def execute(old_apk, new_apk, out, serial, avd):
         require(settings_check == 'absent', '覆盖后不应存在聊天设置（旧版无聊天配置）')
 
         package_dump = adb.text('shell', 'dumpsys', 'package', PKG)
-        require('versionName=0.1.2' in package_dump, '覆盖后版本名不是 0.1.2')
-        require('versionCode=102' in package_dump, '覆盖后 versionCode 不是 102')
+        require(f'versionName={new_version}' in package_dump,
+                f'覆盖后版本名不是 {new_version}')
+        require(f'versionCode={new_code}' in package_dump,
+                f'覆盖后 versionCode 不是 {new_code}')
         pm_path = adb.text('shell', 'pm', 'path', PKG).splitlines()[0]
         apk_path = pm_path.split(':', 1)[1]
         installed_hash = adb.text('shell', 'sha256sum', apk_path).split()[0]
@@ -172,17 +210,20 @@ def execute(old_apk, new_apk, out, serial, avd):
             'oldSaveSha256': hashlib.sha256(save_before).hexdigest(),
             'oldSaveUnchanged': True,
             'chatSettingsPresent': False,
-            'installedVersionName': '0.1.2',
-            'installedVersionCode': 102,
+            'installedVersionName': new_version,
+            'installedVersionCode': new_code,
             'installedBaseApkSha256': installed_hash,
+            'sameSignatureInstallR': True,
             'eventsBefore': [event.get('event') for event in before_events],
             'eventsAfter': [event.get('event') for event in after_events],
             'homeHasChatAndMaintenanceNoDemo': True,
             'elapsedSeconds': round(time.monotonic() - started, 1),
         })
         status = 'PASS'
-        print('PASS 同版本覆盖：旧 0.1.2 → 新 0.1.2 同签名，旧 2048 存档与诊断文件保留，'
-              '首页对话/维护入口且无 2048/演示，聊天配置未配置', flush=True)
+        kind = '升级' if upgrade_kind == 'upgrade' else '同版本覆盖'
+        print(f'PASS 覆盖{kind}：旧 {old_version}/{old_code} → 新 {new_version}/{new_code} '
+              f'同签名，旧 2048 存档与诊断文件保留，首页对话/维护入口且无 2048/演示，'
+              '聊天配置未配置，测试 CA 未泄漏', flush=True)
     except Exception as exc:
         failure = exc
         (out / 'failure.txt').write_text(traceback.format_exc())

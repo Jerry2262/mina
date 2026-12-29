@@ -1,6 +1,6 @@
 # 架构与维护边界
 
-以下五张 4+1 视图描述首版单对话的架构；当前源码已实现该版本，但该版本尚未发布，公开的最新版本仍是 0.1.2 工程演示。五图以 `.drawio.png` 保存，可直接在 draw.io 中编辑，是这些视图的唯一维护源；本页只补充关键不变量。
+以下五张 4+1 视图描述首版单对话的架构；当前源码已实现该版本。正式发布与下载以 [GitHub 最新正式 Release](https://github.com/Jerry2262/mina/releases/latest) 为准。五图以 `.drawio.png` 保存，可直接在 draw.io 中编辑，是这些视图的唯一维护源；本页只补充关键不变量。
 
 ![场景视图：和 Mina 聊聊天](architecture/scenarios.drawio.png)
 
