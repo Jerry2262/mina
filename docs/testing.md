@@ -1,18 +1,35 @@
 # 验证与验收
 
-下图按改动风险给出验收要求，不代表这些层已有自动覆盖。
+下图按改动风险给出验收分层；图示表示覆盖关系，不代表各层已有通过记录。
 
 ```mermaid
 flowchart LR
-    risk{"改动风险"} -->|"纯规则、存档"| host["主机测试"]
-    risk -->|"纯 Kotlin 规则、白名单"| unit["JVM 单元测试"]
-    risk -->|"界面、桥接、JNI、生命周期、返回键"| device["Android 设备端到端：真实安装包与系统界面"]
-    risk -->|"跨进程、安装、权限、系统安装器"| device
-    unit -.->|"不替代"| device
-    device --> accept["用户真机与长期实际使用：最终验收"]
+    risk{"改动风险"} -->|"对话规则、存档、协议、控制器"| host["主机 Rust 测试：check.sh fast"]
+    risk -->|"纯 Kotlin 规则、加密封装、传输辅助"| unit["JVM 单元测试：随构建执行"]
+    risk -->|"聊天界面、JNI、Keystore、TLS、生命周期、返回键"| chat["调试包 + 本地 HTTPS 假服务：check.sh chat"]
+    risk -->|"宿主界面、维护、导出、安装与系统返回"| device["发布候选宿主验收：check.sh device"]
+    risk -->|"覆盖安装与旧数据保留"| overwrite["同版本覆盖验证：overwrite_check.py"]
+    host -.->|"不替代"| chat
+    unit -.->|"不替代"| chat
     ci["CI：可缓存编译门禁，不跑设备"] -.->|"不替代"| device
+    chat --> final["真机 + 真实模型：用户最终确认"]
+    device --> final
+    overwrite --> final
 ```
 
-- PC 上可操作 Android：可见窗口的模拟器供人工操作和检查，自动化设备跑可重复场景；厂商授权、手势差异与日常体验在真机确认。
-- 验收以状态断言与真实交互结果为准，截图只用于取证；失败、超时、跳过都不算通过。测试替身只在调试构建存在，不改变发布行为。
-- 发版前在本地对同源签名候选包完成设备验收，发布流程校验将要发布的原包；自动化只提供证据，未验证或待确认的事项不得写成已通过。
+## 分层与入口
+
+- **主机 Rust**：`bash scripts/check.sh fast` 运行 `cargo test --locked`，覆盖对话规则、上下文选择、协议、存档与控制器等纯逻辑。
+- **JVM 单元测试**：release 构建（`apk`/`device`/`run`）执行 `testReleaseUnitTest`，调试构建（`chat`）执行 `testDebugUnitTest`；覆盖 Kotlin 侧 URL/源规则、设置加密封装与传输辅助逻辑，不替代真实 Android Keystore 与 TLS 的设备验收。
+- **调试包 + 本地 HTTPS 假服务**：`bash scripts/check.sh chat` 构建调试包（`testDebugUnitTest assembleDebug`），在专用自动化 AVD 上运行 `tests/device/chat.py`。本机两个 HTTPS 假服务经 `adb reverse` 暴露到设备 `127.0.0.1`，覆盖默认预填与保存、发送、离开与返回、失败重试、密钥替换、服务切换与切回、重启中断、隐私断言及旧 2048 存档不变；不使用真实 API Key，不冻结发布候选。
+- **发布候选宿主验收**：`bash scripts/check.sh device` 构建、校验并冻结 release 候选，在专用自动化 AVD 上运行 `tests/device/smoke.py`，覆盖冷启动、首页入口（对话与“更新与诊断”）、维护页、诊断导出与系统返回，并断言首页无演示入口、发布包不含测试 CA。`bash scripts/check.sh apk` 只构建并冻结候选；`bash scripts/check.sh run` 把同一份冻结候选装到人工 AVD 的可见窗口供人工操作。
+- **同版本覆盖验证**：`tests/device/overwrite_check.py` 用已发布的 0.1.2 APK 与当前同版本、同签名的新构建做覆盖安装，断言旧 2048 存档和诊断文件保留、首页显示对话与维护入口且无演示、聊天配置为未配置。脚本用 `adb root` 读取发布包私有文件，只在专用自动化 AVD 执行，不由 `check.sh device` 自动触发；若该 AVD 不允许 root，私有文件断言未完成，数据保留不得写成已通过。
+- **未来发版升级边界**：当前候选与已发布版本同为 0.1.2，尚未发布新版本；同版本覆盖验证只覆盖这次构建的覆盖安装与数据保留，不构成对未来版本升级的证明。未来发版必须递增版本号，保持包名、应用 ID 与签名不变，并用上一已发布版本的 APK 重做覆盖升级验收；未完成前不得写成已验证。
+- **真实手机与真实模型**：发布包、真实手机与用户自己的模型 API Key 由用户最终确认，包括从已发布版本覆盖升级、首次设置页预填 `https://api.deepseek.com` 与 `deepseek-flash` 且 API Key 为空、可改其他 OpenAI 兼容服务、真实发送与失败重试、换服务/模型/密钥后本机历史连续、密钥不回显、更新与诊断可用。假服务只能证明协议、系统 TLS、Keystore、JNI、界面与恢复语义，不能写成真实模型已验证。
+
+## 测试材料与设备隔离
+
+- 测试 CA 与服务器证书由 `bash tests/device/setup_test_chat.sh` 生成或校验：公开 CA 证书同步到调试资源 `android/app/src/debug/res/raw/mina_test_ca.pem`，CA 私钥、服务器证书与服务器私钥只保存在本地忽略目录（默认 `.local/test-chat/`），不入库、不进发布包。发布候选不含测试 CA，也不跑假服务聊天。
+- 自动化 AVD 与人工 AVD 隔离：默认自动化 AVD/序列号为 `mina_api34`/`emulator-5554`，人工 AVD/序列号为 `mina_manual`/`emulator-5556`（可用 `MINA_AVD`/`ANDROID_SERIAL` 与 `MINA_MANUAL_AVD`/`MINA_MANUAL_SERIAL` 覆盖）；验收入口拒绝两者相同的配置。自动化、卸载重装与 root 只允许作用于专用自动化 AVD；人工 AVD 只用于可见窗口的人工操作。
+- `chat` 使用调试签名包，`apk`/`device`/`run` 使用发布签名包，两者不能互相覆盖；在专用自动化 AVD 上切换时显式卸载，不触碰人工 AVD。
+- 自动化不使用真实 API Key；假服务使用随机生成的假 Key 与测试模型。验收以状态断言和真实交互结果为准，截图只用于取证；失败、超时、跳过都不算通过。自动化只提供证据，未验证或待确认的事项不得写成已通过。

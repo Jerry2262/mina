@@ -6,8 +6,6 @@ package com.jerry.mina.diagnostics
  */
 internal object DiagnosticEvents {
     const val START = "start"
-    const val DEMO_OPEN = "demo_open"
-    const val DEMO_SAVE_FAILED = "demo_save_failed"
     const val MAINTENANCE_OPEN = "maintenance_open"
     const val UPDATE_CHECK = "update_check"
     const val UPDATE_READY = "update_ready"
@@ -18,7 +16,7 @@ internal object DiagnosticEvents {
     const val ANR = "anr"
 
     val allowed: Set<String> = setOf(
-        START, DEMO_OPEN, DEMO_SAVE_FAILED, MAINTENANCE_OPEN,
+        START, MAINTENANCE_OPEN,
         UPDATE_CHECK, UPDATE_READY, UPDATE_FAILED,
         RUST_PANIC, JVM_CRASH, NATIVE_CRASH, ANR,
     )

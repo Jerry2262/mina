@@ -1,0 +1,240 @@
+"""同版本覆盖验证：本地已发布 0.1.2 APK → 当前 0.1.2 同签名新构建。
+
+仅用于专用自动化 AVD（需要 adb root 读取发布包私有文件）。不是公开发布或版本递增：
+两个 APK 都是 0.1.2（versionCode 102），只验证覆盖安装保留旧 2048 存档与诊断文件，
+首页显示对话/维护入口且无 2048/演示，聊天配置为未配置，安装包与候选同源。
+
+用法：
+  uv run --no-project --python 3.12 --with uiautomator2==3.15.4 \
+      python tests/device/overwrite_check.py <旧 0.1.2 APK> <新 0.1.2 APK>
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+
+import uiautomator2 as u2
+
+from harness import (CHAT_ENTRY_LABELS, MAINTENANCE_LABEL, PKG,
+                     assert_home_entries, find_text_node, node_center, require,
+                     sha256, until)
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_ARTIFACTS = ROOT / '.local/artifacts'
+APP_DIR = f'/data/user/0/{PKG}'
+OLD_SAVE_PATH = f'{APP_DIR}/files/mina_save_v1.json'
+EVENTS_PATH = f'{APP_DIR}/no_backup/events.json'
+CHAT_SETTINGS_PATH = f'{APP_DIR}/no_backup/chat/settings.bin'
+OLD_SAVE = (b'{"version":1,"board":[2,4,8,16,32,64,128,256,0,0,0,0,0,0,0,0],'
+            b'"score":128,"best_score":512}')
+LOCK_TIMEOUT = 900
+
+
+class Adb:
+    def __init__(self, serial):
+        self.serial = serial
+
+    def run(self, *args, timeout=120, check=True, input_bytes=None):
+        result = subprocess.run(['adb', '-s', self.serial, *args],
+                                input=input_bytes, capture_output=True, timeout=timeout)
+        if check:
+            detail = b'\n'.join(part.strip() for part in (result.stderr, result.stdout)
+                                if part and part.strip()).decode('utf-8', errors='replace')
+            require(result.returncode == 0, f'adb {args[0]} 失败：{detail}')
+        return result
+
+    def text(self, *args, timeout=120, check=True, input_bytes=None):
+        return self.run(*args, timeout=timeout, check=check,
+                        input_bytes=input_bytes).stdout.decode('utf-8', errors='replace').strip()
+
+
+def root_file(adb, path):
+    result = adb.run('shell', f'test -e {path} && echo exists || echo missing')
+    if result.stdout.decode().strip() == 'missing':
+        return None
+    return adb.run('shell', f'cat {path}').stdout
+
+
+def parse_events(data):
+    try:
+        value = json.loads(data.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise RuntimeError('诊断事件文件不是合法 JSON')
+    require(isinstance(value, list), '诊断事件文件不是事件数组')
+    return value
+
+
+def execute(old_apk, new_apk, out, serial, avd):
+    started = time.monotonic()
+    adb = Adb(serial)
+    old_digest = sha256(old_apk)
+    new_digest = sha256(new_apk)
+    (out / 'apk.sha256').write_text(
+        f'{old_digest}  old:{old_apk.name}\n{new_digest}  new:{new_apk.name}\n')
+    print(f'{serial} 同版本覆盖验证（0.1.2 → 0.1.2）：old={old_digest} new={new_digest} '
+          f'证据目录：{out}', flush=True)
+
+    status = 'FAIL'
+    failure = None
+    device = None
+    report = {'status': 'FAIL', 'oldApk': str(old_apk), 'newApk': str(new_apk),
+              'oldSha256': old_digest, 'newSha256': new_digest,
+              'note': '同版本覆盖验证，不是公开发布'}
+    try:
+        require(adb.text('shell', 'getprop', 'ro.boot.qemu.avd_name') == avd,
+                '拒绝操作非指定测试 AVD')
+        adb.run('root', timeout=30, check=False)
+        time.sleep(2)
+        require(adb.text('shell', 'id').startswith('uid=0'),
+                '专用自动化 AVD 不允许 adb root，无法读取私有存档；升级保留未验证')
+        adb.run('shell', 'getprop', 'ro.boot.qemu.avd_name')
+
+        # 干净的旧 0.1.2。
+        adb.run('uninstall', PKG, timeout=60, check=False)
+        installed = adb.text('install', str(old_apk), timeout=180)
+        require('Success' in installed, '安装旧 0.1.2 失败')
+        adb.text('shell', 'am', 'start', '-W', '-n', f'{PKG}/.MainActivity', timeout=60)
+        until(lambda: adb.text('shell', 'pidof', '-s', PKG), '旧 0.1.2 未启动', 25)
+        time.sleep(2)
+
+        # 写入合法旧 2048 存档（设计允许由测试写入），并记录诊断文件现状。
+        adb.text('shell', 'mkdir', '-p', f'{APP_DIR}/files')
+        uid = adb.text('shell', 'stat', '-c', '%u', APP_DIR)
+        require(re.fullmatch(r'\d+', uid), '无法读取应用 uid')
+        adb.run('shell', f'cat > {OLD_SAVE_PATH}', input_bytes=OLD_SAVE)
+        adb.text('shell', 'chown', f'{uid}:{uid}', OLD_SAVE_PATH)
+        adb.text('shell', 'chmod', '600', OLD_SAVE_PATH)
+        save_before = root_file(adb, OLD_SAVE_PATH)
+        require(save_before == OLD_SAVE, '播种旧 2048 存档失败')
+        events_before = root_file(adb, EVENTS_PATH)
+        require(events_before is not None, '旧 0.1.2 未生成诊断文件')
+        before_events = parse_events(events_before)
+        (out / 'old-save-before.json').write_bytes(save_before)
+        (out / 'events-before.json').write_bytes(events_before)
+        adb.text('shell', 'am', 'force-stop', PKG)
+
+        # 同签名覆盖安装（不卸载、不清数据）。
+        installed = adb.text('install', '-r', str(new_apk), timeout=180)
+        require('Success' in installed, '同签名覆盖安装新候选失败（检查签名是否同源）')
+        require('INSTALL_FAILED' not in installed, '覆盖安装失败')
+
+        adb.text('shell', 'am', 'start', '-W', '-n', f'{PKG}/.MainActivity', timeout=60)
+        device = u2.connect(serial)
+        require(device(text='mina', packageName=PKG).wait(timeout=25), '新包首页未渲染')
+        assert_home_entries(device)
+        (out / 'home.xml').write_text(device.dump_hierarchy())
+        device.screenshot(str(out / 'home.png'))
+        chat_node = find_text_node(device, CHAT_ENTRY_LABELS, timeout=10)
+        device.click(*node_center(chat_node))
+        find_text_node(device, ('尚未连接模型',), timeout=10, exact=False)
+        (out / 'chat-unconfigured.xml').write_text(device.dump_hierarchy())
+        device.press('back')
+        find_text_node(device, (MAINTENANCE_LABEL,), timeout=10)
+
+        save_after = root_file(adb, OLD_SAVE_PATH)
+        require(save_after is not None, '覆盖后旧 2048 存档丢失')
+        require(save_after == save_before, '覆盖后旧 2048 存档内容变化')
+        events_after = root_file(adb, EVENTS_PATH)
+        require(events_after is not None, '覆盖后诊断文件被删除')
+        after_events = parse_events(events_after)
+        require(all(event in after_events for event in before_events),
+                '覆盖后诊断文件丢失了旧事件')
+        require(any(event.get('event') == 'start' for event in after_events),
+                '覆盖后诊断文件缺少新进程启动事件')
+        (out / 'old-save-after.json').write_bytes(save_after)
+        (out / 'events-after.json').write_bytes(events_after)
+
+        settings_check = adb.text(
+            'shell', f'test -e {CHAT_SETTINGS_PATH} && echo present || echo absent')
+        require(settings_check == 'absent', '覆盖后不应存在聊天设置（旧版无聊天配置）')
+
+        package_dump = adb.text('shell', 'dumpsys', 'package', PKG)
+        require('versionName=0.1.2' in package_dump, '覆盖后版本名不是 0.1.2')
+        require('versionCode=102' in package_dump, '覆盖后 versionCode 不是 102')
+        pm_path = adb.text('shell', 'pm', 'path', PKG).splitlines()[0]
+        apk_path = pm_path.split(':', 1)[1]
+        installed_hash = adb.text('shell', 'sha256sum', apk_path).split()[0]
+        require(installed_hash == new_digest, '已安装 APK 与待测新候选不是同一份')
+
+
+        report.update({
+            'status': 'PASS',
+            'avd': avd,
+            'oldSaveSha256': hashlib.sha256(save_before).hexdigest(),
+            'oldSaveUnchanged': True,
+            'chatSettingsPresent': False,
+            'installedVersionName': '0.1.2',
+            'installedVersionCode': 102,
+            'installedBaseApkSha256': installed_hash,
+            'eventsBefore': [event.get('event') for event in before_events],
+            'eventsAfter': [event.get('event') for event in after_events],
+            'homeHasChatAndMaintenanceNoDemo': True,
+            'elapsedSeconds': round(time.monotonic() - started, 1),
+        })
+        status = 'PASS'
+        print('PASS 同版本覆盖：旧 0.1.2 → 新 0.1.2 同签名，旧 2048 存档与诊断文件保留，'
+              '首页对话/维护入口且无 2048/演示，聊天配置未配置', flush=True)
+    except Exception as exc:
+        failure = exc
+        (out / 'failure.txt').write_text(traceback.format_exc())
+        if device is not None:
+            try:
+                (out / 'failure.xml').write_text(device.dump_hierarchy())
+                device.screenshot(str(out / 'failure.jpg'))
+            except Exception:
+                pass
+        raise
+    finally:
+        report['error'] = str(failure) if failure is not None else None
+        (out / 'report.json').write_text(
+            json.dumps(report, ensure_ascii=False, indent=2) + '\n')
+        adb.run('unroot', timeout=30, check=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('old_apk', type=Path)
+    parser.add_argument('new_apk', type=Path)
+    args = parser.parse_args()
+    serial = os.environ.get('ANDROID_SERIAL', 'emulator-5554')
+    avd = os.environ.get('MINA_AVD', 'mina_api34')
+    manual_avd = os.environ.get('MINA_MANUAL_AVD', 'mina_manual')
+    manual_serial = os.environ.get('MINA_MANUAL_SERIAL', 'emulator-5556')
+    require(re.fullmatch(r'emulator-\d+', serial), '只接受 Android 模拟器序列号')
+    require(serial != manual_serial and avd != manual_avd,
+            f'拒绝操作人工模拟器（{manual_avd}/{manual_serial}）')
+    require(args.old_apk.is_file(), f'旧 APK 不存在：{args.old_apk}')
+    require(args.new_apk.is_file(), f'新 APK 不存在：{args.new_apk}')
+    configured = os.environ.get('MINA_ARTIFACTS')
+    artifacts = Path(configured).expanduser() if configured else DEFAULT_ARTIFACTS
+    if not artifacts.is_absolute():
+        artifacts = ROOT / artifacts
+    artifacts = artifacts.resolve()
+    artifacts.mkdir(parents=True, exist_ok=True)
+    lock_dir = Path(os.environ.get('ANDROID_AVD_HOME') or artifacts)
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with (lock_dir / f'{serial}.lock').open('a') as lock:
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'等待模拟器锁超时：{lock.name}')
+                time.sleep(1)
+        out = Path(tempfile.mkdtemp(prefix='overwrite-', dir=artifacts))
+        execute(args.old_apk, args.new_apk, out, serial, avd)
+
+
+if __name__ == '__main__':
+    main()

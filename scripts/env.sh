@@ -14,6 +14,8 @@ export UV_CACHE_DIR="${_minaenv}/uv-cache"
 export CARGO_HOME="${_minaenv}/cargo-home"
 export GRADLE_USER_HOME="${_minaenv}/gradle-home"
 export MINA_ARTIFACTS="${_minadir}/.local/artifacts"
+# 调试包聊天验收的本地测试 CA/服务器证书/私钥；只在忽略目录，公开 CA 另存调试资源。
+export MINA_TEST_CHAT="${MINA_TEST_CHAT:-${_minadir}/.local/test-chat}"
 export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-17-openjdk-amd64}"
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 

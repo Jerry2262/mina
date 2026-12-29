@@ -1,10 +1,11 @@
 //! 平台桥接层：数据目录、系统返回分发与宿主事件上报。
-//! 只处理系统机制，不包含应用页面或演示概念。
+//! 只处理系统机制，不包含应用页面或对话概念。
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+static NO_BACKUP_DIR: OnceLock<PathBuf> = OnceLock::new();
 type BackHandler = Box<dyn Fn() -> bool + Send + Sync>;
 static BACK_HANDLER: OnceLock<Mutex<BackHandler>> = OnceLock::new();
 
@@ -27,6 +28,28 @@ pub fn data_dir() -> PathBuf {
         std::env::var("MINA_DATA_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(".mina-data"))
+    }
+}
+
+/// 设置不参与系统备份的应用私有目录（安卓由 MainActivity 传入 noBackupFilesDir）。
+pub fn set_no_backup_dir(path: PathBuf) {
+    let _ = NO_BACKUP_DIR.set(path);
+}
+
+/// 获取不参与系统备份的应用私有目录。
+pub fn no_backup_dir() -> PathBuf {
+    if let Some(dir) = NO_BACKUP_DIR.get() {
+        return dir.clone();
+    }
+    #[cfg(target_os = "android")]
+    {
+        PathBuf::from("/data/data/com.jerry.mina/no_backup")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::env::var("MINA_NO_BACKUP_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(".mina-no-backup"))
     }
 }
 

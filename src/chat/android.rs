@@ -1,0 +1,219 @@
+//! 聊天 JNI 适配：注册 Kotlin `ChatBridge`、调用设置/传输方法、接收异步结果并入队。
+//! 只传 JSON 与尝试编号；JNI 失败/异常映射为固定状态或错误，不记录正文。
+//!
+//! 与 Kotlin 侧一致的契约（包 `com.jerry.mina.chat`）：
+//! - `MainActivity.nativeRegisterChatBridge(bridge: ChatBridge)`：Rust 保存全局引用。
+//! - `ChatBridge.settingsSummary(): String`：摘要 JSON `{state, baseUrl, model, hasKey}`
+//!   （`state` 为 `ok`/`missing`/`unreadable`，后两者只含 `state`）。
+//! - `ChatBridge.saveSettings(requestJson: String): String`：请求 `{baseUrl, model, apiKey?}`，
+//!   响应 `{ok:true, summary}` 或 `{ok:false, error:"invalid"|"key_required"|"storage"}`。
+//! - `ChatBridge.send(attemptId: Long, endpointUrl: String, requestBody: String): Unit`：
+//!   异步发起，之后恰好一次回调；回调 JSON 为 `{ok:true, body}` 或 `{ok:false, error}`。
+//! - Rust 导出 `ChatBridge.nativeOnResult(attemptId: Long, resultJson: String)`：只快速入队。
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::OnceLock;
+
+use jni::objects::{GlobalRef, JObject, JString, JValue};
+use jni::sys::jlong;
+use jni::{JNIEnv, JavaVM};
+
+use super::controller::{SettingsGateway, TransportGateway};
+use super::protocol::{self, SaveSettingsError, SettingsState};
+
+struct Bridge {
+    vm: JavaVM,
+    bridge: GlobalRef,
+}
+
+static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+
+pub(super) struct AndroidSettingsGateway;
+pub(super) struct AndroidTransportGateway;
+
+/// MainActivity.nativeRegisterChatBridge(bridge: ChatBridge)
+/// 保存桥对象的全局引用；进程内只注册一次。
+#[no_mangle]
+pub extern "system" fn Java_com_jerry_mina_MainActivity_nativeRegisterChatBridge(
+    env: JNIEnv,
+    _this: JObject,
+    bridge: JObject,
+) {
+    let result = catch_unwind(AssertUnwindSafe(|| register_bridge(&env, &bridge)));
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(())) | Err(_) => {
+            let _ = env.exception_clear();
+            eprintln!("mina: chat bridge registration failed");
+        }
+    }
+}
+
+fn register_bridge(env: &JNIEnv, bridge: &JObject) -> Result<(), ()> {
+    if bridge.is_null() {
+        return Err(());
+    }
+    let vm = env.get_java_vm().map_err(|_| ())?;
+    let global = env.new_global_ref(bridge).map_err(|_| ())?;
+    if env.exception_check().map_err(|_| ())? {
+        let _ = env.exception_clear();
+        return Err(());
+    }
+    let _ = BRIDGE.set(Bridge { vm, bridge: global });
+    Ok(())
+}
+
+/// ChatBridge.nativeOnResult(attemptId: Long, resultJson: String)
+/// 只复制字符串并入队；跨 FFI 捕获 panic，不阻塞、不回调 Kotlin、不碰界面。
+#[no_mangle]
+pub extern "system" fn Java_com_jerry_mina_chat_ChatBridge_nativeOnResult(
+    mut env: JNIEnv,
+    _this: JObject,
+    attempt_id: jlong,
+    result_json: JString,
+) {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if attempt_id <= 0 {
+            return;
+        }
+        let json: String = match env.get_string(&result_json) {
+            Ok(text) => text.into(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                r#"{"ok":false,"error":"internal"}"#.to_string()
+            }
+        };
+        super::enqueue_result(attempt_id as u64, json);
+    }));
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+}
+
+impl SettingsGateway for AndroidSettingsGateway {
+    fn summary(&mut self) -> SettingsState {
+        match call_string_method("settingsSummary", "()Ljava/lang/String;", &[]) {
+            Some(json) => protocol::parse_settings_summary(&json),
+            None => SettingsState::Unreadable,
+        }
+    }
+
+    fn save(&mut self, request_json: &str) -> Result<SettingsState, SaveSettingsError> {
+        let Some(json) = save_settings_string(request_json) else {
+            return Err(SaveSettingsError::Storage);
+        };
+        protocol::parse_save_settings_response(&json)
+    }
+}
+
+impl TransportGateway for AndroidTransportGateway {
+    fn send(&mut self, attempt_id: u64, endpoint_url: &str, request_body: &str) -> Result<(), ()> {
+        with_bridge_call(|env, bridge| {
+            env.with_local_frame(16, |env| -> jni::errors::Result<Option<()>> {
+                let endpoint = env.new_string(endpoint_url)?;
+                let body = env.new_string(request_body)?;
+                if env.exception_check()? {
+                    let _ = env.exception_clear();
+                    return Ok(None);
+                }
+                env.call_method(
+                    bridge,
+                    "send",
+                    "(JLjava/lang/String;Ljava/lang/String;)V",
+                    &[
+                        JValue::Long(attempt_id as jlong),
+                        JValue::Object(&endpoint),
+                        JValue::Object(&body),
+                    ],
+                )?;
+                if env.exception_check()? {
+                    let _ = env.exception_clear();
+                    return Ok(None);
+                }
+                Ok(Some(()))
+            })
+            .ok()
+            .flatten()
+        })
+        .ok_or(())
+    }
+}
+
+fn call_string_method(name: &str, signature: &str, args: &[JValue]) -> Option<String> {
+    with_bridge_call(|env, bridge| {
+        let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+            let value = env.call_method(bridge, name, signature, args)?;
+            if env.exception_check()? {
+                let _ = env.exception_clear();
+                return Ok(None);
+            }
+            let Ok(object) = value.l() else {
+                return Ok(None);
+            };
+            if object.is_null() {
+                return Ok(None);
+            }
+            let string = JString::from(object);
+            let text = env.get_string(&string);
+            let owned: Option<String> = match text {
+                Ok(text) => Some(text.into()),
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    None
+                }
+            };
+            Ok(owned)
+        });
+        outcome.ok().flatten()
+    })
+}
+
+fn save_settings_string(request_json: &str) -> Option<String> {
+    with_bridge_call(|env, bridge| {
+        let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+            let argument = env.new_string(request_json)?;
+            if env.exception_check()? {
+                let _ = env.exception_clear();
+                return Ok(None);
+            }
+            let value = env.call_method(
+                bridge,
+                "saveSettings",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&argument)],
+            )?;
+            if env.exception_check()? {
+                let _ = env.exception_clear();
+                return Ok(None);
+            }
+            let Ok(object) = value.l() else {
+                return Ok(None);
+            };
+            if object.is_null() {
+                return Ok(None);
+            }
+            let string = JString::from(object);
+            let text = env.get_string(&string);
+            let owned: Option<String> = match text {
+                Ok(text) => Some(text.into()),
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    None
+                }
+            };
+            Ok(owned)
+        });
+        outcome.ok().flatten()
+    })
+}
+
+/// 从工作线程附着 JVM（长期线程只附着一次）并执行桥调用；失败时清理 Java 异常。
+fn with_bridge_call<T>(call: impl FnOnce(&mut JNIEnv, &JObject) -> Option<T>) -> Option<T> {
+    let bridge = BRIDGE.get()?;
+    let mut env = bridge.vm.attach_current_thread_as_daemon().ok()?;
+    let result = call(&mut env, bridge.bridge.as_obj());
+    if result.is_none() {
+        let _ = env.exception_clear();
+    }
+    result
+}

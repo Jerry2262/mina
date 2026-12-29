@@ -8,7 +8,7 @@ use jni::objects::{JObject, JString, JValue, WeakRef};
 use jni::sys::{jboolean, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 
-use super::{handle_back, set_data_dir};
+use super::{handle_back, set_data_dir, set_no_backup_dir};
 
 static ACTIVITY: OnceLock<(JavaVM, WeakRef)> = OnceLock::new();
 
@@ -30,7 +30,9 @@ pub extern "system" fn Java_com_jerry_mina_MainActivity_nativeInit(
         }
     }
     if let Ok(path) = env.get_string(&no_backup_dir) {
-        let marker = PathBuf::from(String::from(path)).join("rust-panic");
+        let dir = PathBuf::from(String::from(path));
+        set_no_backup_dir(dir.clone());
+        let marker = dir.join("rust-panic");
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             // 不在异常处理期间调用 JVM、联网或保存可能含隐私的 panic 文本。

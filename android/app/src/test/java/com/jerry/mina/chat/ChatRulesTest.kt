@@ -1,0 +1,158 @@
+package com.jerry.mina.chat
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ChatRulesTest {
+    @Test
+    fun canonicalizesBaseUrlAndCredentialSource() {
+        fun parsed(raw: String) = ChatRules.parseBaseUrl(raw)
+
+        assertEquals("https://api.example.com", parsed("https://api.example.com")!!.canonical)
+        assertEquals("https://api.example.com", parsed("https://api.example.com")!!.source)
+
+        val upper = parsed("  https://API.Example.COM:443/v1/  ")
+        assertNotNull(upper)
+        assertEquals("https://api.example.com/v1", upper!!.canonical)
+        assertEquals("https://api.example.com", upper.source)
+
+        val customPort = parsed("https://api.example.com:8443/v1///")
+        assertEquals("https://api.example.com:8443/v1", customPort!!.canonical)
+        assertEquals("https://api.example.com:8443", customPort.source)
+
+        val ipv6 = parsed("https://[2001:DB8::1]:8443/v1/")
+        assertEquals("https://[2001:db8::1]:8443/v1", ipv6!!.canonical)
+        assertEquals("https://[2001:db8::1]:8443", ipv6.source)
+
+        val ipv6Default = parsed("https://[2001:db8::1]:443/v1")
+        assertEquals("https://[2001:db8::1]/v1", ipv6Default!!.canonical)
+        assertEquals("https://[2001:db8::1]", ipv6Default.source)
+
+        val encodedPath = parsed("https://api.example.com/openai%2Fv1")
+        assertEquals("https://api.example.com/openai%2Fv1", encodedPath!!.canonical)
+        assertEquals("https://api.example.com", encodedPath.source)
+
+        val ipv4 = parsed("https://127.0.0.1:8443/v1")
+        assertEquals("https://127.0.0.1:8443/v1", ipv4!!.canonical)
+        assertEquals("https://127.0.0.1:8443", ipv4.source)
+    }
+
+    @Test
+    fun rejectsUnsupportedOrAmbiguousBaseUrls() {
+        val prefix = "https://api.example.com/"
+        val exactLimit = prefix + "a".repeat(ChatRules.MAX_BASE_URL_LENGTH - prefix.length)
+        assertEquals(ChatRules.MAX_BASE_URL_LENGTH, ChatRules.parseBaseUrl(exactLimit)!!.canonical.length)
+        val rejected = listOf(
+            "http://api.example.com/v1",
+            "ftp://api.example.com/v1",
+            "api.example.com/v1",
+            "https://",
+            "https:///v1",
+            "https://user:pass@api.example.com/v1",
+            "https://user@api.example.com/v1",
+            "https://api.example.com@evil.example/v1",
+            "https://api.example.com%40evil.example/v1",
+            "https://api.example.com/v1?x=1",
+            "https://api.example.com/v1?",
+            "https://api.example.com/v1#frag",
+            "https://api.example.com/v1#",
+            "https://api.example.com/./v1",
+            "https://api.example.com/v1/../v2",
+            "https://api.example.com/v1/%2e%2e/v2",
+            "https://api.example.com/v1/%2E/v2",
+            "https://api.example.com/chat/completions",
+            "https://api.example.com/v1/chat/completions",
+            "https://api.example.com/v1/chat/completions/",
+            "https://api.example.com:0/v1",
+            "https://api.example.com:65536/v1",
+            "https://api.example.com:/v1",
+            "https://api.example.com:abc/v1",
+            "https://api_example.com/v1",
+            "https://-api.example.com/v1",
+            "https://api-.example.com/v1",
+            "https://例え.テスト/v1",
+            "https://api.example.com/v1/路径",
+            "https://xn--fsqu00a.xn--0zwm56d/v1",
+            "https://api.xn--example.com/v1",
+            "https://api.example.com/v1 bad",
+            "https://api.example.com/v1\\evil",
+            "https://api.example.com/v1/\"x\"",
+            "https://127.1/v1",
+            "https://0x7f.0.0.1/v1",
+            "https://127.0.0.1.0/v1",
+            "https://example.123/v1",
+            "https://api.example.com./v1",
+            "https://api.example.com..",
+            "https://api.example.com/v1/chat/completions?x=1",
+            exactLimit + "a",
+        )
+        for (raw in rejected) {
+            assertNull(raw, ChatRules.parseBaseUrl(raw))
+        }
+    }
+
+    @Test
+    fun endpointMustBeSavedBaseUrlPlusChatCompletions() {
+        val base = "https://api.example.com/v1"
+        assertTrue(ChatRules.matchesEndpoint("https://api.example.com/v1/chat/completions", base))
+        assertTrue(ChatRules.matchesEndpoint("https://API.Example.COM:443/v1/chat/completions", base))
+        assertTrue(ChatRules.matchesEndpoint("https://api.example.com/chat/completions", "https://api.example.com"))
+        assertTrue(
+            ChatRules.matchesEndpoint(
+                "https://api.example.com/openai%2Fv1/chat/completions",
+                "https://api.example.com/openai%2Fv1",
+            ),
+        )
+
+        val rejected = listOf(
+            "http://api.example.com/v1/chat/completions",
+            "https://api.example.com/v2/chat/completions",
+            "https://evil.example/v1/chat/completions",
+            "https://api.example.com/v1/chat/completions/",
+            "https://api.example.com/v1/chat/completions?x=1",
+            "https://api.example.com/v1/chat/completions#f",
+            "https://user@api.example.com/v1/chat/completions",
+            "https://api.example.com/v1/./chat/completions",
+            "https://api.example.com/v1/../chat/completions",
+            "https://api.example.com:8443/v1/chat/completions",
+            "https://api.example.com/v1/chat/completions%2F",
+            "https://api.example.com/v1/x/chat/completions",
+            "https://api.example.com/v1",
+            "not a url",
+        )
+        for (endpoint in rejected) {
+            assertFalse(endpoint, ChatRules.matchesEndpoint(endpoint, base))
+        }
+        assertNull(ChatRules.endpointFor("http://api.example.com/v1"))
+        assertEquals(
+            "https://api.example.com/v1/chat/completions",
+            ChatRules.endpointFor("https://API.Example.COM:443/v1/"),
+        )
+    }
+
+    @Test
+    fun normalizesModelAndApiKey() {
+        assertEquals("gpt-4o-mini", ChatRules.normalizeModel("  gpt-4o-mini  "))
+        assertEquals("org/model:latest.v1-beta_2", ChatRules.normalizeModel("org/model:latest.v1-beta_2"))
+        assertEquals("m".repeat(200), ChatRules.normalizeModel("m".repeat(200)))
+        assertNull(ChatRules.normalizeModel(""))
+        assertNull(ChatRules.normalizeModel("   "))
+        assertNull(ChatRules.normalizeModel("m".repeat(201)))
+        assertNull(ChatRules.normalizeModel("m1\nm2"))
+        assertNull(ChatRules.normalizeModel("m1\u0000"))
+        assertNull(ChatRules.normalizeModel("m1\u007f"))
+
+        assertEquals("sk-key", ChatRules.normalizeApiKey("  sk-key  "))
+        assertEquals("k".repeat(4096), ChatRules.normalizeApiKey("k".repeat(4096)))
+        assertNull(ChatRules.normalizeApiKey(""))
+        assertNull(ChatRules.normalizeApiKey("   "))
+        assertNull(ChatRules.normalizeApiKey("k".repeat(4097)))
+        assertNull(ChatRules.normalizeApiKey("sk\nkey"))
+        assertNull(ChatRules.normalizeApiKey("sk\u0000key"))
+        assertNull(ChatRules.normalizeApiKey("sk\rkey"))
+    }
+}

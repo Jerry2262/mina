@@ -30,13 +30,6 @@ for ((key, expected) in mapOf("versionName" to minaVersion, "versionCode" to min
     require(supplied == null || supplied == expected) { "$key 必须与 Cargo.toml 一致：$expected" }
 }
 
-// 默认带演示；-Pdemo=false 让宿主脱离演示独立构建（传给 Cargo 的 --no-default-features）。
-val demo = when (project.findProperty("demo")?.toString()) {
-    null, "true" -> true
-    "false" -> false
-    else -> throw GradleException("Gradle 属性 demo 只能是 true 或 false")
-}
-
 // wry 的 build.rs 把 Kotlin 生成到这里；该目录受 .gitignore 忽略（/android/app/build/）。
 val wryKotlinDir = layout.buildDirectory.dir("generated/wry/kotlin")
 
@@ -71,11 +64,8 @@ val buildRust = tasks.register("buildRust") {
                 if (homeCargo.exists()) homeCargo.absolutePath else "cargo"
             }
 
-        println("mina buildRust: cross-compiling libmain.so (arm64-v8a, demo=$demo)")
-        val cargoArgs = buildList {
-            addAll(listOf("build", "--locked", "--release", "--lib", "--target", "aarch64-linux-android"))
-            if (!demo) add("--no-default-features")
-        }
+        println("mina buildRust: cross-compiling libmain.so (arm64-v8a)")
+        val cargoArgs = listOf("build", "--locked", "--release", "--lib", "--target", "aarch64-linux-android")
         val pb = ProcessBuilder(listOf(cargoBin) + cargoArgs)
         pb.directory(repoRoot)
         pb.redirectErrorStream(true)
@@ -202,6 +192,7 @@ tasks.named("preBuild") {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     implementation("androidx.webkit:webkit:1.13.0")
     implementation("androidx.appcompat:appcompat:1.7.1")
     implementation("androidx.activity:activity:1.9.3")

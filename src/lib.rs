@@ -1,12 +1,11 @@
 //! mina crate 根模块。
 //! - `app`：产品宿主界面（首页、通用导航、系统返回），仅安卓目标编译。
+//! - `chat`：单对话规则、存储、控制器，以及仅安卓编译的界面与 JNI 适配。
 //! - `platform`：平台桥接（数据目录、系统返回分发、安卓 JNI），不含产品与演示概念。
-//! - `demo`：可整体移除的 2048 工程演示（规则、兼容存档、界面、样式、测试），由默认 feature `demo` 启用。
 
 #[cfg(target_os = "android")]
 pub mod app;
-#[cfg(feature = "demo")]
-pub mod demo;
+pub mod chat;
 pub mod platform;
 
 #[cfg(target_os = "android")]

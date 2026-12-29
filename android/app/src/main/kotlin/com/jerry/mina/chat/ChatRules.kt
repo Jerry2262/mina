@@ -1,0 +1,144 @@
+package com.jerry.mina.chat
+
+import java.net.URI
+import java.net.URISyntaxException
+import java.util.Locale
+
+/**
+ * 基础地址、模型名和密钥的校验与规范化规则。
+ * 保存时以这里的结果为准；地址只接受能稳定规范化的 HTTPS 形式。
+ */
+internal object ChatRules {
+    const val MAX_BASE_URL_LENGTH = 2048
+    const val MAX_MODEL_LENGTH = 200
+    const val MAX_API_KEY_LENGTH = 4096
+    const val ENDPOINT_SUFFIX = "/chat/completions"
+
+    data class BaseUrl(val canonical: String, val source: String)
+
+    fun parseBaseUrl(raw: String): BaseUrl? {
+        val parsed = parseHttps(raw, MAX_BASE_URL_LENGTH, stripTrailingSlashes = true) ?: return null
+        if (parsed.path.endsWith(ENDPOINT_SUFFIX)) return null
+        return BaseUrl(parsed.canonical, parsed.source)
+    }
+
+    /** 端点必须正好是已保存基础地址追加 `/chat/completions` 后的地址。 */
+    fun matchesEndpoint(endpointUrl: String, baseUrl: String): Boolean {
+        val expected = endpointFor(baseUrl) ?: return false
+        val endpoint = parseHttps(
+            endpointUrl,
+            MAX_BASE_URL_LENGTH + ENDPOINT_SUFFIX.length,
+            stripTrailingSlashes = false,
+        ) ?: return false
+        return endpoint.canonical == expected
+    }
+
+    /** 用已保存基础地址的规范形式构造唯一允许请求的端点。 */
+    fun endpointFor(baseUrl: String): String? =
+        parseBaseUrl(baseUrl)?.let { it.canonical + ENDPOINT_SUFFIX }
+
+    fun normalizeModel(raw: String): String? {
+        val value = trimWhitespace(raw)
+        if (value.isEmpty() || value.codePointCount(0, value.length) > MAX_MODEL_LENGTH) return null
+        if (value.any { Character.isISOControl(it) }) return null
+        return value
+    }
+
+    fun normalizeApiKey(raw: String): String? {
+        val value = trimWhitespace(raw)
+        if (value.isEmpty() || value.codePointCount(0, value.length) > MAX_API_KEY_LENGTH) return null
+        if (value.any { Character.isISOControl(it) }) return null
+        return value
+    }
+
+    private data class ParsedHttps(val canonical: String, val source: String, val path: String)
+
+    private fun parseHttps(raw: String, maxLength: Int, stripTrailingSlashes: Boolean): ParsedHttps? {
+        val value = trimWhitespace(raw)
+        if (value.isEmpty() || value.length > maxLength) return null
+        // 只接受可打印 ASCII；非 ASCII、空白和控制字符会让两端解析器产生分歧。
+        if (value.any { it.code <= 0x20 || it.code > 0x7E }) return null
+        val uri = try {
+            URI(value)
+        } catch (_: URISyntaxException) {
+            return null
+        }
+        if (!uri.isAbsolute || !uri.scheme.equals("https", ignoreCase = true)) return null
+        if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) return null
+        val authority = uri.rawAuthority ?: return null
+        if (authority.endsWith(":")) return null // 显式空端口，解析器处理不一致
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+        if (!validHost(host)) return null
+        val port = uri.port
+        if (port != -1 && port !in 1..65535) return null
+        val rawPath = uri.rawPath ?: ""
+        if (!validPath(rawPath)) return null
+        if (hasDotSegment(rawPath)) return null
+        val path = if (stripTrailingSlashes) rawPath.trimEnd('/') else rawPath
+        val effectivePort = if (port == -1) 443 else port
+        val authorityCanonical = host + if (effectivePort != 443) ":$effectivePort" else ""
+        val canonical = "https://$authorityCanonical$path"
+        if (canonical.length > maxLength) return null
+        return ParsedHttps(canonical, "https://$authorityCanonical", path)
+    }
+
+    private fun validHost(host: String): Boolean {
+        if (host.isEmpty()) return false
+        if (host.startsWith("[")) {
+            if (!host.endsWith("]")) return false
+            val inner = host.substring(1, host.length - 1)
+            return inner.isNotEmpty() && inner.all { it in '0'..'9' || it in 'a'..'f' || it == ':' || it == '.' }
+        }
+        if (host.startsWith(".") || host.endsWith(".") || host.contains("..")) return false
+        if (!host.all { it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '.' }) return false
+        // 数字结尾的主机会被 WHATWG 解析器当作 IPv4 归一化，只接受标准点分四段。
+        val labels = host.split('.')
+        if (labels.any { it.startsWith('-') || it.endsWith('-') }) return false
+        // punycode 与 IDN 同属解析器容易产生分歧的主机，统一拒绝。
+        if (labels.any { it.startsWith("xn--") }) return false
+        val last = labels.last()
+        val lastNumeric = last.all { it in '0'..'9' } ||
+            (last.startsWith("0x") && last.length > 2 && last.drop(2).all { it in '0'..'9' || it in 'a'..'f' })
+        if (lastNumeric) {
+            if (labels.size != 4) return false
+            return labels.all { label ->
+                label.isNotEmpty() &&
+                    label.all { it in '0'..'9' } &&
+                    (label == "0" || !label.startsWith("0")) &&
+                    label.toIntOrNull() in 0..255
+            }
+        }
+        return true
+    }
+
+    private fun validPath(path: String): Boolean {
+        var i = 0
+        while (i < path.length) {
+            val c = path[i]
+            when {
+                c == '/' -> i++
+                c == '%' -> {
+                    if (i + 2 >= path.length || !isHex(path[i + 1]) || !isHex(path[i + 2])) return false
+                    i += 3
+                }
+                c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' -> i++
+                c in "-._~!$&'()*+,;=:@" -> i++
+                else -> return false
+            }
+        }
+        return true
+    }
+
+    private fun isHex(c: Char): Boolean = c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
+
+    private fun hasDotSegment(path: String): Boolean {
+        for (segment in path.split('/')) {
+            val decoded = segment.replace("%2e", ".", ignoreCase = true)
+            if (decoded == "." || decoded == "..") return true
+        }
+        return false
+    }
+
+    private fun trimWhitespace(value: String): String =
+        value.trim { it.isWhitespace() || Character.isSpaceChar(it) }
+}

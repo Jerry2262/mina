@@ -1,8 +1,8 @@
-"""Exercise a frozen APK on Mina's dedicated test AVD.
+"""Exercise a frozen release APK on Mina's dedicated test AVD.
 
-Default run = host acceptance + removable 2048 demo. `--host-only` is an
-independent acceptance for a host-only build and asserts the demo entry is
-absent. Neither mode counts a skipped demo as a pass.
+Run = host acceptance on a release candidate: cold start, maintenance page,
+local diagnostics export, and system back navigation. The home page is asserted
+to show the chat card before maintenance and to contain no 2048/demo entry.
 """
 
 import argparse
@@ -10,10 +10,12 @@ import fcntl
 import os
 from pathlib import Path
 import re
+import ssl
 import sys
 import tempfile
 import time
 import traceback
+import zipfile
 
 from harness import Session, require, sha256
 from host import run_host
@@ -21,34 +23,59 @@ from host import run_host
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ARTIFACTS = ROOT / '.local/artifacts'
 LOCK_TIMEOUT = 900
+TEST_CA = ROOT / 'android/app/src/debug/res/raw/mina_test_ca.pem'
 
 
-def smoke(apk, out, host_only, serial, avd):
+def test_ca_markers():
+    """从调试测试 CA 证书提取内容与资源名标记，用于扫描发布包是否泄漏。"""
+    require(TEST_CA.is_file(), f'缺少调试测试 CA 资源，无法验证发布包：{TEST_CA}')
+    pem = TEST_CA.read_bytes()
+    try:
+        text = pem.decode('ascii')
+        der = ssl.PEM_cert_to_DER_cert(text)
+    except (UnicodeDecodeError, ssl.SSLError, ValueError):
+        raise RuntimeError('调试测试 CA 无法解析，不能算作已验证发布包') from None
+    body = ''.join(line.strip() for line in text.splitlines()
+                   if line.strip() and not line.startswith('-----')).encode('ascii')
+    content = [marker for marker in (pem, pem.strip(), body, der)
+               if len(marker) > 32]
+    names = [b'mina_test_ca', 'mina_test_ca'.encode('utf-16le'),
+             'mina_test_ca'.encode('utf-16be')]
+    return content, names
+
+
+def assert_release_payload(apk):
+    """发布候选不得携带调试测试 CA：文件名、资源表或证书内容均不允许泄漏。"""
+    content_markers, name_markers = test_ca_markers()
+    hits = []
+    with zipfile.ZipFile(apk) as archive:
+        for info in archive.infolist():
+            name = info.filename
+            if 'mina_test_ca' in name.casefold():
+                hits.append(f'条目名 {name}')
+                continue
+            # 解压后再查：压缩资源、resources.arsc 中的资源名/UTF-16 字符串和
+            # 证书的 PEM/DER/Base64 内容都能被发现；只匹配本仓库测试 CA，避免误报。
+            data = archive.read(info)
+            if any(marker in data for marker in content_markers):
+                hits.append(f'条目内容含测试 CA 证书：{name}')
+            elif any(marker in data for marker in name_markers):
+                hits.append(f'条目内容含测试 CA 资源名：{name}')
+    require(not hits, '发布候选泄漏调试测试 CA：' + '；'.join(sorted(set(hits))[:5]))
+
+
+def smoke(apk, out, serial, avd):
     started = time.monotonic()
     digest = sha256(apk)
     (out / 'apk.sha256').write_text(f'{digest}  {apk.name}\n')
-    mode = 'host-only' if host_only else 'full'
-    print(f'{serial} mode={mode} APK sha256={digest} 证据目录：{out}', flush=True)
+    print(f'{serial} APK sha256={digest} 证据目录：{out}', flush=True)
     session = Session(apk, out, digest, serial, avd)
     status = 'FAIL'
     failure = None
-    demo = 'not-run'
     try:
+        assert_release_payload(apk)
         session.prepare()
-        run_host(session, host_only)
-        if host_only:
-            demo = 'absent-verified'
-            print('MODE host-only：首页已加载、维护入口可用，且已断言无演示入口'
-                  '（无「2048」/「演示」）；本次仅验收宿主，不验收 2048 演示',
-                  flush=True)
-        else:
-            try:
-                from demo_2048 import run_demo  # 延迟导入：宿主模式不依赖演示模块
-                run_demo(session)
-            except Exception:
-                demo = 'failed'
-                raise
-            demo = 'verified'
+        run_host(session)
         session.collect_logs()
         session.verify_clean()
         status = 'PASS'
@@ -63,21 +90,14 @@ def smoke(apk, out, host_only, serial, avd):
                 session.collect_logs()
             except Exception as error:
                 print(f'WARN 收集进程日志失败：{error}', file=sys.stderr)
-        session.write_summary(status, failure, host_only, demo)
-    if host_only:
-        print(f'PASS {digest} 宿主验收（mode=host-only，目标包已断言无演示入口；'
-              f'未验收 2048 演示）耗时 {time.monotonic() - started:.1f}s', flush=True)
-    else:
-        print(f'PASS {digest} 设备验收（mode=full，宿主+演示）'
-              f'耗时 {time.monotonic() - started:.1f}s', flush=True)
+        session.write_summary(status, failure)
+    print(f'PASS {digest} 发布候选宿主验收（冷启、返回、维护、导出）'
+          f'耗时 {time.monotonic() - started:.1f}s', flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('apk', type=Path)
-    parser.add_argument('--host-only', action='store_true',
-                        help='只验收无演示宿主包并断言首页无演示入口；'
-                        '默认全测要求并验证 2048 演示')
     args = parser.parse_args()
     serial = os.environ.get('ANDROID_SERIAL', 'emulator-5554')
     avd = os.environ.get('MINA_AVD', 'mina_api34')
@@ -107,7 +127,7 @@ def main():
                     raise TimeoutError(f'等待模拟器锁超时：{lock.name}')
                 time.sleep(1)
         out = Path(tempfile.mkdtemp(prefix='smoke-', dir=artifacts))
-        smoke(args.apk, out, args.host_only, serial, avd)
+        smoke(args.apk, out, serial, avd)
 
 
 if __name__ == '__main__':

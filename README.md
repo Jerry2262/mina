@@ -2,9 +2,14 @@
 
 mina 是作者个人自用、长期使用的 Android 生活伴侣 AI Agent，独立于严肃工作。
 
-当前仓库只有工程演示，尚无 Agent 功能：它只验证 AI 主导的开发、测试与发布，不定义产品。
+当前源码已实现首版单对话：用户在首页进入对话，自行填写模型 API Key 后与 OpenAI 兼容服务对话。设置页默认预填 DeepSeek 官方 Flash 的基础地址 `https://api.deepseek.com` 和模型名 `deepseek-flash`，API Key 由用户填写，三项均可修改并指向其他 OpenAI 兼容服务。对话历史与模型配置只保存在应用私有存储、不进系统备份，设置中的 API Key 由 Android Keystore 内的密钥加密保存；首页保留“更新与诊断”入口。包含该能力的新版本尚未发布，当前公开的最新版本仍是 0.1.2 工程演示。
 
 ## 入口
 
-- 本地检查与 Android 验证：在仓库根目录运行 `bash scripts/check.sh`（无参数显示用法）。
+- 本地检查与 Android 验证：在仓库根目录运行 `bash scripts/check.sh`（无参数显示用法）：
+  - `fast`：主机 Rust 测试；
+  - `apk`：构建、校验并冻结 release 候选；
+  - `device`：在专用自动化 AVD 上对 release 候选做宿主验收；
+  - `chat`：构建调试包，在专用自动化 AVD 上配合本地 HTTPS 假服务做聊天验收；
+  - `run`：将同一份冻结签名包装入 PC 可见窗口的人工 AVD，供人工操作。
 - 文档：[产品边界](docs/product.md) · [架构与维护边界](docs/architecture.md) · [验证与验收](docs/testing.md) · [开发约束](AGENTS.md) · [文档原则](原则.md)

@@ -1,10 +1,9 @@
 """Host acceptance: cold start, maintenance, local export, return navigation.
 
-Everything here must pass on a build without the removable 2048 demo. The
-export flow writes exactly one new uniquely named file through the system
-document picker and verifies its JSON content; it never overwrites or deletes
-existing device data. In host-only mode the home page is also asserted to have
-no demo entry, so a package that still contains the demo fails.
+The home page must show the chat card before the maintenance entry and must not
+contain any 2048/demo entry. The export flow writes exactly one new uniquely
+named file through the system document picker and verifies its JSON content;
+it never overwrites or deletes existing device data.
 """
 
 import json
@@ -13,10 +12,10 @@ import secrets
 import time
 import xml.etree.ElementTree as ET
 
-from harness import PKG, node_center, require, until
+from harness import (PKG, assert_home_entries, node_center, require, until)
 
 ALLOWED_EVENTS = frozenset({
-    'start', 'demo_open', 'demo_save_failed', 'maintenance_open',
+    'start', 'maintenance_open',
     'update_check', 'update_ready', 'update_failed',
     'rust_panic', 'jvm_crash', 'native_crash', 'anr',
 })
@@ -31,22 +30,6 @@ def wait_picker(session, timeout=10):
         return package if package and package != PKG else None
 
     return until(current, '导出未打开系统文件选择器', timeout)
-
-
-def require_no_demo_entry(device):
-    tree = ET.fromstring(device.dump_hierarchy())
-    texts = set()
-    for node in tree.iter('node'):
-        if node.get('package') != PKG:
-            continue
-        for attribute in ('text', 'content-desc'):
-            value = (node.get(attribute) or '').strip()
-            if value:
-                texts.add(value)
-    found = sorted(text for text in texts if '2048' in text or '演示' in text)
-    require(not found,
-            f'--host-only 目标包首页仍有演示入口：{"、".join(found)}；'
-            '拒绝把带演示的包当作无演示宿主包验收')
 
 
 def wait_node(find, reason, timeout=5):
@@ -144,16 +127,13 @@ def validate_export(export, version, version_code, api, since_ms):
             '导出事件版本号与已安装包不一致')
 
 
-def run_host(session, host_only):
+def run_host(session):
     device = session.device
 
     # 冷启，返回桌面后从桌面回到首页：首页返回只切后台，进程不应退出。
     session.launch()
     first = session.pids[-1]
-    require(device(text='更新与诊断', packageName=PKG).wait(timeout=5),
-            '首页缺少维护入口')
-    if host_only:
-        require_no_demo_entry(device)
+    assert_home_entries(device)
     device.press('back')
     until(lambda: device.app_current().get('package') != PKG, '首页返回未退出')
     session.adb('shell', 'am', 'start', '-W', '-n', f'{PKG}/.MainActivity')

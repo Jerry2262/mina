@@ -4,15 +4,21 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.OnBackPressedCallback
+import com.jerry.mina.chat.ChatBridge
 import com.jerry.mina.diagnostics.DiagnosticEvents
 import com.jerry.mina.diagnostics.Diagnostics
 import dev.dioxus.main.WryActivity
 
 class MainActivity : WryActivity() {
+    private var chatBridge: ChatBridge? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // WryActivity.onCreate 会启动 Rust 线程，先初始化私有目录和崩溃记录。
         Diagnostics.install(this)
         nativeInit(filesDir.absolutePath, noBackupFilesDir.absolutePath)
+        val bridge = ChatBridge(applicationContext)
+        chatBridge = bridge
+        nativeRegisterChatBridge(bridge)
         super.onCreate(savedInstanceState)
         if (!isFinishing && !isDestroyed && Diagnostics.takePendingReminder()) showCrashReminder()
 
@@ -69,5 +75,6 @@ class MainActivity : WryActivity() {
     }
 
     private external fun nativeInit(dataDir: String, noBackupDir: String)
+    private external fun nativeRegisterChatBridge(bridge: ChatBridge)
     private external fun nativeOnBack(): Boolean
 }

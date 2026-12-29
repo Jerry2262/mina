@@ -1,21 +1,32 @@
 """Shared ADB/UIAutomator harness for Mina device acceptance.
 
-Scenario logic lives in host.py and demo_2048.py; both drive the Session
-created by tests/device/smoke.py.
+Scenario logic lives in host.py (release host acceptance) and chat.py (debug
+package + local HTTPS fake service chat acceptance); both drive the Session
+created by tests/device/smoke.py or tests/device/chat.py.
 """
 
 import hashlib
 import json
 import re
+import shlex
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 import uiautomator2 as u2
 
 PKG = 'com.jerry.mina'
 HOME_TEXT = 'mina'
 CRASH_PATTERN = r'FATAL EXCEPTION|Fatal signal|FORTIFY:|panicked at|UnsatisfiedLinkError'
+DEMO_MARKERS = ('2048', '演示', 'demo')
+MAINTENANCE_LABEL = '更新与诊断'
+# 首页对话卡片文案以最终界面为准；只在这里维护候选文案，缺入口时直接失败。
+CHAT_ENTRY_LABELS = (
+    '和 mina 说说话', '和Mina说说话', '和 Mina 说说话',
+    '和 mina 聊聊', '和Mina聊聊', '和 Mina 聊聊',
+    '对话', '开始对话',
+)
 
 
 def require(condition, message):
@@ -28,13 +39,13 @@ def sha256(apk):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def until(read, reason, timeout=15):
+def until(read, reason, timeout=15, interval=0.15):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         value = read()
         if value:
             return value
-        time.sleep(0.15)
+        time.sleep(interval)
     raise TimeoutError(reason)
 
 
@@ -46,6 +57,56 @@ def node_bounds(node):
 def node_center(node):
     x0, y0, x1, y1 = node_bounds(node)
     return (x0 + x1) // 2, (y0 + y1) // 2
+
+
+def pkg_nodes(device):
+    tree = ET.fromstring(device.dump_hierarchy())
+    return [node for node in tree.iter('node') if node.get('package') == PKG]
+
+
+def ui_texts(device):
+    texts = set()
+    for node in pkg_nodes(device):
+        for attribute in ('text', 'content-desc'):
+            value = (node.get(attribute) or '').strip()
+            if value:
+                texts.add(value)
+    return texts
+
+
+def find_text_node(device, labels, timeout=10, exact=True):
+    """按 labels 的先后优先级查找应用内文本或无障碍描述节点。"""
+    labels = tuple(labels)
+    deadline = time.monotonic() + timeout
+    while True:
+        nodes = pkg_nodes(device)
+        for label in labels:
+            for node in nodes:
+                for attribute in ('text', 'content-desc'):
+                    value = (node.get(attribute) or '').strip()
+                    matched = (value == label) if exact else (label in value)
+                    if matched:
+                        return node
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'未找到界面文本：{"、".join(labels)}')
+        time.sleep(0.15)
+
+
+def assert_no_demo_entry(device, context='首页'):
+    found = sorted(text for text in ui_texts(device)
+                   if any(marker in text.casefold() for marker in DEMO_MARKERS))
+    require(not found,
+            f'{context}仍有 2048/演示入口或文案：{"、".join(found)}；本版不应保留演示')
+
+
+def assert_home_entries(device):
+    # 首次启动时 WebView 无障碍树建立可能较慢，首页断言给足等待，避免把加载时序误判为缺失。
+    maintenance = find_text_node(device, (MAINTENANCE_LABEL,), timeout=15)
+    assert_no_demo_entry(device, '首页')
+    chat = find_text_node(device, CHAT_ENTRY_LABELS, timeout=15)
+    require(node_center(chat)[1] < node_center(maintenance)[1],
+            '首页对话入口应位于维护入口之前')
+    return chat, maintenance
 
 
 class Session:
@@ -67,18 +128,44 @@ class Session:
                                 capture_output=True, timeout=timeout, text=True,
                                 errors='replace')
         if check:
+            detail = '\n'.join(part.strip() for part in (result.stderr, result.stdout)
+                               if part and part.strip())
             require(result.returncode == 0,
-                    f'adb {args[0]} failed: {result.stderr or result.stdout}')
+                    f'adb {args[0]} failed: {detail}')
         return result.stdout.strip()
 
-    def prepare(self):
+    def prepare(self, uninstall=False):
         require(self.adb('shell', 'getprop', 'ro.boot.qemu.avd_name') == self.avd,
                 '拒绝写入非指定测试 AVD')
         require('arm64-v8a' in self.adb('shell', 'getprop', 'ro.product.cpu.abilist').split(','),
                 '设备缺少 ARM64 支持')
-        self.device = u2.connect(self.serial)
-        require('Success' in self.adb('install', '-r', str(self.apk)),
-                '覆盖安装失败（可能签名不同；脚本不自动卸载）')
+        last_error = None
+        for attempt in range(3):
+            try:
+                self.device = u2.connect(self.serial)
+                break
+            except Exception as error:
+                last_error = error
+                if attempt == 2:
+                    raise RuntimeError(
+                        f'UIAutomator2 服务初始化失败（重试 3 次）：{last_error}') from None
+                time.sleep(5)
+        if uninstall:
+            # 仅用于专用自动化 AVD：调试包与 release 包签名不同，切换前显式卸载以拿到干净状态。
+            self.adb('uninstall', PKG, timeout=60, check=False)
+        try:
+            installed = self.adb('install', '-r', str(self.apk), timeout=120)
+            require('Success' in installed, '覆盖安装失败')
+        except RuntimeError as error:
+            if not any(marker in str(error) for marker in
+                       ('INSTALL_FAILED_UPDATE_INCOMPATIBLE', 'signatures do not match')):
+                raise
+            # 专用自动化 AVD 上调试包与 release 包切换：显式卸载后重装，不操作人工 AVD。
+            print('已安装包与待测包签名不一致；在专用自动化 AVD 上显式卸载后重装。',
+                  file=sys.stderr)
+            self.adb('uninstall', PKG, timeout=60, check=False)
+            require('Success' in self.adb('install', '-r', str(self.apk), timeout=120),
+                    '签名不一致卸载后重新安装失败')
         self.since = self.adb('shell', 'date', '+%s') + '.000'
         self.started_ms = int(self.adb('shell', 'date', '+%s')) * 1000
 
@@ -87,7 +174,80 @@ class Session:
         self.adb('shell', 'am', 'force-stop', PKG)
         self.adb('shell', 'am', 'start', '-W', '-n', f'{PKG}/.MainActivity')
         self.pids.append(self.adb('shell', 'pidof', '-s', PKG))
-        require(self.device(text=HOME_TEXT, packageName=PKG).wait(timeout=25), '首页未渲染')
+        self.dismiss_system_ui_anr()
+        if self.device(text=HOME_TEXT, packageName=PKG).wait(timeout=25):
+            return
+        # 冷启动模拟器偶发 System UI ANR 弹窗抢占前台；只处理系统 UI 弹窗，
+        # 不掩盖 mina 自身的崩溃或 ANR。
+        self.dismiss_system_ui_anr()
+        require(self.device(text=HOME_TEXT, packageName=PKG).wait(timeout=25),
+                '首页未渲染')
+
+    def dismiss_system_ui_anr(self):
+        hierarchy = self.device.dump_hierarchy()
+        if not any(marker in hierarchy for marker in
+                   ("System UI isn't responding", 'System UI 无响应', 'System UI 没有响应')):
+            return False
+        for label in ('Wait', '等待'):
+            button = self.device(text=label, packageName='android')
+            if button.exists:
+                button.click()
+                time.sleep(1)
+                return True
+        return False
+
+    def private_list(self):
+        """列出应用私有目录（files/ 与 no_backup/ 等）下的文件，仅用于调试包 run-as。"""
+        output = self.adb('shell', 'run-as', PKG, 'find', '.', '-type', 'f')
+        return sorted({line.strip().removeprefix('./') for line in output.splitlines()
+                       if line.strip() and not line.startswith('find:')})
+
+    def private_read(self, relative):
+        """读取应用私有文件原始字节；失败直接抛出，不把文件内容写进日志。"""
+        result = subprocess.run(
+            ['adb', '-s', self.serial, 'exec-out', 'run-as', PKG, 'cat', relative],
+            capture_output=True, timeout=30)
+        require(result.returncode == 0,
+                f'读取应用私有文件失败：{relative}：{result.stderr.decode(errors="replace").strip()}')
+        return result.stdout
+
+    def private_write(self, relative, data):
+        """通过 stdin 写入应用私有文件；调用方负责确保目标目录存在。"""
+        command = f'run-as {PKG} sh -c {shlex.quote("cat > " + shlex.quote(relative))}'
+        result = subprocess.run(
+            ['adb', '-s', self.serial, 'shell', command], input=data,
+            capture_output=True, timeout=30)
+        require(result.returncode == 0,
+                f'写入应用私有文件失败：{relative}：{result.stderr.decode(errors="replace").strip()}')
+
+    def private_mkdir(self, relative):
+        self.adb('shell', 'run-as', PKG, 'mkdir', '-p', relative)
+
+    def private_remove(self, relative):
+        self.adb('shell', 'run-as', PKG, 'rm', '-f', relative)
+
+    def private_chmod(self, relative, mode):
+        self.adb('shell', 'run-as', PKG, 'chmod', mode, relative)
+
+    def private_mode(self, relative):
+        return self.adb('shell', 'run-as', PKG, 'stat', '-c', '%a', relative)
+
+    def private_grep_files(self, needle, timeout=60):
+        """在应用私有目录全部文件（含 WebView 数据）中查找 needle 所在的文件，只返回路径。"""
+        # 用 `-exec ... \;`（逐个文件）而不是 `+`，兼容 Android toybox find；
+        # grep 无匹配时 find 仍会正常退出，命令错误会进入 stderr 而被判为未验证。
+        script = (f'find . -type f -exec grep -l -F -e {shlex.quote(needle)} '
+                  '{} \\;')
+        command = f'run-as {PKG} sh -c {shlex.quote(script)}'
+        result = subprocess.run(
+            ['adb', '-s', self.serial, 'shell', command], capture_output=True,
+            timeout=timeout, text=True, errors='replace')
+        require(result.returncode == 0,
+                f'在应用私有目录搜索失败：{result.stderr or result.stdout}')
+        require(not result.stderr.strip(),
+                f'在应用私有目录搜索时出现命令错误，不能算作已验证：{result.stderr.strip()}')
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        return sorted({line.removeprefix('./') for line in lines})
 
     def collect_logs(self):
         logs = '\n'.join(self.adb('logcat', '-d', '-T', self.since, '--pid=' + pid)
@@ -112,11 +272,9 @@ class Session:
         except Exception as error:
             print(f'WARN 采集 failure.xml 失败：{error}', file=sys.stderr)
 
-    def write_summary(self, status, failure, host_only, demo):
+    def write_summary(self, status, failure, details=None):
         summary = {
             'status': status,
-            'mode': 'host-only' if host_only else 'full',
-            'demo': demo,
             'serial': self.serial,
             'avd': self.avd,
             'apk': str(self.apk),
@@ -124,6 +282,8 @@ class Session:
             'pids': self.pids,
             'elapsedSeconds': round(time.monotonic() - self.started, 1),
         }
+        if details:
+            summary.update(details)
         if failure is not None:
             summary['error'] = str(failure)
         try:
