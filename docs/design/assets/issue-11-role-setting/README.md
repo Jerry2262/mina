@@ -7,7 +7,7 @@
 | `screens-settings-role.png` | 设置页角色设定字段：已保存回读与空 / 默认两种状态 | `screens-settings-role.svg` |
 | `screens-settings-role-states.png` | 角色字段状态：空 / 清空、校验失败、保存中、保存失败 | `screens-settings-role-states.svg` |
 | `screens-settings-combined.png` | 共享设置页完整组合预览：顶部与向下滚动后，展示真实顺序与保存可达性；复用 #8/#10/#11 元素 | `screens-settings-combined.svg` |
-| `screens-settings-combined-states.png` | 共享设置页组合状态：保存中、校验失败（组合页下半部） | `screens-settings-combined-states.svg` |
+| `screens-settings-combined-states.png` | 共享设置页组合状态：保存中（保留“默认”选中点，禁用色）、校验失败（图内输入框仅展示超长示例的开头）（组合页下半部） | `screens-settings-combined-states.svg` |
 
 - SVG 为可编辑矢量源文件；PNG 由 SVG 以 2x 比例渲染导出。修改时先改 SVG，再重新导出 PNG。
 - 画面中的角色文本、示例均为虚构；不含真实密钥、私人对话或本机路径。

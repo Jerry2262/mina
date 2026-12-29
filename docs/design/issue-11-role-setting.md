@@ -171,7 +171,7 @@ flowchart TD
 
 ![共享设置页组合状态：保存中与校验失败](assets/issue-11-role-setting/screens-settings-combined-states.png)
 
-*可编辑源：[screens-settings-combined-states.svg](assets/issue-11-role-setting/screens-settings-combined-states.svg)。展示组合页下半部的保存中（全部字段与返回禁用、仅写设置文件、不请求）与校验失败（错误面板位于保存按钮上方、保留输入与旧设置、不静默截断）；控件规范仍以 #8/#10/#11 各自设计为准。*
+*可编辑源：[screens-settings-combined-states.svg](assets/issue-11-role-setting/screens-settings-combined-states.svg)。展示组合页下半部的保存中（全部字段与返回禁用、仅写设置文件、不请求；保留“默认”选中点并以禁用色呈现）与校验失败（错误面板位于保存按钮上方、保留输入与旧设置、不静默截断；图内输入框仅展示超长示例的开头，不代表长度限制）；控件规范仍以 #8/#10/#11 各自设计为准。*
 
 ### 4.2 角色字段规范（沿用 #13）
 
