@@ -7,8 +7,10 @@
 import time
 import xml.etree.ElementTree as ET
 
-from harness import (CHAT_ENTRY_LABELS, MAINTENANCE_LABEL, node_bounds,
-                     node_center, pkg_nodes, require, until)
+from harness import (BACK_TO_CHAT_LABEL, MAINTENANCE_LABEL, MENU_LABEL,
+                     MORE_LABEL, node_bounds, node_center, open_more_menu,
+                     close_more_menu, pkg_nodes, require, until,
+                     wait_chat_root)
 
 # 设计 §2 的建议文案；实际界面确定后在这里对齐。
 SETTINGS_ENTRY_TEXTS = ('设置', '模型设置', '去设置', '配置模型', '配置')
@@ -17,6 +19,9 @@ SAVING_HINTS = ('正在保存',)
 SEND_TEXTS = ('发送', '发送消息')
 RETRY_TEXTS = ('重试',)
 UNCONFIGURED_HINTS = ('尚未连接模型', '尚未配置模型')
+UNCONFIGURED_HELP_HINTS = ('填写基础地址、模型名和 API Key 后即可开始对话',)
+EMPTY_HINTS = ('还没有对话，和 mina 说点什么吧',)
+LOADING_HINTS = ('正在读取本机对话与配置',)
 CONFIG_UNREADABLE_HINTS = ('配置不可读，请重新设置', '配置不可读')
 WAITING_HINTS = ('正在等待回复',)
 INTERRUPTED_HINTS = ('上次发送未完成',)
@@ -314,9 +319,31 @@ def paste_settings_key_from_system_clipboard(session, value, timeout=20):
 
 
 def open_settings(session, timeout=8):
-    click_text(session, SETTINGS_ENTRY_TEXTS, timeout=timeout,
-               reason='对话页未找到设置入口')
+    """从顶栏“更多”菜单进入设置页（设计入口）。"""
+    settings, _ = open_more_menu(session.device, timeout=timeout)
+    require(settings.get('enabled') != 'false', '“设置”菜单项当前不可用')
+    session.device.click(*node_center(settings))
     settings_fields(session, timeout)
+
+
+def open_settings_from_guide(session, timeout=8):
+    """未配置/错误引导的主按钮（去设置/打开设置）进入设置页。"""
+    click_text(session, ('去设置', '打开设置'), timeout=timeout,
+               reason='主界面引导中未找到去设置/打开设置')
+    settings_fields(session, timeout)
+
+
+def open_maintenance(session, timeout=10):
+    from harness import open_maintenance_from_menu
+    open_maintenance_from_menu(session.device, timeout=timeout)
+
+
+def leave_maintenance_to_chat(session, timeout=10):
+    session.device.press('back')
+    until(lambda: session.device.app_current().get('package') == 'com.jerry.mina'
+          and has_text(session.device, (MORE_LABEL,)),
+          '维护页返回未回到对话主界面', timeout)
+    wait_chat_page(session, timeout)
 
 
 def save_settings(session, timeout=10):
@@ -444,54 +471,44 @@ def leave_settings(session, timeout=8):
     raise RuntimeError('从设置页返回未回到对话页')
 
 
-def enter_chat(session, timeout=10):
-    click_text(session, CHAT_ENTRY_LABELS, timeout=timeout, reason='首页未找到对话入口')
-    wait_chat_page(session, timeout)
-
-
 def wait_chat_page(session, timeout=10):
-    def ready():
-        device = session.device
-        if has_text(device, SETTINGS_ENTRY_TEXTS):
-            return True
-        if has_text(device, UNCONFIGURED_HINTS, exact=False):
-            return True
-        if has_text(device, WAITING_HINTS, exact=False):
-            return True
-        if has_text(device, INTERRUPTED_HINTS, exact=False):
-            return True
-        if retry_visible(device):
-            return True
-        if editable_nodes(device):
-            return True
-        return False
-
-    until(ready, '未进入对话页', timeout)
+    until(lambda: on_chat_page(session.device), '未进入对话主界面', timeout)
 
 
 def on_chat_page(device):
-    """区分对话页与设置页：设置页有保存/正在保存和三个输入框。"""
+    """区分对话主界面与设置页：设置页有保存按钮且隐藏顶栏“更多”。"""
     if has_text(device, SAVE_TEXTS) or has_text(device, SAVING_HINTS, exact=False):
         return False
-    if (retry_visible(device)
-            or has_text(device, INTERRUPTED_HINTS, exact=False)
-            or has_text(device, WAITING_HINTS, exact=False)
-            or has_text(device, UNCONFIGURED_HINTS, exact=False)):
-        return True
-    return len(editable_nodes(device)) == 1
+    return has_text(device, (MORE_LABEL,))
 
 
-def leave_to_home(session, timeout=10):
-    # 输入法键盘展开时系统返回先收键盘，再返回首页；最多补按一次，避免误退到桌面。
-    for _ in range(2):
+def leave_to_background(session, timeout=10):
+    """对话根页面按系统返回应退到后台并保留应用状态。"""
+    for attempt in range(2):
         session.device.press('back')
         try:
-            until(lambda: has_text(session.device, (MAINTENANCE_LABEL,)),
-                  '从对话页返回未回到首页', 3 if _ == 0 else timeout)
+            until(lambda: session.device.app_current().get('package') != 'com.jerry.mina',
+                  '对话根页面返回未退出到桌面', 3 if attempt == 0 else timeout)
             return
         except TimeoutError:
+            # 第一次返回可能只收起输入法；再按一次。
             continue
-    raise RuntimeError('从对话页返回未回到首页')
+    raise RuntimeError('对话根页面返回未退出到桌面')
+
+
+def return_from_background(session, timeout=15):
+    session.adb('shell', 'am', 'start', '-W', '-n', 'com.jerry.mina/.MainActivity')
+    wait_chat_page(session, timeout)
+
+
+def wait_empty(session, timeout=10):
+    wait_chat_page(session, timeout)
+    _find_chat_text(session, EMPTY_HINTS, False, timeout,
+                    '空态未出现“还没有对话，和 mina 说点什么吧”')
+
+
+def assert_chat_root(device):
+    wait_chat_root(device)
 
 
 def wait_unconfigured(session, timeout=10):

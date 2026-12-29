@@ -1,12 +1,14 @@
 //! 对话页与设置页：只渲染快照并发意图；规则、存档与控制器在各自模块。
 
+use std::rc::Rc;
+
 use dioxus::prelude::*;
 
 use super::controller::{
     ChatPhase, ChatSnapshot, ConversationView, RetryOutcome, RetryRejection, SaveSettingsOutcome,
     SendOutcome, SendRejection,
 };
-use super::conversation::Role;
+use super::conversation::{Role, Turn};
 use super::protocol::{SettingsState, DEFAULT_BASE_URL, DEFAULT_MODEL};
 use super::store::UnavailableReason;
 
@@ -16,6 +18,99 @@ const SCROLL_TO_LATEST_JS: &str = r#"requestAnimationFrame(function () {
   var body = document.querySelector('.chat-body');
   if (body) { body.scrollTop = body.scrollHeight; }
 });"#;
+/// 输入框随内容增长至 CSS 上限后内部滚动；隐藏布局中不修改高度。
+const AUTO_GROW_INPUT_JS: &str = r#"requestAnimationFrame(function () {
+  var input = document.querySelector('.chat-input');
+  if (!input || !input.offsetParent) { return; }
+  input.style.height = 'auto';
+  input.style.height = (input.scrollHeight + 2) + 'px';
+});"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeKind {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Notice {
+    text: String,
+    kind: NoticeKind,
+}
+
+impl Notice {
+    fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind: NoticeKind::Error,
+        }
+    }
+
+    fn warning(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind: NoticeKind::Warning,
+        }
+    }
+
+    fn class(&self) -> &'static str {
+        match self.kind {
+            NoticeKind::Error => "chat-notice chat-notice-error",
+            NoticeKind::Warning => "chat-notice chat-notice-warning",
+        }
+    }
+
+    fn role(&self) -> &'static str {
+        match self.kind {
+            NoticeKind::Error => "alert",
+            NoticeKind::Warning => "status",
+        }
+    }
+
+    fn live(&self) -> &'static str {
+        match self.kind {
+            NoticeKind::Error => "assertive",
+            NoticeKind::Warning => "polite",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorField {
+    None,
+    All,
+    Base,
+    Model,
+    Key,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SettingsError {
+    text: String,
+    field: ErrorField,
+}
+
+impl SettingsError {
+    fn new(text: impl Into<String>, field: ErrorField) -> Self {
+        Self {
+            text: text.into(),
+            field,
+        }
+    }
+}
+
+fn field_invalid(error: Option<&SettingsError>, field: ErrorField) -> bool {
+    match error {
+        Some(error) => error.field == ErrorField::All || error.field == field,
+        None => false,
+    }
+}
+
+fn focus_element(data: Rc<MountedData>) {
+    spawn(async move {
+        let _ = data.set_focus(true).await;
+    });
+}
 
 fn send_rejection_text(reason: SendRejection) -> &'static str {
     match reason {
@@ -29,6 +124,13 @@ fn send_rejection_text(reason: SendRejection) -> &'static str {
     }
 }
 
+fn send_rejection_notice(reason: SendRejection) -> Notice {
+    match reason {
+        SendRejection::Busy => Notice::warning(send_rejection_text(reason)),
+        _ => Notice::error(send_rejection_text(reason)),
+    }
+}
+
 fn retry_rejection_text(reason: RetryRejection) -> &'static str {
     match reason {
         RetryRejection::Busy => "上一条消息仍在等待回复",
@@ -37,6 +139,13 @@ fn retry_rejection_text(reason: RetryRejection) -> &'static str {
         RetryRejection::Config => "模型配置已变化，请重新设置",
         RetryRejection::NotSaved => "无法保存到本机",
         RetryRejection::NothingToRetry => "没有可重试的消息",
+    }
+}
+
+fn retry_rejection_notice(reason: RetryRejection) -> Notice {
+    match reason {
+        RetryRejection::Busy => Notice::warning(retry_rejection_text(reason)),
+        _ => Notice::error(retry_rejection_text(reason)),
     }
 }
 
@@ -55,28 +164,84 @@ fn bubble_class(role: Role) -> &'static str {
     }
 }
 
-/// 对话页。首次进入后保持挂载，返回首页只隐藏；草稿与进行中的请求留在内存中。
+fn speaker_label(role: Role) -> &'static str {
+    match role {
+        Role::User => "你：",
+        Role::Assistant => "mina：",
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ScrollKey {
+    message_count: usize,
+    phase: ChatPhase,
+    turn: Option<Turn>,
+}
+
+fn scroll_key(snapshot: &ChatSnapshot) -> ScrollKey {
+    let turn = match &snapshot.conversation {
+        ConversationView::Ready { conversation, .. } => conversation.turn.clone(),
+        _ => None,
+    };
+    ScrollKey {
+        message_count: snapshot.messages().len(),
+        phase: snapshot.phase(),
+        turn,
+    }
+}
+
+fn back_icon() -> Element {
+    rsx! {
+        svg {
+            class: "icon",
+            view_box: "0 0 24 24",
+            width: "24",
+            height: "24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            "aria-hidden": "true",
+            path { d: "M15 5 L8 12 L15 19" }
+        }
+    }
+}
+
+/// 对话页。对话为唯一根页面，始终挂载；进入设置页时只隐藏，草稿、滚动与等待保留。
 #[component]
 pub fn ChatPage(
     visible: bool,
     snapshot: Signal<ChatSnapshot>,
+    sending: Signal<bool>,
     on_open_settings: EventHandler<()>,
-    on_back_home: EventHandler<()>,
 ) -> Element {
     let mut draft = use_signal(String::new);
-    let mut notice = use_signal(|| Option::<String>::None);
-    let mut sending = use_signal(|| false);
+    let mut notice = use_signal(|| Option::<Notice>::None);
+    let mut sending = sending;
+    let mut last_scroll_key = use_signal(|| Option::<ScrollKey>::None);
 
-    // 使用当前 Dioxus 移动后端的 WebView 句柄执行静态滚动脚本；不依赖新 Cargo feature。
+    // 使用当前 Dioxus 移动后端的 WebView 句柄执行静态滚动/输入框自适应脚本；
+    // 不依赖新 Cargo feature，也不读取或发送任何对话内容。
     let window = dioxus::mobile::use_window();
-    let effect_window = window.clone();
+    let scroll_window = window.clone();
     use_effect(move || {
         // 始终读取快照，保持对消息数量、phase 与 turn 变化的订阅；隐藏时不滚动。
-        let _ = snapshot();
+        let snap = snapshot();
         if !visible {
             return;
         }
-        let _ = effect_window.webview.evaluate_script(SCROLL_TO_LATEST_JS);
+        let key = scroll_key(&snap);
+        if last_scroll_key() != Some(key.clone()) {
+            last_scroll_key.set(Some(key));
+            let _ = scroll_window.webview.evaluate_script(SCROLL_TO_LATEST_JS);
+        }
+    });
+
+    let grow_window = window.clone();
+    use_effect(move || {
+        let _ = draft();
+        let _ = grow_window.webview.evaluate_script(AUTO_GROW_INPUT_JS);
     });
 
     // 首次挂载时启动进程内工作线程并接收快照；页面隐藏期间仍持续更新。
@@ -102,131 +267,137 @@ pub fn ChatPage(
     };
     let failure_text = snap.failure_message().unwrap_or("");
     let corrupted = snap.corrupted();
-    let notice_text = notice().unwrap_or_default();
     let draft_value = draft();
+    let notice_node = notice().map(|notice| {
+        let class = notice.class();
+        let role = notice.role();
+        let live = notice.live();
+        let text = notice.text;
+        rsx! {
+            div { class: "{class}", role: "{role}", aria_live: "{live}", "{text}" }
+        }
+    });
     let input_visible = matches!(
         phase,
         ChatPhase::Empty | ChatPhase::Ready | ChatPhase::Failed | ChatPhase::Waiting
     );
-    let root_class = if visible {
-        "chat-root"
-    } else {
-        "chat-root chat-hidden"
-    };
     let aria_hidden = if visible { "false" } else { "true" };
     let send_disabled = busy || draft_value.trim().is_empty();
+    let open_settings = move |_| {
+        if settings_enabled {
+            on_open_settings.call(());
+        }
+    };
 
     rsx! {
         style { "{STYLE_CSS}" }
         div {
-            class: "{root_class}",
+            class: "chat-root",
             aria_hidden: "{aria_hidden}",
-
-            div {
-                class: "chat-top-bar",
-                button {
-                    class: "chat-back",
-                    onclick: move |_| on_back_home.call(()),
-                    "‹ 返回"
-                }
-                div { class: "chat-title", "对话" }
-                button {
-                    class: "chat-settings-link",
-                    disabled: !settings_enabled,
-                    onclick: move |_| {
-                        if settings_enabled {
-                            on_open_settings.call(());
-                        }
-                    },
-                    "设置"
-                }
-            }
 
             div {
                 class: "chat-body",
                 if corrupted {
                     div {
                         class: "chat-banner",
+                        role: "status",
+                        aria_live: "polite",
                         "本机对话已损坏，已保留原文件并开启新对话"
                     }
                 }
                 if !messages.is_empty() {
                     div {
                         class: "chat-messages",
+                        role: "log",
+                        aria_label: "对话记录",
+                        aria_live: "polite",
                         for message in messages.iter() {
                             div {
                                 key: "{message.id}",
                                 class: bubble_class(message.role),
+                                span { class: "sr-only", "{speaker_label(message.role)}" }
                                 "{message.text}"
                             }
                         }
                     }
                 }
                 if phase == ChatPhase::Loading {
-                    div { class: "chat-state", "正在读取本机对话与配置" }
+                    div {
+                        class: "chat-state-block",
+                        role: "status",
+                        aria_live: "polite",
+                        p { class: "chat-state-message", "正在读取本机对话与配置" }
+                    }
                 }
                 if phase == ChatPhase::Unavailable {
                     div {
-                        class: "chat-state chat-state-error",
-                        "{unavailable.unwrap_or(\"\")}"
-                    }
-                    div {
-                        class: "chat-state-actions",
+                        class: "chat-state-block",
+                        role: "alert",
+                        p {
+                            class: "chat-state-message chat-state-message-error",
+                            "{unavailable.unwrap_or(\"\")}"
+                        }
                         button {
-                            class: "chat-primary",
+                            class: "chat-primary primary-button",
                             disabled: !settings_enabled,
-                            onclick: move |_| {
-                                if settings_enabled {
-                                    on_open_settings.call(());
-                                }
-                            },
+                            onclick: open_settings,
                             "打开设置"
                         }
                     }
                 }
                 if phase == ChatPhase::Unconfigured {
-                    div { class: "chat-state", "尚未连接模型" }
                     div {
-                        class: "chat-state-actions",
+                        class: "chat-state-block",
+                        role: "status",
+                        h2 { class: "chat-state-title", "尚未连接模型" }
+                        p {
+                            class: "chat-state-helper",
+                            "填写基础地址、模型名和 API Key 后即可开始对话"
+                        }
                         button {
-                            class: "chat-primary",
+                            class: "chat-primary primary-button",
                             disabled: !settings_enabled,
-                            onclick: move |_| {
-                                if settings_enabled {
-                                    on_open_settings.call(());
-                                }
-                            },
+                            onclick: open_settings,
                             "去设置"
                         }
                     }
                 }
                 if phase == ChatPhase::ConfigUnreadable {
-                    div { class: "chat-state chat-state-error", "配置不可读，请重新设置" }
                     div {
-                        class: "chat-state-actions",
+                        class: "chat-state-block",
+                        role: "alert",
+                        p {
+                            class: "chat-state-message chat-state-message-error",
+                            "配置不可读，请重新设置"
+                        }
                         button {
-                            class: "chat-primary",
+                            class: "chat-primary primary-button",
                             disabled: !settings_enabled,
-                            onclick: move |_| {
-                                if settings_enabled {
-                                    on_open_settings.call(());
-                                }
-                            },
+                            onclick: open_settings,
                             "去设置"
                         }
                     }
                 }
                 if phase == ChatPhase::Empty {
-                    div { class: "chat-state", "还没有对话，和 mina 说点什么吧" }
+                    div {
+                        class: "chat-state-block",
+                        role: "status",
+                        p { class: "chat-state-message", "还没有对话，和 mina 说点什么吧" }
+                    }
                 }
                 if phase == ChatPhase::Waiting {
-                    div { class: "chat-waiting", "正在等待回复…" }
+                    div {
+                        class: "chat-waiting",
+                        role: "status",
+                        aria_live: "polite",
+                        "正在等待回复…"
+                    }
                 }
                 if phase == ChatPhase::Failed {
-                    div { class: "chat-failure", "{failure_text}" }
+                    div { class: "chat-failure", role: "alert", "{failure_text}" }
                     if !busy {
                         button {
-                            class: "chat-retry",
+                            class: "chat-retry primary-button",
                             disabled: sending(),
                             onclick: move |_| {
                                 if sending() {
@@ -239,10 +410,10 @@ pub fn ChatPage(
                                     match rx.await {
                                         Ok(RetryOutcome::Accepted { .. }) => {}
                                         Ok(RetryOutcome::Rejected(reason)) => {
-                                            notice.set(Some(retry_rejection_text(reason).to_string()));
+                                            notice.set(Some(retry_rejection_notice(reason)));
                                         }
                                         Err(_) => {
-                                            notice.set(Some("应用内部错误，请重试".to_string()));
+                                            notice.set(Some(Notice::error("应用内部错误，请重试")));
                                         }
                                     }
                                     sending.set(false);
@@ -257,22 +428,20 @@ pub fn ChatPage(
             if input_visible {
                 div {
                     class: "chat-input-area",
-                    if !notice_text.is_empty() {
-                        div { class: "chat-notice", "{notice_text}" }
-                    }
-                    textarea {
-                        class: "chat-input",
-                        rows: 3,
-                        placeholder: "输入消息…",
-                        value: "{draft_value}",
-                        disabled: busy,
-                        oninput: move |event| draft.set(event.value()),
-                    }
+                    {notice_node}
                     div {
-                        class: "chat-input-actions",
-                        span { class: "chat-limit-hint", "最多 2000 字" }
+                        class: "chat-input-row",
+                        textarea {
+                            class: "chat-input",
+                            rows: 1,
+                            placeholder: "输入消息…",
+                            aria_label: "输入消息",
+                            value: "{draft_value}",
+                            disabled: busy,
+                            oninput: move |event| draft.set(event.value()),
+                        }
                         button {
-                            class: "chat-send",
+                            class: "chat-send primary-button",
                             disabled: send_disabled,
                             onclick: move |_| {
                                 if sending() || snapshot().is_pending() {
@@ -291,10 +460,10 @@ pub fn ChatPage(
                                             draft.set(String::new());
                                         }
                                         Ok(SendOutcome::Rejected(reason)) => {
-                                            notice.set(Some(send_rejection_text(reason).to_string()));
+                                            notice.set(Some(send_rejection_notice(reason)));
                                         }
                                         Err(_) => {
-                                            notice.set(Some("应用内部错误，请重试".to_string()));
+                                            notice.set(Some(Notice::error("应用内部错误，请重试")));
                                         }
                                     }
                                     sending.set(false);
@@ -303,15 +472,24 @@ pub fn ChatPage(
                             "发送"
                         }
                     }
+                    div { class: "chat-limit-hint", "最多 2000 字" }
                 }
             }
-            // 返回对话页时重新挂载，触发一次“滚到最新”；隐藏时移除。
+            // 返回对话页时重新挂载，触发一次“滚到最新”和输入框自适应；隐藏时移除。
             if visible {
                 div {
                     class: "chat-scroll-sentinel",
                     aria_hidden: "true",
                     onmounted: move |_| {
-                        let _ = window.webview.evaluate_script(SCROLL_TO_LATEST_JS);
+                        // 只在隐藏期间出现新消息、等待或失败状态时滚到最新；
+                        // 没有新对话内容时保持原滚动位置。
+                        let snap = snapshot();
+                        let key = scroll_key(&snap);
+                        if last_scroll_key() != Some(key.clone()) {
+                            last_scroll_key.set(Some(key));
+                            let _ = window.webview.evaluate_script(SCROLL_TO_LATEST_JS);
+                        }
+                        let _ = window.webview.evaluate_script(AUTO_GROW_INPUT_JS);
                     },
                 }
             }
@@ -321,7 +499,7 @@ pub fn ChatPage(
 
 /// 设置页：打开时读取当前摘要预填；API Key 只显示本次新输入（单行可见文本，
 /// 关闭自动填充、拼写、自动纠正与自动大写，不自动读取剪贴板），已保存密钥不回显；
-/// 保存期间禁用输入和返回。
+/// 保存期间禁用输入和返回；顶栏返回语义为“返回对话”。
 #[component]
 pub fn SettingsPage(
     snapshot: Signal<ChatSnapshot>,
@@ -340,15 +518,28 @@ pub fn SettingsPage(
     let mut model = use_signal(|| initial_model);
     let mut api_key = use_signal(String::new);
     let mut saving = use_signal(|| false);
-    let mut error = use_signal(|| Option::<String>::None);
+    let mut error = use_signal(|| Option::<SettingsError>::None);
 
     let snap = snapshot();
     let has_saved_key = matches!(&snap.settings, SettingsState::Ok { has_key: true, .. });
     let base_value = base_url();
     let model_value = model();
     let key_value = api_key();
-    let error_text = error().unwrap_or_default();
-    let save_label = if saving() {
+    let error_value = error();
+    let base_invalid = field_invalid(error_value.as_ref(), ErrorField::Base);
+    let model_invalid = field_invalid(error_value.as_ref(), ErrorField::Model);
+    let key_invalid = field_invalid(error_value.as_ref(), ErrorField::Key);
+    let base_invalid_attr = if base_invalid { "true" } else { "false" };
+    let model_invalid_attr = if model_invalid { "true" } else { "false" };
+    let key_invalid_attr = if key_invalid { "true" } else { "false" };
+    let error_node = error_value.map(|error| {
+        let text = error.text;
+        rsx! {
+            div { class: "settings-error", role: "alert", aria_live: "assertive", "{text}" }
+        }
+    });
+    let saving_value = saving();
+    let save_label = if saving_value {
         "正在保存…"
     } else {
         "保存"
@@ -365,29 +556,36 @@ pub fn SettingsPage(
             div {
                 class: "settings-top-bar",
                 button {
-                    class: "settings-back",
-                    disabled: saving(),
+                    class: "icon-button settings-back",
+                    aria_label: "返回对话",
+                    disabled: saving_value,
+                    onmounted: move |event| focus_element(event.data()),
                     onclick: move |_| {
                         if !saving() {
                             on_close.call(());
                         }
                     },
-                    "‹ 返回"
+                    {back_icon()}
                 }
-                div { class: "settings-title", "设置" }
-                div { class: "settings-top-spacer" }
+                h1 { class: "page-title", "设置" }
             }
             div {
                 class: "settings-form",
-                label {
+                div {
                     class: "settings-field",
-                    div { class: "settings-label", "基础地址" }
+                    label {
+                        class: "settings-label",
+                        r#for: "settings-base-url",
+                        "基础地址"
+                    }
                     input {
+                        id: "settings-base-url",
                         class: "settings-input",
                         r#type: "url",
                         autocomplete: "off",
+                        aria_invalid: "{base_invalid_attr}",
                         value: "{base_value}",
-                        disabled: saving(),
+                        disabled: saving_value,
                         oninput: move |event| base_url.set(event.value()),
                     }
                     div {
@@ -395,28 +593,39 @@ pub fn SettingsPage(
                         "应用会追加 /chat/completions，只支持 HTTPS"
                     }
                 }
-                label {
+                div {
                     class: "settings-field",
-                    div { class: "settings-label", "模型名" }
+                    label {
+                        class: "settings-label",
+                        r#for: "settings-model",
+                        "模型名"
+                    }
                     input {
+                        id: "settings-model",
                         class: "settings-input",
                         r#type: "text",
                         autocomplete: "off",
+                        aria_invalid: "{model_invalid_attr}",
                         value: "{model_value}",
-                        disabled: saving(),
+                        disabled: saving_value,
                         oninput: move |event| model.set(event.value()),
                     }
                 }
-                label {
+                div {
                     class: "settings-field",
                     div {
                         class: "settings-label-row",
-                        div { class: "settings-label", "API Key" }
+                        label {
+                            class: "settings-label",
+                            r#for: "settings-api-key",
+                            "API Key"
+                        }
                         if has_saved_key {
                             span { class: "settings-key-saved", "已保存" }
                         }
                     }
                     input {
+                        id: "settings-api-key",
                         class: "settings-input",
                         r#type: "text",
                         autocomplete: "off",
@@ -424,18 +633,17 @@ pub fn SettingsPage(
                         autocapitalize: "off",
                         spellcheck: "false",
                         inputmode: "text",
+                        aria_invalid: "{key_invalid_attr}",
                         placeholder: key_placeholder,
                         value: "{key_value}",
-                        disabled: saving(),
+                        disabled: saving_value,
                         oninput: move |event| api_key.set(event.value()),
                     }
                 }
-                if !error_text.is_empty() {
-                    div { class: "settings-error", "{error_text}" }
-                }
+                {error_node}
                 button {
-                    class: "settings-save",
-                    disabled: saving(),
+                    class: "settings-save primary-button",
+                    disabled: saving_value,
                     onclick: move |_| {
                         if saving() {
                             return;
@@ -454,18 +662,28 @@ pub fn SettingsPage(
                                     on_saved.call(());
                                 }
                                 Ok(SaveSettingsOutcome::Invalid) => {
-                                    error.set(Some(
-                                        "配置无效，请检查基础地址、模型名和 API Key".to_string(),
-                                    ));
+                                    error.set(Some(SettingsError::new(
+                                        "配置无效，请检查基础地址、模型名和 API Key",
+                                        ErrorField::All,
+                                    )));
                                 }
                                 Ok(SaveSettingsOutcome::KeyRequired) => {
-                                    error.set(Some("更换基础地址后需要重新输入 API Key".to_string()));
+                                    error.set(Some(SettingsError::new(
+                                        "更换基础地址后需要重新输入 API Key",
+                                        ErrorField::Key,
+                                    )));
                                 }
                                 Ok(SaveSettingsOutcome::Busy) => {
-                                    error.set(Some("请求进行中，请稍后再试".to_string()));
+                                    error.set(Some(SettingsError::new(
+                                        "请求进行中，请稍后再试",
+                                        ErrorField::None,
+                                    )));
                                 }
                                 Ok(SaveSettingsOutcome::Storage) | Err(_) => {
-                                    error.set(Some("保存失败，请稍后重试".to_string()));
+                                    error.set(Some(SettingsError::new(
+                                        "保存失败，请稍后重试",
+                                        ErrorField::None,
+                                    )));
                                 }
                             }
                         });
