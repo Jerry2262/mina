@@ -21,7 +21,7 @@ flowchart LR
 
 - **主机 Rust**：`bash scripts/check.sh fast` 运行 `cargo test --locked`，覆盖对话规则、上下文选择、协议、存档与控制器等纯逻辑。
 - **JVM 单元测试**：release 构建（`apk`/`device`/`run`）执行 `testReleaseUnitTest`，调试构建（`chat`）执行 `testDebugUnitTest`；覆盖 Kotlin 侧 URL/源规则、设置加密封装与传输辅助逻辑，不替代真实 Android Keystore 与 TLS 的设备验收。
-- **调试包 + 本地 HTTPS 假服务**：`bash scripts/check.sh chat` 构建调试包（`testDebugUnitTest assembleDebug`），在专用自动化 AVD 上运行 `tests/device/chat.py`。本机两个 HTTPS 假服务经 `adb reverse` 暴露到设备 `127.0.0.1`，覆盖默认预填与保存、发送、离开与返回、失败重试、密钥替换、服务切换与切回、重启中断、隐私断言及旧 2048 存档不变；不使用真实 API Key，不冻结发布候选。
+- **调试包 + 本地 HTTPS 假服务**：`bash scripts/check.sh chat` 构建调试包（`testDebugUnitTest assembleDebug`），在专用自动化 AVD 上运行 `tests/device/chat.py`。本机两个 HTTPS 假服务经 `adb reverse` 暴露到设备 `127.0.0.1`，覆盖默认预填与保存、发送、离开与返回、失败重试、密钥替换、服务切换与切回、重启中断、隐私断言及旧 2048 存档不变；API Key 新输入为非密码掩码的可见文本，通过真实 Android 系统剪贴板粘贴较长的测试密钥并核对整串内容，设备阶段复核保存的测试密钥可见截图，保存成功后清空且不回显，设置保存失败时保留新输入。不使用真实 API Key，不冻结发布候选。
 - **发布候选宿主验收**：`bash scripts/check.sh device` 构建、校验并冻结 release 候选，在专用自动化 AVD 上运行 `tests/device/smoke.py`，覆盖冷启动、首页入口（对话与“更新与诊断”）、维护页、诊断导出与系统返回，并断言首页无演示入口、发布包不含测试 CA。`bash scripts/check.sh apk` 只构建并冻结候选；`bash scripts/check.sh run` 把同一份冻结候选装到人工 AVD 的可见窗口供人工操作。
 - **覆盖升级验证**：`tests/device/overwrite_check.py` 用已发布版本的 APK 与同签名新候选做覆盖安装；脚本从两个 APK 读取版本，核对安装后的版本名/versionCode 与已安装包哈希、旧 2048 存档与诊断文件保留、首页显示对话与维护入口且无演示、聊天配置为未配置，并复用发布包测试 CA 排除检查。脚本用 `adb root` 读取发布包私有文件，只在专用自动化 AVD 执行，不由 `check.sh device` 自动触发；若该 AVD 不允许 root，私有文件断言未完成，数据保留不得写成已通过。
 - **发版升级边界**：发版必须递增版本号，保持包名、应用 ID 与签名不变，并用上一正式 Release 的 APK 做覆盖升级验收。本地候选通过覆盖升级验证不等于已发布；正式发布状态与下载以 [GitHub 最新正式 Release](https://github.com/Jerry2262/mina/releases/latest) 为准。
