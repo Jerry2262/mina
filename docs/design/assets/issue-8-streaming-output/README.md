@@ -1,0 +1,13 @@
+# #8 设计资产说明
+
+本目录是 `docs/design/issue-8-streaming-output.md` 的结构视图。视觉体系、token、组件、无障碍与导航基线见已批准 #13 设计；本设计不新增视觉体系，也不修改 #13 文档/资产。
+
+| 资产 | 用途 | 可编辑源文件 |
+| --- | --- | --- |
+| `lifecycle.png` | 流式生命周期：Waiting→Streaming→完成/失败；残文仅内存；重试/新消息/进程结束语义 | `lifecycle.svg` |
+| `boundary.png` | 请求与 SSE 边界：Kotlin 帧解析、Rust 内容语义、临时投影与已保存历史 | `boundary.svg` |
+| `settings-streaming-toggle.png` | “流式输出”设置项元素：开启（默认）/关闭状态、标签与辅助说明；供 #11 整合设置页复用 | `settings-streaming-toggle.svg` |
+
+- SVG 为 draw.io 导出的可编辑矢量源文件（内嵌 diagram XML）；PNG 由同一源导出，便于评审和嵌入文档。修改时先改 SVG，再重新导出 PNG。
+- 图中的状态、流程与文字是设计目标，不代表已实现；不包含真实密钥、私人对话或本机路径。
+- 对话页与设置页的 Streaming/Failed 残文状态及“流式输出”开关沿用 #13 的组件、token 与无障碍原则；最终视觉由用户确认。
