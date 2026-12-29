@@ -62,4 +62,46 @@ class UpdatePolicyTest {
             assertTrue(output.size() <= release.size)
         }
     }
+
+    @Test fun reportsActualProgressThenVerificationBeforeCheckingHash() {
+        val events = mutableListOf<String>()
+        val output = ByteArrayOutputStream()
+        release.copyVerified(
+            "abc".byteInputStream(),
+            output,
+            onProgress = { events += "progress:$it" },
+            onVerifying = { events += "verifying" },
+        )
+        assertEquals("abc", output.toString("UTF-8"))
+        assertEquals(listOf("progress:3", "verifying"), events)
+
+        val failedEvents = mutableListOf<String>()
+        assertThrows(IllegalArgumentException::class.java) {
+            release.copyVerified(
+                "xyz".byteInputStream(),
+                ByteArrayOutputStream(),
+                onProgress = { failedEvents += "progress:$it" },
+                onVerifying = { failedEvents += "verifying" },
+            )
+        }
+        assertEquals(listOf("progress:3", "verifying"), failedEvents)
+    }
+
+    @Test fun boundedCopyReportsActualBytesAndStopsBeforeWritingPastLimit() {
+        val data = ByteArray(70_000) { 1 }
+        val progress = mutableListOf<Long>()
+        val output = ByteArrayOutputStream()
+        assertEquals(70_000L, copyBounded(data.inputStream(), output, 70_000) { progress += it })
+        assertEquals(listOf(32_768L, 65_536L, 70_000L), progress)
+        assertEquals(70_000, output.size())
+
+        val oversized = ByteArray(70_001) { 1 }
+        val limited = ByteArrayOutputStream()
+        val limitedProgress = mutableListOf<Long>()
+        assertThrows(IllegalArgumentException::class.java) {
+            copyBounded(oversized.inputStream(), limited, 70_000) { limitedProgress += it }
+        }
+        assertTrue(limited.size() <= 70_000)
+        assertTrue(limitedProgress.all { it <= 70_000 })
+    }
 }

@@ -8,12 +8,10 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.jerry.mina.BuildConfig
 import com.jerry.mina.diagnostics.DiagnosticEvents
 import com.jerry.mina.diagnostics.Diagnostics
-import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -21,35 +19,175 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.URI
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HttpsURLConnection
 
-internal class Updates(private val activity: Activity) {
-    private val worker = Executors.newSingleThreadExecutor()
+internal class Updates(
+    private val activity: Activity,
+    private val onState: (UpdateStatus) -> Unit,
+) {
+    private val worker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "mina-update").apply { isDaemon = true }
+    }
+    private val attempts = AtomicLong(0)
+
+    @Volatile
+    private var closed = false
+
+    // 以下字段只在主线程读写。
     private var busy = false
-    private var dialog: AlertDialog? = null
+    private var currentStatus: UpdateStatus = UpdateStatus.Idle
+    private var pendingUpdate: Update? = null
+    private var verifiedApk: File? = null
     private var awaitingPermission: File? = null
+    private var dialog: AlertDialog? = null
+
+    private val dispatcher = LatestState<UpdateStatus>(
+        post = { runnable -> activity.runOnUiThread(runnable) },
+        deliver = ::deliverState,
+    )
+
+    val status: UpdateStatus get() = currentStatus
 
     fun check() {
-        if (busy) return notice("正在处理更新，请稍候")
+        if (closed || busy || !currentStatus.canCheck) return
+        busy = true
+        pendingUpdate = null
         Diagnostics.record(activity, DiagnosticEvents.UPDATE_CHECK)
-        notice("正在检查更新…")
-        background(::latest) { update ->
-            if (update.versionCode <= BuildConfig.VERSION_CODE) {
-                notice("当前已是最新版本")
-                return@background
+        val attempt = nextAttempt()
+        publishOnMain(UpdateStatus.Checking(CheckStep.CHECKING))
+        submit(attempt, RetryAction.CHECK) {
+            val result = runCatching { latest(attempt) }
+            activity.runOnUiThread {
+                if (!isCurrent(attempt) || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                busy = false
+                result.fold(
+                    onSuccess = { update ->
+                        if (update.versionCode <= BuildConfig.VERSION_CODE) {
+                            publishOnMain(UpdateStatus.UpToDate)
+                        } else {
+                            pendingUpdate = update
+                            publishOnMain(UpdateStatus.Available(update))
+                        }
+                    },
+                    onFailure = { error -> fail(UpdateFailure.message(error), RetryAction.CHECK) },
+                )
             }
-            dialog = AlertDialog.Builder(activity)
-                .setTitle("发现新版本 ${update.versionName}")
-                .setMessage("从 GitHub 下载约 ${1 + (update.size - 1) / 1048576} MB，校验后由系统确认安装。")
-                .setNegativeButton("稍后", null)
-                .setPositiveButton("下载") { _, _ ->
-                    notice("正在下载并校验，请保持此页面打开…")
-                    background({ download(update) }, ::ready)
-                }.show()
         }
     }
 
-    private fun latest(): Update = fetch(URI("$RELEASES/latest/download/update.json"), 8192) { input ->
+    fun download() {
+        if (closed || busy || !currentStatus.canDownload) return
+        val update = pendingUpdate ?: return
+        startDownload(update)
+    }
+
+    fun retry() {
+        if (closed || busy) return
+        val failed = currentStatus as? UpdateStatus.Failed ?: return
+        when (failed.retry) {
+            RetryAction.CHECK -> check()
+            RetryAction.DOWNLOAD -> {
+                val update = pendingUpdate
+                if (update != null) startDownload(update) else check()
+            }
+            RetryAction.INSTALL -> {
+                val update = pendingUpdate
+                val apk = verifiedApk
+                if (update != null && apk != null && apk.isFile) {
+                    publishOnMain(UpdateStatus.Ready(update))
+                    showReadyDialog(update, apk)
+                } else {
+                    check()
+                }
+            }
+        }
+    }
+
+    fun onResume() {
+        if (closed) return
+        val awaiting = awaitingPermission != null
+        val action = InstallResumePolicy.action(
+            awaitingPermission = awaiting,
+            permissionGranted = awaiting && activity.packageManager.canRequestPackageInstalls(),
+            status = currentStatus,
+        )
+        when (action) {
+            InstallResumeAction.NONE -> return
+            InstallResumeAction.LAUNCH_INSTALLER -> {
+                // 授权后的同一次 onResume 只启动安装器；下一次 onResume 才处理安装器返回。
+                val apk = awaitingPermission ?: return
+                awaitingPermission = null
+                val update = pendingUpdate
+                if (update == null || !apk.isFile) {
+                    verifiedApk = apk
+                    fail(UpdateText.INSTALL_NOT_COMPLETED, RetryAction.CHECK, record = false)
+                    return
+                }
+                startInstall(update, apk)
+            }
+            InstallResumeAction.PERMISSION_DENIED -> {
+                val apk = awaitingPermission
+                awaitingPermission = null
+                if (apk != null) verifiedApk = apk
+                // 保留已验证 APK，允许用户显式重试授权；保持现有语义不记 update_failed。
+                val retry = InstallResumePolicy.retryAction(action) ?: RetryAction.INSTALL
+                fail(UpdateText.PERMISSION_DENIED, retry, record = false)
+            }
+            InstallResumeAction.INSTALL_NOT_COMPLETED -> {
+                val update = pendingUpdate
+                val apk = verifiedApk
+                if (update != null && apk != null && apk.isFile) {
+                    // 保留已验证 APK 与更新信息；重试只重新确认安装，不重新下载。
+                    val retry = InstallResumePolicy.retryAction(action) ?: RetryAction.INSTALL
+                    fail(UpdateText.INSTALL_NOT_COMPLETED, retry, record = false)
+                } else {
+                    fail(UpdateText.INSTALL_NOT_COMPLETED, RetryAction.CHECK, record = false)
+                }
+            }
+        }
+    }
+
+    fun close() {
+        if (closed) return
+        closed = true
+        attempts.incrementAndGet()
+        worker.shutdownNow()
+        dialog?.dismiss()
+        dialog = null
+        awaitingPermission = null
+    }
+
+    private fun startDownload(update: Update) {
+        if (closed || busy) return
+        busy = true
+        val attempt = nextAttempt()
+        publishOnMain(UpdateStatus.Downloading(update, progress = null))
+        submit(attempt, RetryAction.DOWNLOAD) {
+            val result = runCatching { downloadApk(attempt, update) }
+            activity.runOnUiThread {
+                if (!isCurrent(attempt) || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                busy = false
+                result.fold(
+                    onSuccess = { apk ->
+                        verifiedApk = apk
+                        pendingUpdate = update
+                        Diagnostics.record(activity, DiagnosticEvents.UPDATE_READY)
+                        publishOnMain(UpdateStatus.Ready(update))
+                        showReadyDialog(update, apk)
+                    },
+                    onFailure = { error -> fail(UpdateFailure.message(error), RetryAction.DOWNLOAD) },
+                )
+            }
+        }
+    }
+
+    private fun latest(attempt: Long): Update = fetch(
+        URI("$RELEASES/latest/download/update.json"),
+        8192,
+        onConnecting = { publishIfCurrent(attempt, UpdateStatus.Checking(CheckStep.CONNECTING)) },
+        onResponse = { publishIfCurrent(attempt, UpdateStatus.Checking(CheckStep.READING)) },
+    ) { input ->
         val bytes = ByteArrayOutputStream()
         copyBounded(input, bytes, 8192)
         val json = JSONObject(bytes.toString("UTF-8"))
@@ -62,15 +200,39 @@ internal class Updates(private val activity: Activity) {
     }
 
     @Suppress("DEPRECATION") // Android 8、9 使用旧的 int flags 重载。
-    private fun download(update: Update): File {
+    private fun downloadApk(attempt: Long, update: Update): File {
         val dir = File(activity.cacheDir, "updates")
         dir.mkdirs()
         // 使用独立文件名，避免新下载覆盖已授权给系统安装器的 URI。
         dir.listFiles()?.filter { it.lastModified() < System.currentTimeMillis() - 86_400_000 }?.forEach { it.delete() }
         val apk = File.createTempFile("mina-", ".apk", dir)
         try {
-            fetch(update.apkUri, update.size) { input ->
-                apk.outputStream().use { output -> update.copyVerified(input, output) }
+            val gate = ProgressGate()
+            gate.begin(attempt, update.size)
+            fetch(
+                update.apkUri,
+                update.size,
+                onConnecting = { publishIfCurrent(attempt, UpdateStatus.Downloading(update, progress = null)) },
+                onResponse = {
+                    publishIfCurrent(
+                        attempt,
+                        UpdateStatus.Downloading(update, DownloadProgress(0, update.size)),
+                    )
+                },
+            ) { input ->
+                apk.outputStream().use { output ->
+                    update.copyVerified(
+                        input,
+                        output,
+                        onProgress = { bytes ->
+                            val progress = gate.offer(attempt, bytes, System.nanoTime())
+                            if (progress != null) {
+                                publishIfCurrent(attempt, UpdateStatus.Downloading(update, progress))
+                            }
+                        },
+                        onVerifying = { publishIfCurrent(attempt, UpdateStatus.Verifying(update)) },
+                    )
+                }
             }
             val pm = activity.packageManager
             val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
@@ -92,89 +254,116 @@ internal class Updates(private val activity: Activity) {
         return ApkIdentity(packageName, versionName, code, current.orEmpty().map { it.toCharsString() }.toSet())
     }
 
-    private fun ready(apk: File) {
-        Diagnostics.record(activity, DiagnosticEvents.UPDATE_READY)
-        // 即使下载期间切到后台，也只在用户明确点击后打开系统界面。
+    private fun showReadyDialog(update: Update, apk: File) {
+        if (closed || activity.isFinishing || activity.isDestroyed) return
+        dialog?.dismiss()
         val permitted = activity.packageManager.canRequestPackageInstalls()
         dialog = AlertDialog.Builder(activity)
-            .setTitle("安装包验证通过")
-            .setMessage(if (permitted) "即将打开系统安装器。" else "请先在系统设置中允许 mina 安装应用，返回后继续。")
-            .setNegativeButton("取消") { _, _ -> apk.delete() }
-            .setOnCancelListener { apk.delete() }
-            .setPositiveButton(if (permitted) "安装" else "去设置") { _, _ ->
-                if (permitted) install(apk) else {
-                    awaitingPermission = apk
-                    try {
-                        activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                            Uri.parse("package:${activity.packageName}")))
-                    } catch (_: RuntimeException) {
-                        awaitingPermission = null
-                        failed("无法打开系统设置，请手动允许 mina 安装应用后重试")
-                    }
-                }
+            .setTitle(UpdateText.READY_DIALOG_TITLE)
+            .setMessage(
+                if (permitted) UpdateText.READY_DIALOG_MESSAGE_INSTALL
+                else UpdateText.READY_DIALOG_MESSAGE_PERMISSION,
+            )
+            .setNegativeButton(UpdateText.BUTTON_CANCEL) { _, _ -> cancelReady(update, apk) }
+            .setOnCancelListener { cancelReady(update, apk) }
+            .setPositiveButton(if (permitted) UpdateText.BUTTON_INSTALL else UpdateText.BUTTON_SETTINGS) { _, _ ->
+                if (permitted) startInstall(update, apk) else requestPermission(update, apk)
             }.show()
     }
 
-    fun onResume() {
-        val apk = awaitingPermission ?: return
-        awaitingPermission = null
-        if (activity.packageManager.canRequestPackageInstalls()) install(apk)
-        else {
-            apk.delete()
-            notice("未授权安装，已取消更新")
+    private fun cancelReady(update: Update, apk: File) {
+        if (closed || currentStatus !is UpdateStatus.Ready) return
+        dialog = null
+        // 只有用户显式取消确认框才删除已验证 APK；安装器/授权返回不删除。
+        apk.delete()
+        verifiedApk = null
+        publishOnMain(UpdateStatus.Available(update))
+    }
+
+    private fun requestPermission(update: Update, apk: File) {
+        dialog = null
+        awaitingPermission = apk
+        publishOnMain(UpdateStatus.AwaitingPermission(update))
+        try {
+            activity.startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${activity.packageName}"),
+                ),
+            )
+        } catch (_: RuntimeException) {
+            awaitingPermission = null
+            fail(UpdateText.SETTINGS_OPEN_FAILED, RetryAction.INSTALL)
         }
     }
 
-    private fun install(apk: File) {
+    private fun startInstall(update: Update, apk: File) {
+        dialog = null
         try {
             require(apk.isFile)
             val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.updates", apk)
-            activity.startActivity(Intent(Intent.ACTION_VIEW)
-                .setDataAndType(uri, "application/vnd.android.package-archive")
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+            activity.startActivity(
+                Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+            )
+            verifiedApk = apk
+            publishOnMain(UpdateStatus.Installing(update))
         } catch (_: RuntimeException) {
-            failed("无法打开系统安装器，请检查安装权限后重试")
+            fail(UpdateText.INSTALLER_OPEN_FAILED, RetryAction.INSTALL)
         }
     }
 
-    private fun <T> background(task: () -> T, completed: (T) -> Unit) {
-        busy = true
-        worker.execute {
-            val result = runCatching(task)
-            activity.runOnUiThread {
-                if (worker.isShutdown || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+    private fun fail(message: String, retry: RetryAction, record: Boolean = true) {
+        if (record) Diagnostics.record(activity, DiagnosticEvents.UPDATE_FAILED)
+        publishOnMain(UpdateStatus.Failed(message, retry))
+    }
+
+    private fun submit(attempt: Long, retry: RetryAction, task: () -> Unit) {
+        try {
+            worker.execute {
+                if (isCurrent(attempt)) task()
+            }
+        } catch (_: Throwable) {
+            if (!closed && isCurrent(attempt)) {
                 busy = false
-                result.fold(completed) { error ->
-                    failed(when (error) {
-                        is NoRelease -> "暂未找到已发布的更新文件"
-                        is IllegalArgumentException, is JSONException -> "更新信息或安装包校验失败，已停止更新"
-                        else -> "更新失败，请检查网络和剩余存储空间后重试"
-                    })
-                }
+                fail(UpdateFailure.GENERAL, retry)
             }
         }
     }
 
-    private fun failed(message: String) {
-        Diagnostics.record(activity, DiagnosticEvents.UPDATE_FAILED)
-        notice(message)
+    private fun nextAttempt(): Long = attempts.incrementAndGet()
+
+    private fun isCurrent(attempt: Long): Boolean = !closed && attempts.get() == attempt
+
+    private fun publishOnMain(state: UpdateStatus) {
+        if (closed) return
+        dispatcher.publish(state)
     }
 
-    private fun notice(message: String) = Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+    private fun publishIfCurrent(attempt: Long, state: UpdateStatus) {
+        if (!isCurrent(attempt)) return
+        dispatcher.publish(state)
+    }
 
-    fun close() {
-        worker.shutdownNow()
-        dialog?.dismiss()
-        awaitingPermission = null
+    private fun deliverState(state: UpdateStatus) {
+        if (closed || activity.isFinishing || activity.isDestroyed) return
+        currentStatus = state
+        onState(state)
     }
 }
 
-private class NoRelease : IOException()
-
-private fun <T> fetch(start: URI, limit: Long, consume: (InputStream) -> T): T {
+private fun <T> fetch(
+    start: URI,
+    limit: Long,
+    onConnecting: () -> Unit = {},
+    onResponse: () -> Unit = {},
+    consume: (InputStream) -> T,
+): T {
     var uri = start
     repeat(5) {
         require(isReleaseUri(uri))
+        onConnecting()
         val connection = uri.toURL().openConnection() as HttpsURLConnection
         try {
             connection.instanceFollowRedirects = false
@@ -184,6 +373,7 @@ private fun <T> fetch(start: URI, limit: Long, consume: (InputStream) -> T): T {
             when (connection.responseCode) {
                 200 -> {
                     require(connection.contentLengthLong <= limit)
+                    onResponse()
                     return connection.inputStream.use(consume)
                 }
                 301, 302, 303, 307, 308 -> uri = uri.resolve(requireNotNull(connection.getHeaderField("Location")))
