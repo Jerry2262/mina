@@ -27,14 +27,27 @@ class ChatBridge(context: Context) {
     }
 
     fun send(attemptId: Long, endpointUrl: String, requestBody: String) {
-        transport.send(attemptId, endpointUrl, requestBody) { id, resultJson ->
-            try {
-                nativeOnResult(id, resultJson)
-            } catch (_: Throwable) {
-                // JNI 回调异常不回传异常正文，也不影响传输终态。
-            }
-        }
+        transport.send(
+            attemptId = attemptId,
+            endpointUrl = endpointUrl,
+            requestBody = requestBody,
+            onStreamData = { id, data ->
+                try {
+                    nativeOnStreamData(id, data)
+                } catch (_: Throwable) {
+                    // JNI 回调异常不影响后续流式数据与终态。
+                }
+            },
+            callback = { id, resultJson ->
+                try {
+                    nativeOnResult(id, resultJson)
+                } catch (_: Throwable) {
+                    // JNI 回调异常不回传异常正文，也不影响传输终态。
+                }
+            },
+        )
     }
 
+    external fun nativeOnStreamData(attemptId: Long, data: String)
     external fun nativeOnResult(attemptId: Long, resultJson: String)
 }

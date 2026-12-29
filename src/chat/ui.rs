@@ -6,17 +6,86 @@ use dioxus::prelude::*;
 
 use super::controller::{
     ChatPhase, ChatSnapshot, ConversationView, RetryOutcome, RetryRejection, SaveSettingsOutcome,
-    SendOutcome, SendRejection,
+    SendOutcome, SendRejection, StreamProjectionState,
 };
 use super::conversation::{Role, Turn};
 use super::protocol::{SettingsState, DEFAULT_BASE_URL, DEFAULT_MODEL};
 use super::store::UnavailableReason;
 
 const STYLE_CSS: &str = include_str!("style.css");
-/// 只在可见布局完成后滚动 `.chat-body`；不含任何对话内容。
-const SCROLL_TO_LATEST_JS: &str = r#"requestAnimationFrame(function () {
+/// 仅在用户位于底部时跟随最新内容；跟随状态只由底部位置或用户实际向上滚动改变，
+/// 不被输入法/布局/程序化滚动等非用户 scroll 事件误清；MutationObserver 在内容
+/// 变更布局后补一次跟随。上滚后不再强制拉回，完成后也不强行跳回；不含对话内容。
+const FOLLOW_LATEST_JS: &str = r#"requestAnimationFrame(function () {
   var body = document.querySelector('.chat-body');
-  if (body) { body.scrollTop = body.scrollHeight; }
+  if (!body) { return; }
+  if (body.dataset.minaFollowBound !== '1') {
+    body.dataset.minaFollowBound = '1';
+    body.dataset.minaFollowBottom = '1';
+    body.__minaLastTop = body.scrollTop;
+    body.__minaLastHeight = body.clientHeight;
+    var markUserScroll = function () {
+      body.__minaUserScrolling = true;
+      clearTimeout(body.__minaUserScrollTimer);
+      body.__minaUserScrollTimer = setTimeout(function () {
+        body.__minaUserScrolling = false;
+        body.__minaScrollToLatest(false);
+      }, 180);
+    };
+    body.__minaScrollToLatest = function (force) {
+      if (force) {
+        body.dataset.minaFollowBottom = '1';
+        body.__minaUserScrolling = false;
+        clearTimeout(body.__minaUserScrollTimer);
+      } else if (body.dataset.minaFollowBottom !== '1' || body.__minaUserScrolling === true) {
+        return;
+      }
+      body.scrollTop = body.scrollHeight;
+      body.__minaLastTop = body.scrollTop;
+    };
+    var scheduleFollow = function () {
+      if (body.__minaFollowScheduled) { return; }
+      body.__minaFollowScheduled = true;
+      requestAnimationFrame(function () {
+        body.__minaFollowScheduled = false;
+        body.__minaScrollToLatest(false);
+      });
+    };
+    body.addEventListener('touchmove', markUserScroll, { passive: true });
+    body.addEventListener('wheel', markUserScroll, { passive: true });
+    body.addEventListener('scroll', function () {
+      var top = body.scrollTop;
+      var height = body.clientHeight;
+      var near = body.scrollHeight - top - height <= 48;
+      var resized = body.__minaLastHeight !== undefined && body.__minaLastHeight !== height;
+      if (near) {
+        body.dataset.minaFollowBottom = '1';
+      } else if (!resized && (body.__minaUserScrolling === true
+                 || (typeof body.__minaLastTop === 'number' && top < body.__minaLastTop - 1))) {
+        body.dataset.minaFollowBottom = '0';
+      }
+      body.__minaLastTop = top;
+      body.__minaLastHeight = height;
+      if (body.__minaUserScrolling === true) { markUserScroll(); }
+    }, { passive: true });
+    new MutationObserver(function () {
+      scheduleFollow();
+    }).observe(body, { childList: true, subtree: true, characterData: true });
+  }
+  if (body.__minaScrollToLatest) {
+    body.__minaScrollToLatest(false);
+  }
+});"#;
+/// 新发送/手动重试进入等待时滚到最新并恢复跟随；沿用 #13 的发送后可见性。
+const FORCE_LATEST_JS: &str = r#"requestAnimationFrame(function () {
+  var body = document.querySelector('.chat-body');
+  if (!body) { return; }
+  if (body.__minaScrollToLatest) {
+    body.__minaScrollToLatest(true);
+    return;
+  }
+  body.dataset.minaFollowBottom = '1';
+  body.scrollTop = body.scrollHeight;
 });"#;
 /// 输入框随内容增长至 CSS 上限后内部滚动；隐藏布局中不修改高度。
 const AUTO_GROW_INPUT_JS: &str = r#"requestAnimationFrame(function () {
@@ -176,6 +245,7 @@ struct ScrollKey {
     message_count: usize,
     phase: ChatPhase,
     turn: Option<Turn>,
+    stream: Option<(u64, StreamProjectionState, usize)>,
 }
 
 fn scroll_key(snapshot: &ChatSnapshot) -> ScrollKey {
@@ -187,6 +257,13 @@ fn scroll_key(snapshot: &ChatSnapshot) -> ScrollKey {
         message_count: snapshot.messages().len(),
         phase: snapshot.phase(),
         turn,
+        stream: snapshot.stream().map(|projection| {
+            (
+                projection.attempt_id,
+                projection.state,
+                projection.text.len(),
+            )
+        }),
     }
 }
 
@@ -226,15 +303,24 @@ pub fn ChatPage(
     let window = dioxus::mobile::use_window();
     let scroll_window = window.clone();
     use_effect(move || {
-        // 始终读取快照，保持对消息数量、phase 与 turn 变化的订阅；隐藏时不滚动。
+        // 始终读取快照，保持对消息数量、phase、turn 与流式投影变化的订阅；隐藏时不滚动。
         let snap = snapshot();
         if !visible {
             return;
         }
         let key = scroll_key(&snap);
-        if last_scroll_key() != Some(key.clone()) {
+        let previous = last_scroll_key();
+        if previous.as_ref() != Some(&key) {
+            let force = key.phase == ChatPhase::Waiting
+                && previous
+                    .as_ref()
+                    .map_or(true, |previous| previous.phase != ChatPhase::Waiting);
             last_scroll_key.set(Some(key));
-            let _ = scroll_window.webview.evaluate_script(SCROLL_TO_LATEST_JS);
+            let _ = scroll_window.webview.evaluate_script(if force {
+                FORCE_LATEST_JS
+            } else {
+                FOLLOW_LATEST_JS
+            });
         }
     });
 
@@ -258,9 +344,60 @@ pub fn ChatPage(
     let snap = snapshot();
     let phase = snap.phase();
     let pending = snap.is_pending();
+    let processing = matches!(phase, ChatPhase::Waiting | ChatPhase::Streaming);
     let busy = sending() || pending;
     let settings_enabled = snap.settings_enabled() && !sending();
     let messages = snap.messages();
+    let stream_projection = snap.stream();
+    let streaming_text = if phase == ChatPhase::Streaming {
+        stream_projection
+            .filter(|projection| {
+                projection.state == StreamProjectionState::Streaming && !projection.text.is_empty()
+            })
+            .map(|projection| projection.text.as_str())
+    } else {
+        None
+    };
+    let failed_partial = if phase == ChatPhase::Failed {
+        stream_projection
+            .filter(|projection| {
+                projection.state == StreamProjectionState::FailedPartial
+                    && !projection.text.is_empty()
+            })
+            .map(|projection| projection.text.as_str())
+    } else {
+        None
+    };
+    let aria_busy = if processing { "true" } else { "false" };
+    let (status_class, status_text) = if phase == ChatPhase::Streaming {
+        ("chat-streaming-status", "正在回复…")
+    } else {
+        ("chat-waiting", "正在等待回复…")
+    };
+    let streaming_node = streaming_text.map(|text| {
+        let text = text.to_string();
+        rsx! {
+            div {
+                class: "chat-bubble chat-bubble-assistant chat-bubble-streaming",
+                span { class: "sr-only", "mina：" }
+                "{text}"
+            }
+        }
+    });
+    let failed_partial_node = failed_partial.map(|text| {
+        let text = text.to_string();
+        rsx! {
+            div {
+                class: "chat-partial",
+                div { class: "chat-partial-badge", "未完成 · 未保存" }
+                div {
+                    class: "chat-bubble chat-bubble-assistant chat-bubble-partial",
+                    span { class: "sr-only", "mina：" }
+                    "{text}"
+                }
+            }
+        }
+    });
     let unavailable = match &snap.conversation {
         ConversationView::Unavailable(reason) => Some(unavailable_text(*reason)),
         _ => None,
@@ -279,7 +416,11 @@ pub fn ChatPage(
     });
     let input_visible = matches!(
         phase,
-        ChatPhase::Empty | ChatPhase::Ready | ChatPhase::Failed | ChatPhase::Waiting
+        ChatPhase::Empty
+            | ChatPhase::Ready
+            | ChatPhase::Failed
+            | ChatPhase::Waiting
+            | ChatPhase::Streaming
     );
     let aria_hidden = if visible { "false" } else { "true" };
     let send_disabled = busy || draft_value.trim().is_empty();
@@ -311,6 +452,7 @@ pub fn ChatPage(
                         role: "log",
                         aria_label: "对话记录",
                         aria_live: "polite",
+                        aria_busy: "{aria_busy}",
                         for message in messages.iter() {
                             div {
                                 key: "{message.id}",
@@ -321,6 +463,8 @@ pub fn ChatPage(
                         }
                     }
                 }
+                {streaming_node}
+                {failed_partial_node}
                 if phase == ChatPhase::Loading {
                     div {
                         class: "chat-state-block",
@@ -385,12 +529,13 @@ pub fn ChatPage(
                         p { class: "chat-state-message", "还没有对话，和 mina 说点什么吧" }
                     }
                 }
-                if phase == ChatPhase::Waiting {
+                if processing {
                     div {
-                        class: "chat-waiting",
+                        class: "{status_class}",
                         role: "status",
                         aria_live: "polite",
-                        "正在等待回复…"
+                        aria_atomic: "true",
+                        "{status_text}"
                     }
                 }
                 if phase == ChatPhase::Failed {
@@ -475,19 +620,20 @@ pub fn ChatPage(
                     div { class: "chat-limit-hint", "最多 2000 字" }
                 }
             }
-            // 返回对话页时重新挂载，触发一次“滚到最新”和输入框自适应；隐藏时移除。
+            // 返回对话页时重新挂载，按底部跟随策略检查滚动并触发输入框自适应；隐藏时移除。
             if visible {
                 div {
                     class: "chat-scroll-sentinel",
                     aria_hidden: "true",
                     onmounted: move |_| {
-                        // 只在隐藏期间出现新消息、等待或失败状态时滚到最新；
-                        // 没有新对话内容时保持原滚动位置。
+                        // 返回时若内容有变化，仅在用户位于底部时跟随；
+                        // 上滚或完成保存后不强制跳回，没有变化时保持原滚动位置。
                         let snap = snapshot();
                         let key = scroll_key(&snap);
-                        if last_scroll_key() != Some(key.clone()) {
+                        let previous = last_scroll_key();
+                        if previous.as_ref() != Some(&key) {
                             last_scroll_key.set(Some(key));
-                            let _ = window.webview.evaluate_script(SCROLL_TO_LATEST_JS);
+                            let _ = window.webview.evaluate_script(FOLLOW_LATEST_JS);
                         }
                         let _ = window.webview.evaluate_script(AUTO_GROW_INPUT_JS);
                     },
@@ -508,6 +654,7 @@ pub fn SettingsPage(
     on_saving_change: EventHandler<bool>,
 ) -> Element {
     let initial = snapshot.peek().settings.clone();
+    let initial_stream_enabled = initial.stream_enabled();
     let (initial_base_url, initial_model) = match initial {
         SettingsState::Ok {
             base_url, model, ..
@@ -517,6 +664,7 @@ pub fn SettingsPage(
     let mut base_url = use_signal(|| initial_base_url);
     let mut model = use_signal(|| initial_model);
     let mut api_key = use_signal(String::new);
+    let mut stream_enabled = use_signal(|| initial_stream_enabled);
     let mut saving = use_signal(|| false);
     let mut error = use_signal(|| Option::<SettingsError>::None);
 
@@ -525,6 +673,18 @@ pub fn SettingsPage(
     let base_value = base_url();
     let model_value = model();
     let key_value = api_key();
+    let stream_on = stream_enabled();
+    let stream_state = if stream_on {
+        "开启（默认）"
+    } else {
+        "关闭"
+    };
+    let stream_checked_attr = if stream_on { "true" } else { "false" };
+    let stream_switch_class = if stream_on {
+        "settings-switch settings-switch-on"
+    } else {
+        "settings-switch"
+    };
     let error_value = error();
     let base_invalid = field_invalid(error_value.as_ref(), ErrorField::Base);
     let model_invalid = field_invalid(error_value.as_ref(), ErrorField::Model);
@@ -640,6 +800,45 @@ pub fn SettingsPage(
                         oninput: move |event| api_key.set(event.value()),
                     }
                 }
+                div {
+                    class: "settings-field",
+                    div {
+                        class: "settings-label-row",
+                        label {
+                            class: "settings-label",
+                            r#for: "settings-streaming",
+                            "流式输出"
+                        }
+                        div {
+                            class: "settings-toggle-group",
+                            span { class: "settings-toggle-state", "{stream_state}" }
+                            button {
+                                id: "settings-streaming",
+                                class: "{stream_switch_class}",
+                                r#type: "button",
+                                role: "switch",
+                                aria_checked: "{stream_checked_attr}",
+                                aria_label: "流式输出",
+                                aria_describedby: "settings-streaming-hint",
+                                disabled: saving_value,
+                                onclick: move |_| {
+                                    if !saving() {
+                                        stream_enabled.set(!stream_enabled());
+                                    }
+                                },
+                                span {
+                                    class: "settings-switch-track",
+                                    span { class: "settings-switch-knob" }
+                                }
+                            }
+                        }
+                    }
+                    div {
+                        id: "settings-streaming-hint",
+                        class: "settings-hint",
+                        "开启后逐步显示回复，关闭后一次显示完整回复。"
+                    }
+                }
                 {error_node}
                 button {
                     class: "settings-save primary-button",
@@ -651,7 +850,12 @@ pub fn SettingsPage(
                         saving.set(true);
                         error.set(None);
                         on_saving_change.call(true);
-                        let rx = super::request_save_settings(base_url(), model(), api_key());
+                        let rx = super::request_save_settings_with_stream(
+                            base_url(),
+                            model(),
+                            api_key(),
+                            Some(stream_enabled()),
+                        );
                         spawn(async move {
                             let outcome = rx.await;
                             saving.set(false);

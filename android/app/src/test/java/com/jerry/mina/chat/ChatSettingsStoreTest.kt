@@ -1,5 +1,6 @@
 package com.jerry.mina.chat
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -35,6 +36,20 @@ class ChatSettingsStoreTest {
         return json.toString()
     }
 
+    private fun streamRequest(
+        baseUrl: String,
+        model: String,
+        streamEnabled: Any?,
+        apiKey: String? = null,
+    ): String {
+        val json = JSONObject()
+            .put("baseUrl", baseUrl)
+            .put("model", model)
+            .put("streamEnabled", if (streamEnabled == null) JSONObject.NULL else streamEnabled)
+        if (apiKey != null) json.put("apiKey", apiKey)
+        return json.toString()
+    }
+
     private fun saveError(store: ChatSettingsStore, json: String): String {
         val result = JSONObject(store.save(json))
         assertFalse(result.getBoolean("ok"))
@@ -46,13 +61,15 @@ class ChatSettingsStoreTest {
         baseUrl: String,
         model: String,
         hasKey: Boolean = true,
+        streamEnabled: Boolean = true,
     ) {
         val summary = JSONObject(store.summary())
-        assertEquals(setOf("state", "baseUrl", "model", "hasKey"), summary.keySet())
+        assertEquals(setOf("state", "baseUrl", "model", "hasKey", "streamEnabled"), summary.keySet())
         assertEquals("ok", summary.getString("state"))
         assertEquals(baseUrl, summary.getString("baseUrl"))
         assertEquals(model, summary.getString("model"))
         assertEquals(hasKey, summary.getBoolean("hasKey"))
+        assertEquals(streamEnabled, summary.getBoolean("streamEnabled"))
     }
 
     @Test
@@ -79,6 +96,7 @@ class ChatSettingsStoreTest {
         assertEquals("https://api.example.com/v1", summary.getString("baseUrl"))
         assertEquals("m1", summary.getString("model"))
         assertTrue(summary.getBoolean("hasKey"))
+        assertTrue(summary.getBoolean("streamEnabled"))
 
         assertSummary(store, "https://api.example.com/v1", "m1")
         val snapshot = store.snapshot()
@@ -105,8 +123,9 @@ class ChatSettingsStoreTest {
         assertFalse(summaryText.contains("apiKey"))
         assertFalse(summaryText.contains("\"key\""))
         val summary = JSONObject(summaryText)
-        assertEquals(setOf("state", "baseUrl", "model", "hasKey"), summary.keySet())
+        assertEquals(setOf("state", "baseUrl", "model", "hasKey", "streamEnabled"), summary.keySet())
         assertEquals("ok", summary.getString("state"))
+        assertTrue(summary.getBoolean("streamEnabled"))
 
         val fileText = String(settingsFile.readBytes(), Charsets.ISO_8859_1)
         assertFalse(fileText.contains(key))
@@ -390,12 +409,193 @@ class ChatSettingsStoreTest {
             (snapshot.model == "m2" && snapshot.apiKey == "sk-key-2222")
         assertTrue("mixed configuration: ${snapshot.model}/${snapshot.apiKey}", consistent)
     }
+
+    @Test
+    fun streamEnabledDefaultsAndRoundTripsWithoutChangingKey() {
+        val store = store()
+        val key = "sk-stream-secret-1111"
+        val first = JSONObject(
+            store.save(request("https://api.example.com/v1", "m1", key)),
+        )
+        assertTrue(first.getBoolean("ok"))
+        val firstSummary = first.getJSONObject("summary")
+        assertEquals(
+            setOf("state", "baseUrl", "model", "hasKey", "streamEnabled"),
+            firstSummary.keySet(),
+        )
+        assertTrue(firstSummary.getBoolean("streamEnabled"))
+        assertSummary(store, "https://api.example.com/v1", "m1")
+        assertTrue(store.snapshot()!!.streamEnabled)
+        val stored = JSONObject(cipher.plaintexts.last())
+        assertEquals(1, stored.getInt("version"))
+        assertEquals("https://api.example.com/v1", stored.getString("base_url"))
+        assertEquals("m1", stored.getString("model"))
+        assertTrue(stored.getBoolean("stream_enabled"))
+        assertEquals(1, cipher.generations)
+
+        assertTrue(
+            JSONObject(
+                store.save(streamRequest("https://api.example.com/v1", "m1", false)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+        assertFalse(JSONObject(cipher.plaintexts.last()).getBoolean("stream_enabled"))
+        assertEquals(1, cipher.generations)
+
+        // 缺省保留当前值（包括同源换模型）；显式布尔可覆盖。
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v2", "m2"))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v2", "m2", streamEnabled = false)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        assertTrue(
+            JSONObject(
+                store.save(streamRequest("https://api.example.com/v2", "m2", true)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v2", "m2", streamEnabled = true)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertTrue(JSONObject(cipher.plaintexts.last()).getBoolean("stream_enabled"))
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v2", "m2"))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v2", "m2", streamEnabled = true)
+        assertEquals(key, store.snapshot()!!.apiKey)
+        assertEquals(1, cipher.generations)
+        assertFalse(store.summary().contains(key))
+        assertFalse(store.summary().contains("apiKey"))
+    }
+
+    @Test
+    fun oldSettingsWithoutStreamEnabledDefaultTrueAndKeepKey() {
+        val store = store()
+        val key = "sk-old-stream-2222"
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v1", "m1", key))).getBoolean("ok"),
+        )
+        fun writePlaintext(json: JSONObject) {
+            val sealed = cipher.encrypt(
+                json.toString().toByteArray(Charsets.UTF_8),
+                "com.jerry.mina.chat.settings:v1".toByteArray(Charsets.UTF_8),
+                requireExistingKey = true,
+            )
+            settingsFile.writeBytes("MCS1".toByteArray(Charsets.US_ASCII) + byteArrayOf(1) + sealed)
+        }
+        fun oldSettings() = JSONObject()
+            .put("version", 1)
+            .put("base_url", "https://api.example.com/v1")
+            .put("model", "m1")
+            .put("api_key", key)
+
+        writePlaintext(oldSettings())
+        assertSummary(store, "https://api.example.com/v1", "m1")
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        for (value in listOf("false", 0, 1, JSONObject.NULL, JSONArray(), JSONObject())) {
+            writePlaintext(oldSettings().put("stream_enabled", value))
+            assertSummary(store, "https://api.example.com/v1", "m1")
+            assertTrue(store.snapshot()!!.streamEnabled)
+            assertEquals(key, store.snapshot()!!.apiKey)
+        }
+
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v1", "m1"))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = true)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+        assertTrue(
+            JSONObject(
+                store.save(streamRequest("https://api.example.com/v1", "m1", false)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
+        assertFalse(store.snapshot()!!.streamEnabled)
+    }
+
+    @Test
+    fun invalidStreamEnabledRequestsLeaveSettingsUnchanged() {
+        val store = store()
+        val key = "sk-invalid-stream-3333"
+        assertTrue(
+            JSONObject(
+                store.save(streamRequest("https://api.example.com/v1", "m1", false, key)),
+            ).getBoolean("ok"),
+        )
+        val before = settingsFile.readBytes()
+        val invalid = listOf(
+            streamRequest("https://api.example.com/v1", "m1", "false"),
+            streamRequest("https://api.example.com/v1", "m1", 0),
+            streamRequest("https://api.example.com/v1", "m1", 1),
+            streamRequest("https://api.example.com/v1", "m1", JSONArray()),
+            streamRequest("https://api.example.com/v1", "m1", JSONObject()),
+            streamRequest("https://api.example.com/v1", "m1", null),
+        )
+        for (json in invalid) {
+            val result = JSONObject(store.save(json))
+            assertFalse("expected invalid for $json", result.getBoolean("ok"))
+            assertEquals("invalid", result.getString("error"))
+        }
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+    }
+
+    @Test
+    fun streamEnabledWriteFailureKeepsOldFile() {
+        var failWrites = false
+        val store = store { target, bytes ->
+            if (failWrites) throw IOException("disk full")
+            writeSettingsAtomically(target, bytes)
+        }
+        val key = "sk-stream-failure-4444"
+        assertTrue(
+            JSONObject(
+                store.save(streamRequest("https://api.example.com/v1", "m1", false, key)),
+            ).getBoolean("ok"),
+        )
+        val before = settingsFile.readBytes()
+
+        failWrites = true
+        assertEquals(
+            "storage",
+            saveError(store, streamRequest("https://api.example.com/v1", "m1", true)),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        failWrites = false
+        cipher.failNextEncrypt = true
+        assertEquals(
+            "storage",
+            saveError(store, streamRequest("https://api.example.com/v1", "m1", true)),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
+
+        assertTrue(
+            JSONObject(
+                store.save(streamRequest("https://api.example.com/v1", "m1", true)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = true)
+        assertTrue(store.snapshot()!!.streamEnabled)
+    }
 }
 
 private class FakeSettingsCipher : SettingsCipher {
     private var key: ByteArray? = null
     private val random = SecureRandom()
     val requireExistingCalls = mutableListOf<Boolean>()
+    val plaintexts = mutableListOf<String>()
 
     var generations = 0
         private set
@@ -416,7 +616,9 @@ private class FakeSettingsCipher : SettingsCipher {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(current, "AES"), GCMParameterSpec(128, iv))
         cipher.updateAAD(aad)
-        return iv + cipher.doFinal(plaintext)
+        val sealed = iv + cipher.doFinal(plaintext)
+        plaintexts += String(plaintext, Charsets.UTF_8)
+        return sealed
     }
 
     override fun decrypt(sealed: ByteArray, aad: ByteArray): ByteArray {

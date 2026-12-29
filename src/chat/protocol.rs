@@ -1,4 +1,4 @@
-//! 配置校验、URL/源规范化、端点与请求构造、响应解析和错误分类。
+//! 配置校验、URL/源规范化、端点与请求构造、完整响应与 SSE 事件解析、完成分类和错误码。
 //! 只做纯数据转换；不联网、不接触已保存密钥、不记录请求或响应正文。
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,8 @@ pub const MAX_MODEL_CHARS: usize = 200;
 pub const MAX_API_KEY_CHARS: usize = 4096;
 pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024;
+/// 流式最终助手内容上限（UTF-8 字节）；与完整响应体上限一致。
+pub const MAX_STREAM_CONTENT_BYTES: usize = 256 * 1024;
 
 /// 来自 Kotlin 桥的设置摘要；`Ok` 时不含密钥或可逆材料。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +23,7 @@ pub enum SettingsState {
         base_url: String,
         model: String,
         has_key: bool,
+        stream_enabled: bool,
     },
     Missing,
     Unreadable,
@@ -29,6 +32,14 @@ pub enum SettingsState {
 impl SettingsState {
     pub fn is_configured(&self) -> bool {
         matches!(self, SettingsState::Ok { has_key: true, .. })
+    }
+
+    /// 流式输出默认开启；旧配置或摘要缺少 `streamEnabled` 时按开启处理。
+    pub fn stream_enabled(&self) -> bool {
+        match self {
+            SettingsState::Ok { stream_enabled, .. } => *stream_enabled,
+            _ => true,
+        }
     }
 }
 
@@ -53,6 +64,8 @@ pub struct ValidatedSettings {
     pub model: String,
     /// 空白输入转为 `None`，请求里省略 `apiKey` 以保留同源旧密钥。
     pub api_key: Option<String>,
+    /// `None` 时请求里省略 `streamEnabled`，由 Kotlin 保留当前值或默认开启。
+    pub stream_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +176,7 @@ pub fn validate_settings(
     base_url: &str,
     model: &str,
     api_key: &str,
+    stream_enabled: Option<bool>,
 ) -> Result<ValidatedSettings, SettingsError> {
     let base_url = normalize_base_url(base_url)?;
     let model = normalize_model(model)?;
@@ -177,6 +191,7 @@ pub fn validate_settings(
             base_url,
             model,
             api_key,
+            stream_enabled,
         });
     }
     let retain_key = match current {
@@ -195,6 +210,7 @@ pub fn validate_settings(
             base_url,
             model,
             api_key: None,
+            stream_enabled,
         })
     } else {
         Err(SettingsError::KeyRequired)
@@ -209,11 +225,14 @@ pub fn save_settings_request_json(settings: &ValidatedSettings) -> String {
         model: &'a str,
         #[serde(rename = "apiKey", skip_serializing_if = "Option::is_none")]
         api_key: Option<&'a str>,
+        #[serde(rename = "streamEnabled", skip_serializing_if = "Option::is_none")]
+        stream_enabled: Option<bool>,
     }
     serde_json::to_string(&Request {
         base_url: &settings.base_url,
         model: &settings.model,
         api_key: settings.api_key.as_deref(),
+        stream_enabled: settings.stream_enabled,
     })
     .expect("settings request contains only strings")
 }
@@ -259,6 +278,8 @@ fn summary_from_value(value: serde_json::Value) -> SettingsState {
         model: Option<String>,
         #[serde(rename = "hasKey")]
         has_key: Option<bool>,
+        #[serde(rename = "streamEnabled")]
+        stream_enabled: Option<bool>,
     }
     let Ok(raw) = serde_json::from_value::<Raw>(value) else {
         return SettingsState::Unreadable;
@@ -269,6 +290,7 @@ fn summary_from_value(value: serde_json::Value) -> SettingsState {
                 base_url,
                 model,
                 has_key,
+                stream_enabled: raw.stream_enabled.unwrap_or(true),
             },
             _ => SettingsState::Unreadable,
         },
@@ -289,8 +311,13 @@ pub fn prepare_request_config(base_url: &str, model: &str) -> Result<RequestConf
     })
 }
 
-/// 构造最小 chat completions 请求体：只含 model、messages、stream:false。
-pub fn build_request_body(model: &str, context: &[ContextMessage]) -> Result<String, ErrorCode> {
+/// 构造最小 chat completions 请求体：只含 model、messages、stream。
+/// 未启用的 #10 `reasoning_effort` 与 #11 角色字段不输出。
+pub fn build_request_body(
+    model: &str,
+    context: &[ContextMessage],
+    stream: bool,
+) -> Result<String, ErrorCode> {
     #[derive(Serialize)]
     struct Body<'a> {
         model: &'a str,
@@ -311,7 +338,7 @@ pub fn build_request_body(model: &str, context: &[ContextMessage]) -> Result<Str
                 content: &message.content,
             })
             .collect(),
-        stream: false,
+        stream,
     };
     let json = serde_json::to_string(&body).map_err(|_| ErrorCode::Internal)?;
     if json.len() > MAX_REQUEST_BODY_BYTES {
@@ -320,46 +347,384 @@ pub fn build_request_body(model: &str, context: &[ContextMessage]) -> Result<Str
     Ok(json)
 }
 
-/// 解析 Kotlin 传输回调 JSON：成功返回响应体，失败映射为固定错误码。
-pub fn parse_transport_result(json: &str) -> Result<String, ErrorCode> {
+/// Kotlin 终态回调：完整 JSON 响应体、SSE 正常结束或固定错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportTerminal {
+    Body(String),
+    StreamEnd,
+    Error(ErrorCode),
+}
+
+/// 解析 Kotlin 终态回调 JSON；畸形信封按 internal 处理。
+pub fn parse_transport_terminal(json: &str) -> Result<TransportTerminal, ErrorCode> {
     let value: serde_json::Value = serde_json::from_str(json).map_err(|_| ErrorCode::Internal)?;
     let object = value.as_object().ok_or(ErrorCode::Internal)?;
     match object.get("ok").and_then(serde_json::Value::as_bool) {
-        Some(true) => object
-            .get("body")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .ok_or(ErrorCode::Internal),
+        Some(true) => match object.get("body") {
+            None | Some(serde_json::Value::Null) => Ok(TransportTerminal::StreamEnd),
+            Some(serde_json::Value::String(body)) => Ok(TransportTerminal::Body(body.clone())),
+            Some(_) => Err(ErrorCode::Internal),
+        },
         Some(false) => {
             let code = object
                 .get("error")
                 .and_then(serde_json::Value::as_str)
-                .ok_or(ErrorCode::Internal)?;
-            Err(ErrorCode::from_wire(code).unwrap_or(ErrorCode::Internal))
+                .and_then(ErrorCode::from_wire)
+                .unwrap_or(ErrorCode::Internal);
+            Ok(TransportTerminal::Error(code))
         }
         None => Err(ErrorCode::Internal),
     }
 }
 
-/// 解析 HTTP 200 的 chat completions 响应：只取第一个 choice 的非空白字符串 content。
-pub fn parse_chat_response(body: &str) -> Result<String, ErrorCode> {
+/// 完成分类结果：成功内容，或失败码与可保留在内存中的未保存残文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    pub result: Result<String, ErrorCode>,
+    pub partial: Option<String>,
+}
+
+impl Completion {
+    fn failure(code: ErrorCode) -> Self {
+        Self {
+            result: Err(code),
+            partial: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinishReason {
+    Stop,
+    Length,
+    ContentFilter,
+    ToolCalls,
+    InsufficientResource,
+    Aborted,
+    Unknown,
+}
+
+#[derive(Debug)]
+struct CompletionState {
+    content: String,
+    filtered: bool,
+    finish: Option<FinishReason>,
+    done: bool,
+    error: Option<ErrorCode>,
+}
+
+impl CompletionState {
+    fn new() -> Self {
+        Self {
+            content: String::new(),
+            filtered: false,
+            finish: None,
+            done: false,
+            error: None,
+        }
+    }
+
+    fn record_error(&mut self, code: ErrorCode) {
+        if self.error.is_none() {
+            self.error = Some(code);
+        }
+    }
+
+    fn append_stream_content(&mut self, text: &str) {
+        if self.finish.is_some() {
+            self.record_error(ErrorCode::InvalidResponse);
+            return;
+        }
+        if self.error.is_some() {
+            return;
+        }
+        if self.content.len() + text.len() > MAX_STREAM_CONTENT_BYTES {
+            self.record_error(ErrorCode::TooLarge);
+            return;
+        }
+        self.content.push_str(text);
+    }
+
+    fn apply_finish(&mut self, value: &serde_json::Value, duplicate_is_error: bool) {
+        if self.finish.is_some() {
+            if duplicate_is_error {
+                self.record_error(ErrorCode::InvalidResponse);
+            }
+            return;
+        }
+        let finish = match value.as_str() {
+            Some("stop") => FinishReason::Stop,
+            Some("length") => FinishReason::Length,
+            Some("content_filter") => {
+                self.filtered = true;
+                FinishReason::ContentFilter
+            }
+            Some("tool_calls") => FinishReason::ToolCalls,
+            Some("insufficient_system_resource") => FinishReason::InsufficientResource,
+            Some("aborted") => FinishReason::Aborted,
+            _ => FinishReason::Unknown,
+        };
+        self.finish = Some(finish);
+    }
+
+    fn partial_text(&self) -> Option<String> {
+        if self.filtered || self.content.trim().is_empty() {
+            None
+        } else {
+            Some(self.content.clone())
+        }
+    }
+
+    fn finalize(self) -> Completion {
+        let has_text = !self.content.trim().is_empty();
+        let partial = self.partial_text();
+        if let Some(code) = self.error {
+            return Completion {
+                result: Err(code),
+                partial,
+            };
+        }
+        if self.filtered {
+            return Completion {
+                result: Err(ErrorCode::Filtered),
+                partial: None,
+            };
+        }
+        match self.finish {
+            Some(FinishReason::Length) => Completion {
+                result: Err(ErrorCode::Truncated),
+                partial,
+            },
+            Some(FinishReason::Stop) => {
+                if has_text {
+                    Completion {
+                        result: Ok(self.content),
+                        partial: None,
+                    }
+                } else {
+                    Completion::failure(ErrorCode::InvalidResponse)
+                }
+            }
+            Some(FinishReason::ContentFilter) => Completion {
+                result: Err(ErrorCode::Filtered),
+                partial: None,
+            },
+            Some(FinishReason::ToolCalls) | Some(FinishReason::Unknown) => Completion {
+                result: Err(ErrorCode::InvalidResponse),
+                partial,
+            },
+            Some(FinishReason::InsufficientResource) | Some(FinishReason::Aborted) => Completion {
+                result: Err(ErrorCode::Server),
+                partial,
+            },
+            None if self.done => {
+                if has_text {
+                    Completion {
+                        result: Ok(self.content),
+                        partial: None,
+                    }
+                } else {
+                    Completion::failure(ErrorCode::InvalidResponse)
+                }
+            }
+            None => Completion {
+                result: Err(ErrorCode::Network),
+                partial,
+            },
+        }
+    }
+}
+
+/// SSE 事件累积器：按到达顺序拼接 `choices[0].delta.content`，记录终止/过滤/错误。
+/// `[DONE]` 与 `finish_reason` 都不能覆盖已记录的错误或过滤。
+#[derive(Debug)]
+pub struct StreamAccumulator {
+    state: CompletionState,
+    saw_data: bool,
+}
+
+impl StreamAccumulator {
+    pub fn new() -> Self {
+        Self {
+            state: CompletionState::new(),
+            saw_data: false,
+        }
+    }
+
+    pub fn saw_data(&self) -> bool {
+        self.saw_data
+    }
+
+    /// 当前可显示的未保存内容；过滤或空内容时为 `None`。
+    pub fn partial(&self) -> Option<&str> {
+        if self.state.filtered || self.state.content.trim().is_empty() {
+            None
+        } else {
+            Some(self.state.content.as_str())
+        }
+    }
+
+    pub fn error(&self) -> Option<ErrorCode> {
+        self.state.error
+    }
+
+    pub fn filtered(&self) -> bool {
+        self.state.filtered
+    }
+
+    /// 处理一个 SSE `data` 负载（Kotlin 已去掉 `data:` 前缀并合并多行）。
+    pub fn on_data(&mut self, data: &str) {
+        self.saw_data = true;
+        if self.state.done {
+            return;
+        }
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed == "[DONE]" {
+            self.state.done = true;
+            return;
+        }
+        let value: serde_json::Value = match serde_json::from_str(data) {
+            Ok(value) => value,
+            Err(_) => {
+                self.state.record_error(ErrorCode::InvalidResponse);
+                return;
+            }
+        };
+        let Some(object) = value.as_object() else {
+            self.state.record_error(ErrorCode::InvalidResponse);
+            return;
+        };
+        if object.get("error").is_some_and(|error| !error.is_null()) {
+            self.state.record_error(ErrorCode::Server);
+            return;
+        }
+        let Some(choices_value) = object.get("choices") else {
+            return;
+        };
+        if choices_value.is_null() {
+            return;
+        }
+        let Some(choices) = choices_value.as_array() else {
+            self.state.record_error(ErrorCode::InvalidResponse);
+            return;
+        };
+        let Some(choice_value) = choices.first() else {
+            return;
+        };
+        let Some(choice) = choice_value.as_object() else {
+            self.state.record_error(ErrorCode::InvalidResponse);
+            return;
+        };
+        if let Some(delta_value) = choice.get("delta") {
+            if !delta_value.is_null() {
+                let Some(delta) = delta_value.as_object() else {
+                    self.state.record_error(ErrorCode::InvalidResponse);
+                    return;
+                };
+                if let Some(refusal_value) = delta.get("refusal") {
+                    if !refusal_value.is_null() {
+                        match refusal_value.as_str() {
+                            Some("") => {}
+                            Some(_) => self.state.filtered = true,
+                            None => {
+                                self.state.record_error(ErrorCode::InvalidResponse);
+                                return;
+                            }
+                        }
+                    }
+                }
+                if let Some(content_value) = delta.get("content") {
+                    if !content_value.is_null() {
+                        let Some(text) = content_value.as_str() else {
+                            self.state.record_error(ErrorCode::InvalidResponse);
+                            return;
+                        };
+                        if !text.is_empty() {
+                            self.state.append_stream_content(text);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(finish_value) = choice.get("finish_reason") {
+            if !finish_value.is_null() {
+                self.state.apply_finish(finish_value, true);
+            }
+        }
+    }
+
+    pub fn finish(self) -> Completion {
+        self.state.finalize()
+    }
+}
+
+impl Default for StreamAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 解析 HTTP 200 完整 JSON chat completion（stream:false 或 stream:true 的兼容路径）。
+/// 与 SSE 共用完成/截断/过滤/错误分类；顶层 error 不展示任何响应内容。
+pub fn parse_chat_completion(body: &str) -> Completion {
     if body.len() > MAX_RESPONSE_BODY_BYTES {
-        return Err(ErrorCode::TooLarge);
+        return Completion::failure(ErrorCode::TooLarge);
     }
-    let value: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| ErrorCode::InvalidResponse)?;
-    let content = value
-        .get("choices")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|choices| choices.first())
-        .and_then(|choice| choice.get("message"))
-        .and_then(|message| message.get("content"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or(ErrorCode::InvalidResponse)?;
-    if content.trim().is_empty() {
-        return Err(ErrorCode::InvalidResponse);
+    let value: serde_json::Value = match serde_json::from_str(body) {
+        Ok(value) => value,
+        Err(_) => return Completion::failure(ErrorCode::InvalidResponse),
+    };
+    let Some(object) = value.as_object() else {
+        return Completion::failure(ErrorCode::InvalidResponse);
+    };
+    let mut state = CompletionState::new();
+    state.done = true;
+    if object.get("error").is_some_and(|error| !error.is_null()) {
+        // 顶层 error 优先，且不读取/保留任何 choices 内容作为残文。
+        state.record_error(ErrorCode::Server);
+        return state.finalize();
     }
-    Ok(content.to_string())
+    let Some(choices) = object.get("choices").and_then(serde_json::Value::as_array) else {
+        return Completion::failure(ErrorCode::InvalidResponse);
+    };
+    let Some(choice) = choices.first().and_then(serde_json::Value::as_object) else {
+        return Completion::failure(ErrorCode::InvalidResponse);
+    };
+    let Some(message) = choice.get("message").and_then(serde_json::Value::as_object) else {
+        return Completion::failure(ErrorCode::InvalidResponse);
+    };
+    if let Some(refusal_value) = message.get("refusal") {
+        if !refusal_value.is_null() {
+            match refusal_value.as_str() {
+                Some("") => {}
+                Some(_) => state.filtered = true,
+                None => state.record_error(ErrorCode::InvalidResponse),
+            }
+        }
+    }
+    if let Some(content_value) = message.get("content") {
+        if !content_value.is_null() {
+            match content_value.as_str() {
+                Some(text) => {
+                    if text.len() > MAX_STREAM_CONTENT_BYTES {
+                        state.record_error(ErrorCode::TooLarge);
+                    } else {
+                        state.content.push_str(text);
+                    }
+                }
+                None => state.record_error(ErrorCode::InvalidResponse),
+            }
+        }
+    }
+    if let Some(finish_value) = choice.get("finish_reason") {
+        if !finish_value.is_null() {
+            state.apply_finish(finish_value, false);
+        }
+    }
+    state.finalize()
 }
 
 fn raw_authority(raw: &str) -> &str {
@@ -694,62 +1059,69 @@ mod tests {
             base_url: "https://a.example/v1".to_string(),
             model: "m1".to_string(),
             has_key: true,
+            stream_enabled: true,
         };
 
         // 首次/缺失/不可读：密钥必填。
         for state in [SettingsState::Missing, SettingsState::Unreadable] {
             assert_eq!(
-                validate_settings(&state, "https://a.example", "m", "  "),
+                validate_settings(&state, "https://a.example", "m", "  ", None),
                 Err(SettingsError::KeyRequired)
             );
-            let validated = validate_settings(&state, "https://a.example", " m ", " sk ").unwrap();
+            let validated =
+                validate_settings(&state, "https://a.example", " m ", " sk ", None).unwrap();
             assert_eq!(validated.base_url, "https://a.example");
             assert_eq!(validated.model, "m");
             assert_eq!(validated.api_key.as_deref(), Some("sk"));
         }
 
         // 同源只改路径/模型可留空密钥；换源留空必须拒绝。
-        let same = validate_settings(&ok_saved, "https://A.example:443/v2/", "m2", "").unwrap();
+        let same =
+            validate_settings(&ok_saved, "https://A.example:443/v2/", "m2", "", None).unwrap();
         assert_eq!(same.base_url, "https://a.example/v2");
         assert_eq!(same.api_key, None);
         assert_eq!(
-            validate_settings(&ok_saved, "https://a.example:8443/v1", "m2", ""),
+            validate_settings(&ok_saved, "https://a.example:8443/v1", "m2", "", None),
             Err(SettingsError::KeyRequired)
         );
         assert_eq!(
-            validate_settings(&ok_saved, "https://b.example/v1", "m2", "  "),
+            validate_settings(&ok_saved, "https://b.example/v1", "m2", "  ", None),
             Err(SettingsError::KeyRequired)
         );
 
         // 换源或同源填写新密钥都允许并覆盖。
-        let replaced = validate_settings(&ok_saved, "https://b.example/v1", "m2", " new ").unwrap();
+        let replaced =
+            validate_settings(&ok_saved, "https://b.example/v1", "m2", " new ", None).unwrap();
         assert_eq!(replaced.api_key.as_deref(), Some("new"));
         let replaced_same =
-            validate_settings(&ok_saved, "https://a.example/v2", "m2", "new").unwrap();
+            validate_settings(&ok_saved, "https://a.example/v2", "m2", "new", Some(false)).unwrap();
         assert_eq!(replaced_same.api_key.as_deref(), Some("new"));
+        assert_eq!(replaced_same.stream_enabled, Some(false));
+        assert_eq!(same.stream_enabled, None);
 
         // 已保存但无密钥时留空仍需新密钥。
         let keyless = SettingsState::Ok {
             base_url: "https://a.example/v1".to_string(),
             model: "m1".to_string(),
             has_key: false,
+            stream_enabled: true,
         };
         assert_eq!(
-            validate_settings(&keyless, "https://a.example/v2", "m2", ""),
+            validate_settings(&keyless, "https://a.example/v2", "m2", "", None),
             Err(SettingsError::KeyRequired)
         );
 
         // 非法字段一律 invalid。
         assert_eq!(
-            validate_settings(&ok_saved, "http://a.example", "m2", "k"),
+            validate_settings(&ok_saved, "http://a.example", "m2", "k", None),
             Err(SettingsError::Invalid)
         );
         assert_eq!(
-            validate_settings(&ok_saved, "https://a.example", "", "k"),
+            validate_settings(&ok_saved, "https://a.example", "", "k", None),
             Err(SettingsError::Invalid)
         );
         assert_eq!(
-            validate_settings(&ok_saved, "https://a.example", "m2", "k\nk"),
+            validate_settings(&ok_saved, "https://a.example", "m2", "k\nk", None),
             Err(SettingsError::Invalid)
         );
     }
@@ -760,6 +1132,7 @@ mod tests {
             base_url: "https://a.example/v1".to_string(),
             model: "m".to_string(),
             api_key: None,
+            stream_enabled: None,
         };
         assert_eq!(
             save_settings_request_json(&without_key),
@@ -769,10 +1142,31 @@ mod tests {
             base_url: "https://a.example/v1".to_string(),
             model: "m".to_string(),
             api_key: Some("sk-1".to_string()),
+            stream_enabled: None,
         };
         assert_eq!(
             save_settings_request_json(&with_key),
             r#"{"baseUrl":"https://a.example/v1","model":"m","apiKey":"sk-1"}"#
+        );
+        let with_stream = ValidatedSettings {
+            base_url: "https://a.example/v1".to_string(),
+            model: "m".to_string(),
+            api_key: Some("sk-1".to_string()),
+            stream_enabled: Some(false),
+        };
+        assert_eq!(
+            save_settings_request_json(&with_stream),
+            r#"{"baseUrl":"https://a.example/v1","model":"m","apiKey":"sk-1","streamEnabled":false}"#
+        );
+        let stream_only = ValidatedSettings {
+            base_url: "https://a.example/v1".to_string(),
+            model: "m".to_string(),
+            api_key: None,
+            stream_enabled: Some(true),
+        };
+        assert_eq!(
+            save_settings_request_json(&stream_only),
+            r#"{"baseUrl":"https://a.example/v1","model":"m","streamEnabled":true}"#
         );
     }
 
@@ -786,8 +1180,22 @@ mod tests {
                 base_url: "https://a.example".to_string(),
                 model: "m".to_string(),
                 has_key: true,
+                stream_enabled: true,
             }
         );
+        assert_eq!(
+            parse_settings_summary(
+                r#"{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true,"streamEnabled":false}"#
+            ),
+            SettingsState::Ok {
+                base_url: "https://a.example".to_string(),
+                model: "m".to_string(),
+                has_key: true,
+                stream_enabled: false,
+            }
+        );
+        assert_eq!(SettingsState::Missing.stream_enabled(), true);
+        assert_eq!(SettingsState::Unreadable.stream_enabled(), true);
         assert_eq!(
             parse_settings_summary(r#"{"state":"missing"}"#),
             SettingsState::Missing
@@ -802,6 +1210,8 @@ mod tests {
             r#"{"state":"ok"}"#,
             r#"{"state":"ok","baseUrl":"https://a.example","model":"m"}"#,
             r#"{"state":"ok","baseUrl":1,"model":"m","hasKey":true}"#,
+            r#"{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true,"streamEnabled":"yes"}"#,
+            r#"{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true,"streamEnabled":1}"#,
             r#"{"state":"weird"}"#,
             "[]",
         ] {
@@ -825,6 +1235,19 @@ mod tests {
                 base_url: "https://a.example".to_string(),
                 model: "m".to_string(),
                 has_key: true,
+                stream_enabled: true,
+            }
+        );
+        assert_eq!(
+            parse_save_settings_response(
+                r#"{"ok":true,"summary":{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true,"streamEnabled":false}}"#
+            )
+            .unwrap(),
+            SettingsState::Ok {
+                base_url: "https://a.example".to_string(),
+                model: "m".to_string(),
+                has_key: true,
+                stream_enabled: false,
             }
         );
         assert_eq!(
@@ -857,7 +1280,7 @@ mod tests {
     }
 
     #[test]
-    fn request_body_has_only_model_messages_and_stream_false() {
+    fn request_body_has_only_model_messages_and_stream() {
         let context = vec![
             ContextMessage {
                 role: Role::User,
@@ -872,7 +1295,7 @@ mod tests {
                 content: "again".to_string(),
             },
         ];
-        let body = build_request_body("m", &context).unwrap();
+        let body = build_request_body("m", &context, false).unwrap();
         assert_eq!(
             body,
             r#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"again"}],"stream":false}"#
@@ -887,6 +1310,17 @@ mod tests {
         for message in object.get("messages").unwrap().as_array().unwrap() {
             assert_eq!(message.as_object().unwrap().len(), 2);
         }
+        let streaming = build_request_body("m", &context, true).unwrap();
+        assert_eq!(
+            streaming,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"again"}],"stream":true}"#
+        );
+        let value: serde_json::Value = serde_json::from_str(&streaming).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(object.len(), 3);
+        assert_eq!(object.get("stream"), Some(&serde_json::Value::Bool(true)));
+        assert!(!object.contains_key("reasoning_effort"));
+        assert!(!object.contains_key("system"));
     }
 
     #[test]
@@ -898,6 +1332,7 @@ mod tests {
                 role: Role::User,
                 content: tricky.clone(),
             }],
+            true,
         )
         .unwrap();
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -912,7 +1347,8 @@ mod tests {
             &[ContextMessage {
                 role: Role::User,
                 content: fits
-            }]
+            }],
+            false
         )
         .is_ok());
         let too_big = "x".repeat(66_000);
@@ -922,48 +1358,528 @@ mod tests {
                 &[ContextMessage {
                     role: Role::User,
                     content: too_big
-                }]
+                }],
+                false
             ),
             Err(ErrorCode::TooLarge)
         );
     }
 
-    #[test]
-    fn response_parsing_extracts_first_choice_content_only() {
-        let body = r#"{"id":"x","choices":[{"message":{"role":"assistant","content":"  hello  "},"finish_reason":"stop"},{"message":{"content":"second"}}],"usage":{}}"#;
-        assert_eq!(parse_chat_response(body), Ok("  hello  ".to_string()));
+    fn json_response(content: &str, finish: Option<&str>) -> String {
+        let finish = finish
+            .map(|value| format!(r#","finish_reason":"{value}""#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"choices":[{{"message":{{"role":"assistant","content":"{content}"}}{finish}}}]}}"#
+        )
+    }
 
-        for bad in [
-            "",
-            "not json",
-            "{}",
-            r#"{"choices":[]}"#,
-            r#"{"choices":[{"message":{"content":""}}]}"#,
-            r#"{"choices":[{"message":{"content":"   "}}]}"#,
-            r#"{"choices":[{"message":{"content":123}}]}"#,
-            r#"{"choices":[{"message":{"content":["a"]}}]}"#,
-            r#"{"choices":[{"text":"old"}]}"#,
-            r#"{"choices":[{"message":{"content":null}}]}"#,
-            r#"{"choices":{"message":{"content":"x"}}}"#,
+    fn sse(events: &[&str]) -> Completion {
+        let mut accumulator = StreamAccumulator::new();
+        for event in events {
+            accumulator.on_data(event);
+        }
+        accumulator.finish()
+    }
+
+    fn failure(result: Result<String, ErrorCode>, partial: Option<&str>) -> Completion {
+        Completion {
+            result,
+            partial: partial.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn complete_json_uses_the_same_completion_classification() {
+        let ok = parse_chat_completion(
+            r#"{"id":"x","choices":[{"message":{"role":"assistant","content":"  hello  "},"finish_reason":"stop"},{"message":{"content":"second"}}],"usage":{}}"#,
+        );
+        assert_eq!(
+            ok,
+            Completion {
+                result: Ok("  hello  ".to_string()),
+                partial: None,
+            }
+        );
+        assert_eq!(
+            parse_chat_completion(&json_response("plain", None)),
+            Completion {
+                result: Ok("plain".to_string()),
+                partial: None,
+            }
+        );
+        assert_eq!(
+            parse_chat_completion(&json_response("plain", Some("stop"))),
+            Completion {
+                result: Ok("plain".to_string()),
+                partial: None,
+            }
+        );
+        assert_eq!(
+            parse_chat_completion(
+                r#"{"choices":[{"message":{"content":"plain"},"finish_reason":null}]}"#
+            ),
+            Completion {
+                result: Ok("plain".to_string()),
+                partial: None,
+            }
+        );
+        assert_eq!(
+            parse_chat_completion(
+                r#"{"choices":[{"message":{"content":"plain","refusal":""},"finish_reason":"stop"}]}"#
+            ),
+            Completion {
+                result: Ok("plain".to_string()),
+                partial: None,
+            }
+        );
+        assert_eq!(
+            parse_chat_completion(
+                r#"{"choices":[{"message":{"content":"visible","reasoning_content":"secret"},"finish_reason":"stop"}]}"#
+            ),
+            Completion {
+                result: Ok("visible".to_string()),
+                partial: None,
+            }
+        );
+        // 官方 schema 中 content 可为 null；空内容按 invalid_response，不展示 reasoning。
+        assert_eq!(
+            parse_chat_completion(
+                r#"{"choices":[{"message":{"content":null,"reasoning_content":"secret"},"finish_reason":"stop"}]}"#
+            ),
+            failure(Err(ErrorCode::InvalidResponse), None)
+        );
+    }
+
+    #[test]
+    fn complete_json_classifies_truncation_filtering_and_failures() {
+        assert_eq!(
+            parse_chat_completion(&json_response("partial", Some("length"))),
+            failure(Err(ErrorCode::Truncated), Some("partial"))
+        );
+        assert_eq!(
+            parse_chat_completion(&json_response("hidden", Some("content_filter"))),
+            failure(Err(ErrorCode::Filtered), None)
+        );
+        assert_eq!(
+            parse_chat_completion(
+                r#"{"choices":[{"message":{"content":"hidden","refusal":"nope"},"finish_reason":"stop"}]}"#
+            ),
+            failure(Err(ErrorCode::Filtered), None)
+        );
+        assert_eq!(
+            parse_chat_completion(&json_response("partial", Some("tool_calls"))),
+            failure(Err(ErrorCode::InvalidResponse), Some("partial"))
+        );
+        assert_eq!(
+            parse_chat_completion(&json_response("partial", Some("unknown_reason"))),
+            failure(Err(ErrorCode::InvalidResponse), Some("partial"))
+        );
+        assert_eq!(
+            parse_chat_completion(&json_response(
+                "partial",
+                Some("insufficient_system_resource")
+            )),
+            failure(Err(ErrorCode::Server), Some("partial"))
+        );
+        assert_eq!(
+            parse_chat_completion(&json_response("partial", Some("aborted"))),
+            failure(Err(ErrorCode::Server), Some("partial"))
+        );
+        assert_eq!(
+            parse_chat_completion(
+                r#"{"error":{"message":"secret"},"choices":[{"message":{"content":"hidden"},"finish_reason":"stop"}]}"#
+            ),
+            failure(Err(ErrorCode::Server), None)
+        );
+    }
+
+    #[test]
+    fn complete_json_rejects_malformed_or_empty_responses() {
+        for (bad, partial) in [
+            ("", None),
+            ("not json", None),
+            ("{}", None),
+            (r#"{"choices":[]}"#, None),
+            (r#"{"choices":[{"message":{"content":""}}]}"#, None),
+            (r#"{"choices":[{"message":{"content":"   "}}]}"#, None),
+            (r#"{"choices":[{"message":{"content":123}}]}"#, None),
+            (r#"{"choices":[{"message":{"content":["a"]}}]}"#, None),
+            (r#"{"choices":[{"text":"old"}]}"#, None),
+            (r#"{"choices":[{"message":{"content":null}}]}"#, None),
+            (r#"{"choices":[{"message":{}}]}"#, None),
+            (
+                r#"{"choices":[{"message":{"content":"ok","refusal":123}}]}"#,
+                Some("ok"),
+            ),
+            (
+                r#"{"choices":[{"message":{"content":"ok"},"finish_reason":123}]}"#,
+                Some("ok"),
+            ),
+            (r#"{"choices":{"message":{"content":"x"}}}"#, None),
         ] {
             assert_eq!(
-                parse_chat_response(bad),
-                Err(ErrorCode::InvalidResponse),
+                parse_chat_completion(bad),
+                failure(Err(ErrorCode::InvalidResponse), partial),
                 "{bad}"
             );
         }
 
-        let huge = "x".repeat(MAX_RESPONSE_BODY_BYTES + 1);
-        assert_eq!(parse_chat_response(&huge), Err(ErrorCode::TooLarge));
+        let mut huge = "x".repeat(MAX_RESPONSE_BODY_BYTES + 1);
+        assert_eq!(
+            parse_chat_completion(&huge),
+            failure(Err(ErrorCode::TooLarge), None)
+        );
+        huge.truncate(MAX_RESPONSE_BODY_BYTES);
+        assert_eq!(
+            parse_chat_completion(&huge),
+            failure(Err(ErrorCode::InvalidResponse), None)
+        );
     }
 
     #[test]
-    fn transport_result_parsing_maps_errors_and_never_keeps_raw_error_text() {
+    fn complete_json_accepts_only_the_response_body_limit() {
+        let overhead = json_response("", Some("stop")).len();
+        let fill = MAX_RESPONSE_BODY_BYTES - overhead;
+        let body = json_response(&"x".repeat(fill), Some("stop"));
+        assert_eq!(body.len(), MAX_RESPONSE_BODY_BYTES);
+        let completion = parse_chat_completion(&body);
+        assert_eq!(completion.result.map(|text| text.len()), Ok(fill));
+
+        let over = json_response(&"x".repeat(fill + 1), Some("stop"));
+        assert_eq!(over.len(), MAX_RESPONSE_BODY_BYTES + 1);
         assert_eq!(
-            parse_transport_result(r#"{"ok":true,"body":"{\"choices\":[]}"}"#),
-            Ok("{\"choices\":[]}".to_string())
+            parse_chat_completion(&over),
+            failure(Err(ErrorCode::TooLarge), None)
+        );
+    }
+
+    #[test]
+    fn stream_accumulator_concatenates_content_and_ignores_metadata() {
+        let mut accumulator = StreamAccumulator::new();
+        assert!(!accumulator.saw_data());
+        assert_eq!(accumulator.partial(), None);
+        accumulator.on_data(
+            r#"{"choices":[{"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#,
+        );
+        assert!(accumulator.saw_data());
+        assert_eq!(accumulator.partial(), None);
+        accumulator.on_data(
+            r#"{"choices":[{"delta":{"role":"assistant","content":null,"reasoning_content":"hidden thinking"}}]}"#,
+        );
+        accumulator.on_data("");
+        accumulator.on_data("   ");
+        assert_eq!(accumulator.partial(), None);
+        accumulator.on_data(r#"{"choices":[{"delta":{"reasoning_content":"hidden thinking"}}]}"#);
+        accumulator.on_data(r#"{"choices":[{"delta":{"content":"Hel"}}],"usage":null}"#);
+        assert_eq!(accumulator.partial(), Some("Hel"));
+        accumulator.on_data(
+            r#"{"choices":[{"delta":{"content":"lo","unknown":"ignored"}}],"usage":{"total_tokens":3}}"#,
+        );
+        assert_eq!(accumulator.partial(), Some("Hello"));
+        accumulator.on_data(r#"{"choices":[]}"#);
+        accumulator.on_data(r#"{"id":"x","choices":null}"#);
+        accumulator.on_data(r#"{"unexpected":true}"#);
+        accumulator.on_data(r#"{"choices":[{"delta":{"content":"!"}}]}"#);
+        accumulator.on_data(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#);
+        assert_eq!(accumulator.error(), None);
+        assert!(!accumulator.filtered());
+        accumulator.on_data("[DONE]");
+        assert_eq!(
+            accumulator.finish(),
+            Completion {
+                result: Ok("Hello!".to_string()),
+                partial: None,
+            }
+        );
+    }
+
+    #[test]
+    fn stream_accumulator_requires_done_or_finish_and_non_empty_content() {
+        assert_eq!(
+            sse(&[r#"{"choices":[{"delta":{"content":"partial"}}]}"#]),
+            failure(Err(ErrorCode::Network), Some("partial"))
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"done by finish"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ]),
+            Completion {
+                result: Ok("done by finish".to_string()),
+                partial: None,
+            }
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"done by marker"}}]}"#,
+                "[DONE]",
+            ]),
+            Completion {
+                result: Ok("done by marker".to_string()),
+                partial: None,
+            }
+        );
+        assert_eq!(
+            sse(&["[DONE]"]),
+            failure(Err(ErrorCode::InvalidResponse), None)
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"role":"assistant"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ]),
+            failure(Err(ErrorCode::InvalidResponse), None)
+        );
+        assert_eq!(
+            sse(&[r#"{"choices":[{"delta":{"content":"   "}}]}"#, "[DONE]",]),
+            failure(Err(ErrorCode::InvalidResponse), None)
+        );
+    }
+
+    #[test]
+    fn stream_accumulator_classifies_length_filtering_and_finish_reasons() {
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"cut"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+                "[DONE]",
+            ]),
+            failure(Err(ErrorCode::Truncated), Some("cut"))
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+                "[DONE]",
+            ]),
+            failure(Err(ErrorCode::Truncated), None)
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"hidden"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"content_filter"}]}"#,
+                "[DONE]",
+            ]),
+            failure(Err(ErrorCode::Filtered), None)
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"hidden","refusal":"blocked"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                "[DONE]",
+            ]),
+            failure(Err(ErrorCode::Filtered), None)
+        );
+        assert_eq!(
+            sse(&[r#"{"choices":[{"delta":{"refusal":"blocked"}}]}"#, "[DONE]",]),
+            failure(Err(ErrorCode::Filtered), None)
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"partial"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ]),
+            failure(Err(ErrorCode::InvalidResponse), Some("partial"))
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"partial"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"something_new"}]}"#,
+            ]),
+            failure(Err(ErrorCode::InvalidResponse), Some("partial"))
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"partial"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"insufficient_system_resource"}]}"#,
+            ]),
+            failure(Err(ErrorCode::Server), Some("partial"))
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"partial"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"aborted"}]}"#,
+            ]),
+            failure(Err(ErrorCode::Server), Some("partial"))
+        );
+    }
+
+    #[test]
+    fn stream_accumulator_errors_take_priority_and_done_never_overrides_them() {
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"kept"}}]}"#,
+                r#"{"error":{"message":"secret provider detail"}}"#,
+                "[DONE]",
+            ]),
+            failure(Err(ErrorCode::Server), Some("kept"))
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"error":{"message":"secret provider detail"}}"#,
+                r#"{"choices":[{"delta":{"content":"late"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                "[DONE]",
+            ]),
+            failure(Err(ErrorCode::Server), None)
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"kept"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                r#"{"error":{"message":"after finish"}}"#,
+            ]),
+            failure(Err(ErrorCode::Server), Some("kept"))
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"kept"}}]}"#,
+                "{not json",
+                "[DONE]",
+            ]),
+            failure(Err(ErrorCode::InvalidResponse), Some("kept"))
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"kept"}}]}"#,
+                r#"{"choices":[{"delta":{"content":123}}]}"#,
+                "[DONE]",
+            ]),
+            failure(Err(ErrorCode::InvalidResponse), Some("kept"))
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"kept"}}]}"#,
+                r#"{"choices":[{"delta":{"content":["bad"]}}]}"#,
+                "[DONE]",
+            ]),
+            failure(Err(ErrorCode::InvalidResponse), Some("kept"))
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"kept"}}]}"#,
+                r#"{"choices":{"delta":{"content":"bad"}}}"#,
+            ]),
+            failure(Err(ErrorCode::InvalidResponse), Some("kept"))
+        );
+        assert_eq!(
+            sse(&[r#"{"choices":[123]}"#]),
+            failure(Err(ErrorCode::InvalidResponse), None)
+        );
+        assert_eq!(
+            sse(&[r#"{"choices":[{"delta":"bad"}]}"#]),
+            failure(Err(ErrorCode::InvalidResponse), None)
+        );
+    }
+
+    #[test]
+    fn stream_accumulator_rejects_protocol_violations_after_finish() {
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"kept"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                r#"{"choices":[{"delta":{"content":"late"}}]}"#,
+            ]),
+            failure(Err(ErrorCode::InvalidResponse), Some("kept"))
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"kept"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ]),
+            failure(Err(ErrorCode::InvalidResponse), Some("kept"))
+        );
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"kept"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ]),
+            failure(Err(ErrorCode::InvalidResponse), Some("kept"))
+        );
+        // [DONE] 后按契约不再读取；即使收到更多负载也不改变已完成的成功结果。
+        assert_eq!(
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"kept"}}]}"#,
+                "[DONE]",
+                r#"{"error":{"message":"after done"}}"#,
+                r#"{"choices":[{"delta":{"content":"late"}}]}"#,
+            ]),
+            Completion {
+                result: Ok("kept".to_string()),
+                partial: None,
+            }
+        );
+    }
+
+    #[test]
+    fn stream_accumulator_enforces_final_content_byte_limit_and_keeps_partial() {
+        let chunk = "a".repeat(60_000);
+        let rest = "a".repeat(MAX_STREAM_CONTENT_BYTES - chunk.len() * 4);
+        let mut accumulator = StreamAccumulator::new();
+        for text in [&chunk, &chunk, &chunk, &chunk, &rest] {
+            accumulator.on_data(&format!(
+                r#"{{"choices":[{{"delta":{{"content":"{text}"}}}}]}}"#
+            ));
+        }
+        accumulator.on_data(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#);
+        accumulator.on_data("[DONE]");
+        let completion = accumulator.finish();
+        assert_eq!(
+            completion.result.map(|text| text.len()),
+            Ok(MAX_STREAM_CONTENT_BYTES)
+        );
+
+        let overflow = "b".repeat(MAX_STREAM_CONTENT_BYTES - chunk.len() * 4 + 1);
+        let mut accumulator = StreamAccumulator::new();
+        for text in [&chunk, &chunk, &chunk, &chunk] {
+            accumulator.on_data(&format!(
+                r#"{{"choices":[{{"delta":{{"content":"{text}"}}}}]}}"#
+            ));
+        }
+        accumulator.on_data(&format!(
+            r#"{{"choices":[{{"delta":{{"content":"{overflow}"}}}}]}}"#
+        ));
+        accumulator.on_data(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#);
+        accumulator.on_data("[DONE]");
+        let completion = accumulator.finish();
+        assert_eq!(completion.result, Err(ErrorCode::TooLarge));
+        assert_eq!(
+            completion.partial.as_deref().map(str::len),
+            Some(chunk.len() * 4)
+        );
+
+        let single = "a".repeat(MAX_STREAM_CONTENT_BYTES + 1);
+        let completion = sse(&[
+            &format!(r#"{{"choices":[{{"delta":{{"content":"{single}"}}}}]}}"#),
+            "[DONE]",
+        ]);
+        assert_eq!(completion.result, Err(ErrorCode::TooLarge));
+        assert_eq!(completion.partial, None);
+    }
+
+    #[test]
+    fn transport_terminal_parsing_maps_bodies_stream_ends_and_errors() {
+        assert_eq!(
+            parse_transport_terminal(r#"{"ok":true,"body":"{\"choices\":[]}"}"#),
+            Ok(TransportTerminal::Body("{\"choices\":[]}".to_string()))
+        );
+        assert_eq!(
+            parse_transport_terminal(r#"{"ok":true}"#),
+            Ok(TransportTerminal::StreamEnd)
+        );
+        assert_eq!(
+            parse_transport_terminal(r#"{"ok":true,"body":null}"#),
+            Ok(TransportTerminal::StreamEnd)
+        );
+        assert_eq!(
+            parse_transport_terminal(r#"{"ok":true,"body":""}"#),
+            Ok(TransportTerminal::Body(String::new()))
         );
         let codes = [
+            "not_configured",
+            "config",
             "network",
             "timeout",
             "auth",
@@ -974,14 +1890,19 @@ mod tests {
             "redirect",
             "too_large",
             "invalid_response",
-            "config",
-            "busy",
+            "truncated",
+            "filtered",
+            "storage",
+            "interrupted",
             "internal",
+            "busy",
         ];
         for wire in codes {
             assert_eq!(
-                parse_transport_result(&format!(r#"{{"ok":false,"error":"{wire}"}}"#)),
-                Err(ErrorCode::from_wire(wire).unwrap()),
+                parse_transport_terminal(&format!(r#"{{"ok":false,"error":"{wire}"}}"#)),
+                Ok(TransportTerminal::Error(
+                    ErrorCode::from_wire(wire).unwrap()
+                )),
                 "{wire}"
             );
         }
@@ -989,17 +1910,27 @@ mod tests {
             "",
             "not json",
             "[]",
-            r#"{"ok":true}"#,
             r#"{"ok":true,"body":123}"#,
+            r#"{"ok":"yes","body":"x"}"#,
+            r#"{"body":"x"}"#,
+            r#"{"ok":true,"body":false}"#,
+        ] {
+            assert_eq!(
+                parse_transport_terminal(bad),
+                Err(ErrorCode::Internal),
+                "{bad}"
+            );
+        }
+        for unknown in [
             r#"{"ok":false}"#,
             r#"{"ok":false,"error":"unknown"}"#,
-            r#"{"ok":"yes","body":"x"}"#,
+            r#"{"ok":false,"error":123}"#,
             r#"{"ok":false,"error":"internal","body":"secret"}"#,
         ] {
             assert_eq!(
-                parse_transport_result(bad),
-                Err(ErrorCode::Internal),
-                "{bad}"
+                parse_transport_terminal(unknown),
+                Ok(TransportTerminal::Error(ErrorCode::Internal)),
+                "{unknown}"
             );
         }
     }
