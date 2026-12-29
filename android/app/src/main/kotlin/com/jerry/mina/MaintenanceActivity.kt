@@ -88,7 +88,6 @@ class MaintenanceActivity : Activity() {
         content.addView(versionView)
 
         statusView = TextView(this).apply {
-            contentDescription = getString(R.string.update_status_description)
             styleText(this, R.style.MinaTextBody, 26f / 16f)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             setPadding(0, dp(8), 0, 0)
