@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="930" viewBox="0 0 800 930" font-family="'Noto Sans CJK SC', 'Noto Sans SC', sans-serif">
+  <defs>
+    <filter id="phone-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#3E352D" flood-opacity="0.10"/>
+    </filter>
+    <g id="status-bar">
+      <text x="16" y="16" font-size="11" font-weight="500" fill="#6E6257">9:41</text>
+      <rect x="310" y="9" width="3" height="6" rx="1" fill="#6E6257"/>
+      <rect x="315" y="7" width="3" height="8" rx="1" fill="#6E6257"/>
+      <rect x="320" y="5" width="3" height="10" rx="1" fill="#6E6257"/>
+      <rect x="331" y="5" width="19" height="11" rx="3" fill="none" stroke="#6E6257" stroke-width="1.2"/>
+      <rect x="333" y="7" width="13" height="7" rx="1.5" fill="#6E6257"/>
+      <rect x="351" y="8.5" width="2" height="4" rx="1" fill="#6E6257"/>
+    </g>
+    <g id="back-icon">
+      <path d="M30 43 L20 52 L30 61" fill="none" stroke="#3E352D" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <g id="nav-pill">
+      <rect x="126" y="766" width="108" height="4" rx="2" fill="#CDBFB0"/>
+    </g>
+  </defs>
+
+  <rect width="800" height="930" fill="#E7DFD3"/>
+  <text x="32" y="44" font-size="18" font-weight="600" fill="#3E352D">设置与更新诊断 · 同一套 token，两种页面承载</text>
+  <text x="768" y="44" font-size="13" fill="#6E6257" text-anchor="end">版本、更新状态与导出提示为示意数据</text>
+
+  <!-- Settings -->
+  <g transform="translate(32 64)">
+    <rect width="360" height="780" rx="24" fill="#FAF8EF" filter="url(#phone-shadow)"/>
+    <use href="#status-bar"/>
+    <use href="#back-icon"/>
+    <text x="68" y="60" font-size="20" font-weight="600" fill="#3E352D">设置</text>
+
+    <text x="16" y="120" font-size="14" font-weight="600" fill="#3E352D">基础地址</text>
+    <rect x="16" y="130" width="328" height="50" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+    <text x="30" y="161" font-size="16" fill="#3E352D">https://api.deepseek.com</text>
+    <text x="16" y="200" font-size="13" fill="#6E6257">应用会追加 /chat/completions，只支持 HTTPS</text>
+
+    <text x="16" y="236" font-size="14" font-weight="600" fill="#3E352D">模型名</text>
+    <rect x="16" y="246" width="328" height="50" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+    <text x="30" y="277" font-size="16" fill="#3E352D">deepseek-flash</text>
+
+    <text x="16" y="332" font-size="14" font-weight="600" fill="#3E352D">API Key</text>
+    <rect x="84" y="314" width="56" height="24" rx="12" fill="#EFE3D6"/>
+    <text x="112" y="330" font-size="12" font-weight="500" fill="#3D2E22" text-anchor="middle">已保存</text>
+    <rect x="16" y="342" width="328" height="50" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+    <text x="30" y="373" font-size="16" fill="#6E6257">已保存，留空则保持不变</text>
+
+    <rect x="16" y="424" width="328" height="52" rx="14" fill="#6B513C"/>
+    <text x="180" y="456" font-size="16" font-weight="600" fill="#FFF9F2" text-anchor="middle">保存</text>
+
+    <use href="#nav-pill"/>
+  </g>
+  <text x="212" y="876" font-size="15" font-weight="600" fill="#3E352D" text-anchor="middle">设置 · WebView 页面</text>
+  <text x="212" y="898" font-size="13" fill="#6E6257" text-anchor="middle">顶栏返回 + 统一字段与保存按钮</text>
+
+  <!-- Maintenance -->
+  <g transform="translate(408 64)">
+    <rect width="360" height="780" rx="24" fill="#FAF8EF" filter="url(#phone-shadow)"/>
+    <use href="#status-bar"/>
+    <use href="#back-icon"/>
+    <text x="68" y="60" font-size="20" font-weight="600" fill="#3E352D">更新与诊断</text>
+
+    <text x="16" y="116" font-size="13" fill="#6E6257">mina 0.1.4 · 版本号 104</text>
+    <text x="16" y="152" font-size="16" fill="#3E352D">发现新版本 0.1.5（约 18.2 MB）</text>
+
+    <rect x="16" y="176" width="328" height="50" rx="14" fill="#6B513C"/>
+    <text x="180" y="207" font-size="16" font-weight="600" fill="#FFF9F2" text-anchor="middle">下载</text>
+    <rect x="16" y="238" width="328" height="50" rx="14" fill="none" stroke="#9E8A77" stroke-width="1"/>
+    <text x="180" y="269" font-size="16" font-weight="600" fill="#6B513C" text-anchor="middle">检查更新</text>
+
+    <text x="16" y="330" font-size="17" font-weight="600" fill="#3E352D">运行日志</text>
+    <text x="16" y="358" font-size="14" fill="#6E6257">最近的运行事件只保存在本机。</text>
+    <text x="16" y="382" font-size="14" fill="#6E6257">可导出 JSON 文件后手动传递。</text>
+    <rect x="16" y="404" width="328" height="50" rx="14" fill="none" stroke="#9E8A77" stroke-width="1"/>
+    <text x="180" y="435" font-size="16" font-weight="600" fill="#6B513C" text-anchor="middle">导出诊断记录</text>
+
+    <rect x="16" y="472" width="328" height="44" rx="12" fill="#E7F0E5"/>
+    <text x="30" y="500" font-size="14" fill="#3F6B4A">诊断记录已导出</text>
+
+    <text x="180" y="570" font-size="16" font-weight="600" fill="#6B513C" text-anchor="middle">返回对话</text>
+
+    <use href="#nav-pill"/>
+  </g>
+  <text x="588" y="876" font-size="15" font-weight="600" fill="#3E352D" text-anchor="middle">更新与诊断 · 原生页面</text>
+  <text x="588" y="898" font-size="13" fill="#6E6257" text-anchor="middle">保留原生逻辑与系统界面，统一样式和页面内反馈</text>
+</svg>
