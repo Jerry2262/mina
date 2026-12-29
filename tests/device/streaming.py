@@ -282,7 +282,8 @@ class StreamingRun:
 
     def configure(self):
         session = self.session
-        ui.open_settings(session)
+        ui.wait_unconfigured(session)
+        ui.open_settings_from_guide(session)
         ui.set_settings_field(session, 'base', self.base)
         ui.set_settings_field(session, 'model', self.model)
         ui.paste_settings_key_from_system_clipboard(session, self.key)
