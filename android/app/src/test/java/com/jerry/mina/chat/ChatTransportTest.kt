@@ -841,6 +841,50 @@ class ChatTransportTest {
         assertOkWithoutBody(recorder.awaitOne().json)
         assertEquals(listOf("1234567890"), recorder.dataAll().map { it.data })
     }
+
+    @Test
+    fun recognizesDoneWithTrailingSpacesAndStopsBeforeFurtherRead() {
+        assertDoneWithTrailingWhitespace("[DONE]  ")
+    }
+
+    @Test
+    fun recognizesDoneWithTrailingTabAndStopsBeforeFurtherRead() {
+        assertDoneWithTrailingWhitespace("[DONE]\t")
+    }
+
+    private fun assertDoneWithTrailingWhitespace(payload: String) {
+        val frame = "data: $payload\n\n".toByteArray()
+        val connection = FakeConnection(
+            URL(endpoint),
+            body = frame,
+            contentType = "text/event-stream",
+            failAfterBytes = frame.size,
+        )
+        val t = newTransport(opener = { connection })
+        val recorder = Recorder()
+        t.send(1, endpoint, "{\"stream\":true}", recorder::onStreamData, recorder::callback)
+
+        val terminal = recorder.awaitOne()
+        assertOkWithoutBody(terminal.json)
+        assertEquals(listOf(payload), recorder.dataAll().map { it.data })
+        assertEquals(frame.size, connection.bytesRead.get())
+        assertEquals("result:1", recorder.order().last())
+    }
+
+    @Test
+    fun sseContentContainingDonePrefixButNotDoneIsNotTerminal() {
+        val connection = FakeConnection(
+            URL(endpoint),
+            body = "data: [DONE]x\n\ndata: after\n\n".toByteArray(),
+            contentType = "text/event-stream",
+        )
+        val t = newTransport(opener = { connection })
+        val recorder = Recorder()
+        t.send(1, endpoint, "{\"stream\":true}", recorder::onStreamData, recorder::callback)
+
+        assertOkWithoutBody(recorder.awaitOne().json)
+        assertEquals(listOf("[DONE]x", "after"), recorder.dataAll().map { it.data })
+    }
 }
 
 private data class Callback(val id: Long, val json: String, val thread: String)
@@ -895,6 +939,7 @@ private class FakeConnection(
     private val contentType: String? = null,
     private val responseDelayMs: Long = 0,
     private val inputError: Throwable? = null,
+    private val failAfterBytes: Int? = null,
 ) : HttpsURLConnection(url) {
     private val headers = mutableMapOf<String, String>()
     private val output = ByteArrayOutputStream()
@@ -1010,6 +1055,9 @@ private class FakeConnection(
             override fun read(): Int {
                 inputError?.let { throw it }
                 waitGate()
+                if (failAfterBytes != null && position >= failAfterBytes) {
+                    throw IOException("read after terminal")
+                }
                 if (position >= body.size) return -1
                 bytesRead.incrementAndGet()
                 return body[position++].toInt() and 0xFF
@@ -1019,6 +1067,9 @@ private class FakeConnection(
                 if (len == 0) return 0
                 inputError?.let { throw it }
                 waitGate()
+                if (failAfterBytes != null && position >= failAfterBytes) {
+                    throw IOException("read after terminal")
+                }
                 if (position >= body.size) return -1
                 val count = minOf(len, body.size - position)
                 System.arraycopy(body, position, b, off, count)

@@ -330,7 +330,7 @@ internal class ChatTransport(
             resetEvent()
             if (data.isEmpty()) return null
             attempt.deliverData(data)
-            return if (data == "[DONE]") successJsonWithoutBody() else null
+            return if (data.trim() == "[DONE]") successJsonWithoutBody() else null
         }
 
         fun processLine(): String? {
