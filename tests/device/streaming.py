@@ -21,6 +21,7 @@
 - timeout-idle：实际 SSE 首段后无数据 90s；timeout-total：持续有数据但总时限 300s。
 - eof-long：先用 5 轮正常流式回复建立长会话，再触发无终止 EOF，复验失败面板/重试
   自动进入视口（F1 修复回归）；短会话 eof 保留在核心场景。
+- scroll-up：流式中上滚到较早消息，后段到达/完成后不强制拉回（F1 修复的用户意图语义）。
 默认核心场景不含这些数分钟等待；连接 10s、请求体 64 KiB 与主机/JVM 边界测试复用
 #8 的 Rust/Kotlin 测试，不重复实现。所有场景断言单请求/不自动重发/不自动回退。
 """
@@ -40,8 +41,8 @@ import traceback
 import xml.etree.ElementTree as ET
 
 from fake_chat_server import FakeChatServer
-from harness import (PKG, Session, node_center, pkg_nodes, require, sha256,
-                     until)
+from harness import (PKG, Session, node_bounds, node_center, pkg_nodes, require,
+                     sha256, until)
 import chat_ui as ui
 import streaming_cases as sc
 
@@ -753,6 +754,52 @@ class StreamingRun:
         self.pass_scenario('长会话（5 轮已保存）EOF 失败：失败面板与重试自动可见/可点，'
                            '残文未保存、不自动重发；手动重试成功')
 
+    def scenario_scroll_up_not_forced(self):
+        """用户上滚后，新增流式内容/完成不得把视口强制拉回底部。"""
+        session = self.session
+        device = session.device
+        user = self.next_user('scroll-up')
+        parts = [f'{self.prefix}-scroll-{index:02d}-' + 'x' * 120
+                 for index in range(1, 25)]
+        chunks = sc.typical_sse_script(
+            self.model, tuple(parts), finish_reason='stop', include_usage=False,
+            include_role=True)
+        require(len(chunks) >= 27, '上滚场景脚本缺少 role/内容/finish/[DONE]')
+        # role + 前 10 段到达后留 8 秒给上滚操作，再发送余下 14 段与终态。
+        steps = [(0.0, chunks[0])]
+        steps.extend((0.15, chunk) for chunk in chunks[1:11])
+        steps.append((8.0, b''.join(chunks[11:])))
+        mark, record = self.send(user, stream=True, script=steps)
+        ui.wait_contains(session, parts[9], timeout=15, reason='上滚场景前 10 段未显示')
+        user_node = None
+        for _ in range(5):
+            try:
+                user_node = ui._find_chat_text(
+                    session, (user,), False, 0.8, '上滚后未见较早用户消息',
+                    require_full=True)
+                break
+            except TimeoutError:
+                device.swipe(540, 500, 540, 1700, duration=0.35)
+                time.sleep(0.4)
+        require(user_node is not None, '上滚后未定位到较早的用户消息')
+        before = node_bounds(user_node)
+        self.capture('scroll-up-before-complete')
+        # 后段内容与完成到达；用户此前已上滚，不得被强制拉回底部。
+        self.server.wait_for_request_completed(mark, timeout=30)
+        self.wait_convo(self.saved + [('user', user), ('assistant', ''.join(parts))],
+                        timeout=20)
+        after_node = ui._find_chat_text(
+            session, (user,), False, 3, '完成后较早用户消息被强制滚出视口（被拉回底部）',
+            require_full=True)
+        after = node_bounds(after_node)
+        require(after == before,
+                f'完成后视口被强制改动：较早用户消息 bounds {before} -> {after}')
+        self.capture('scroll-up-after-complete')
+        self.no_extra_request(mark + 1, '上滚流式完成')
+        self.saved.extend([('user', user), ('assistant', ''.join(parts))])
+        self.pass_scenario('流式中用户上滚：后段到达与完成后不强制拉回底部（较早消息视口位置不变），'
+                           '内容完整保存、无额外请求')
+
     def _timeout_retry(self, user, *, error_label, partial, timeout):
         session = self.session
         self.wait_turn(self.saved + [('user', user)], 'timeout',
@@ -877,6 +924,7 @@ class StreamingRun:
             'json200': self.scenario_json_200_compat,
             'strict': self.scenario_strict_400_off_retry_and_stream_false_sse,
             'eof-long': self.scenario_long_eof,
+            'scroll-up': self.scenario_scroll_up_not_forced,
             'limits': self.scenario_limits,
             'timeout-json': self.scenario_timeout_json_retry,
             'timeout-idle': self.scenario_timeout_idle_retry,
@@ -896,7 +944,8 @@ CORE_SCENARIOS = (
     'strict',
 )
 ALL_SCENARIOS = CORE_SCENARIOS + (
-    'eof-long', 'limits', 'timeout-json', 'timeout-idle', 'timeout-total',
+    'eof-long', 'scroll-up', 'limits', 'timeout-json', 'timeout-idle',
+    'timeout-total',
 )
 
 
