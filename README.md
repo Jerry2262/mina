@@ -12,4 +12,4 @@ mina 是作者个人自用、长期使用的 Android 生活伴侣 AI Agent，独
   - `device`：在专用自动化 AVD 上对 release 候选做宿主验收；
   - `chat`：构建调试包，在专用自动化 AVD 上配合本地 HTTPS 假服务做聊天验收；
   - `run`：将同一份冻结签名包装入 PC 可见窗口的人工 AVD，供人工操作。
-- 文档：[产品边界](docs/product.md) · [架构与维护边界](docs/architecture.md) · [验证与验收](docs/testing.md) · [开发约束](AGENTS.md) · [文档原则](原则.md)
+- 文档：[产品边界](docs/product.md) · [架构与维护边界](docs/architecture.md) · [设计先行规范](docs/design/README.md) · [验证与验收](docs/testing.md) · [开发约束](AGENTS.md) · [文档原则](原则.md)
