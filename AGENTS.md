@@ -12,5 +12,7 @@
 - 可维护性优先；不因演示或短期便利破坏架构边界与真实发布行为。
 - 协作按 [CONTRIBUTING.md](CONTRIBUTING.md)：Issue 先查重、一事一单并使用 [Issue 模板](.github/ISSUE_TEMPLATE/issue.md)，从最新 `main` 起独立分支或并行 worktree；提交用 Conventional Commits 并写 `Refs #N`，PR 正文写 `Closes #N`（治理或发布维护 PR 无对应 Issue 时说明原因）。
 - 测试与未覆盖、风险写 PR；需求变化写回 Issue；临时调试和未推送提交哈希不贴 Issue。合并前确认 PR CI 与独立复核；单账号不自批、不冒充独立 GitHub 审批；Squash 合并自动关单；完成与 Release 分开。
-- Agent 按实现、独立复核、集成/发布分工，只改授权范围内的文件；真实验收按 [docs/testing.md](docs/testing.md) 执行并记录，未验证事项不得写成通过；Issue、PR 与证据不得含密钥、私人对话或未脱敏数据。
+- 验证按风险与实际变化安排：开发做受影响测试，PR 以 CI 编译与独立复核为主并复用已有证据；相同源码或产物的已验证证据不因流程节点重复测试，合并只确认代码一致，仅代码变化、失败、构建环境差异或明确风险才追加针对性检查。
+- 发版前按风险做必要升级验证；发布后按 [docs/testing.md](docs/testing.md) 轻量核对，有可信工作流验签证据时无需重复下载安装或设备验收，异常再定向追加并如实记录未验证项。
+- Agent 按实现、独立复核、集成/发布分工，只改授权范围内的文件；未验证事项不得写成通过；Issue、PR 与证据不得含密钥、私人对话或未脱敏数据。
 - 未经明确授权不推送、不打 tag、不公开发布。
