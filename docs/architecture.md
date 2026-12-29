@@ -1,6 +1,6 @@
 # 架构与维护边界
 
-以下五张 4+1 视图描述首版单对话的架构；场景与开发视图已按 #13 的对话主界面设计更新，源码实现随 #13 交付 PR 完成；流式输出（#8）在其上增加流式接收与未保存临时投影，设计见 [流式输出设计](design/issue-8-streaming-output.md)，进程视图已同步流式扩展说明；思考强度（#10）作为请求级可选参数与设置字段扩展，见 [思考强度设计](design/issue-10-reasoning-effort.md)，不改变五视图的组件与数据边界。正式发布与下载以 [GitHub 最新正式 Release](https://github.com/Jerry2262/mina/releases/latest) 为准。五图以 `.drawio.png` 保存，可直接在 draw.io 中编辑，是这些视图的唯一维护源；本页只补充关键不变量。
+以下五张 4+1 视图描述首版单对话的架构；场景与开发视图已按 #13 的对话主界面设计更新，当前源码已实现该版本；流式输出（#8）在其上增加流式接收与未保存临时投影，设计见 [流式输出设计](design/issue-8-streaming-output.md)，进程视图已同步流式扩展说明；思考强度（#10）作为请求级可选参数与设置字段扩展，见 [思考强度设计](design/issue-10-reasoning-effort.md)，不改变五视图的组件与数据边界。正式发布与下载以 [GitHub 最新正式 Release](https://github.com/Jerry2262/mina/releases/latest) 为准。五图以 `.drawio.png` 保存，可直接在 draw.io 中编辑，是这些视图的唯一维护源；本页只补充关键不变量。
 
 ![场景视图：和 Mina 聊聊天](architecture/scenarios.drawio.png)
 
