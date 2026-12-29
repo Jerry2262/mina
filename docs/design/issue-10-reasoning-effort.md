@@ -1,9 +1,9 @@
 ---
 issue: 10
-status: in-review
+status: approved
 design_pr: "#17"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-29T21:03:50+08:00"
 ---
 
 # #10 思考强度设计：只对官方 deepseek-flash 的 reasoning_effort
@@ -12,7 +12,7 @@ approved_at: ""
 
 - 对应 Issue：[#10 [需求] 支持思考强度选择](https://github.com/Jerry2262/mina/issues/10)。
 - 用户确认的方向：只做官方 `https://api.deepseek.com` 的 `deepseek-flash`，直接按服务参数做；档位映射与其他范围/实现选择见 §2.3 的团队设计选择。
-- 本稿是实施前的设计，不是实现记录；最终视觉与界面文案尚待用户确认，主负责人批准后设计与视图随设计 PR 合并生效。实现与验证在批准后进行。
+- 本稿是实施前的设计，不是实现记录；用户已确认四档控件、提示文案与切换行为（完整设置页随 #11 确认），主负责人（maintainer）已批准，本 PR 合并后生效。实现与验证在合并后进行。
 - 官方事实查阅于 2026-12-29：[DeepSeek Models & Pricing](https://api-docs.deepseek.com/zh-cn/quick_start/pricing)（现行模型名 `deepseek-flash`、`Base URL = https://api.deepseek.com`、模型版本 DeepSeek-V4.1-Flash-1214、思考模式默认开启；`deepseek-v4-flash` 是仍可调用的旧名）、[Chat Completions API](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion)（`reasoning_effort` 取值 `none/low/high/max`，默认 `high`，`minimal→low`、`medium/xhigh→high`；`thinking` 对象语义）、[Thinking Mode](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)（默认思考开启、effort 默认 high）。官方文档会变化；真实服务的档位/兼容性由用户另行确认。
 
 ## 2. 目标与非目标
@@ -149,11 +149,11 @@ stateDiagram-v2
 
 ![设置页局部三态示意（非整页稿）：目标配置默认/最高与非目标配置不可用](assets/issue-10-reasoning-effort/settings-reasoning-effort.png)
 
-*可编辑源：[settings-reasoning-effort.svg](assets/issue-10-reasoning-effort/settings-reasoning-effort.svg)。本三态图是设置页局部示意，**不是用户已确认的整页稿**；用户确认仅思考强度控件图，完整设置页以 #11 组合稿为准；最终视觉与界面文案尚待用户最终确认。界面为 #13「暖纸·克制」基线上的原创示意；示例配置、已保存标记为示意数据；本图省略位于思考强度与角色设定之间的 #8 流式输出开关（样式由 #8 设计定义）；角色区域仅示意同页顺序，#11 负责其控件与文案细节。*
+*可编辑源：[settings-reasoning-effort.svg](assets/issue-10-reasoning-effort/settings-reasoning-effort.svg)。本三态图是设置页局部示意，**不是用户已确认的整页稿**；用户已确认四档控件、提示文案与切换行为（完整设置页随 #11 确认），主负责人（maintainer）已批准，本 PR 合并后生效；完整设置页以 #11 组合稿为准。界面为 #13「暖纸·克制」基线上的原创示意；示例配置、已保存标记为示意数据；本图省略位于思考强度与角色设定之间的 #8 流式输出开关（样式由 #8 设计定义）；角色区域仅示意同页顺序，#11 负责其控件与文案细节。*
 
 控件元素单独视图（供 design-lead 在 #11 最终整合设计 PR 的完整设置页组合预览中复用）：[reasoning-effort-control.png](assets/issue-10-reasoning-effort/reasoning-effort-control.png) / [可编辑 SVG](assets/issue-10-reasoning-effort/reasoning-effort-control.svg)。完整设置页真实顺序（基础地址→模型名→API Key→思考强度→流式输出→角色设定）、滚动与保存可达性由 #11 最终整合视图定义；本设计不重复定义整页规范。
 
-用户确认的展示范围：本设计仅展示思考强度控件图；完整设置页组合以 #11 组合稿为准（由 design-lead 后续同步）；#10 最终视觉与界面文案仍待用户最终确认。
+批准状态：用户已确认四档控件、提示文案与切换行为（完整设置页随 #11 确认），主负责人（maintainer）已批准，本 PR 合并后生效；本设计仅展示思考强度控件图，完整设置页组合以 #11 组合稿为准。
 
 ### 4.1 控件与布局
 
@@ -312,11 +312,11 @@ stateDiagram-v2
 
 最高档 × #8 限额协同验证（与 #8 设计/测试协同）：假服务构造最高档长 `reasoning_content`/长流，覆盖长思考达到上限并触发累计 20 MiB、65,600 事件、单帧 64 KiB、300 秒/90 秒 idle 与最终内容 256 KiB 的情形，确认 `too_large`/`timeout` 固定失败、不保存截断内容、不自动重发/降档/去参/回退/二次请求；非流式最高档同样验证 256 KiB/90 秒；改回默认/低/高或关闭流式后手动重试。128K 是可能上限、非每次请求必达；真实服务另行确认。
 
-### 7.2 设计阶段自查与开放事项
+### 7.2 设计阶段自查与批准状态
 
 - 设计文档结构按 `docs/design/README.md`；资产含可编辑 SVG 与 2x PNG；引用 #13 基线与官方来源；无真实密钥、私人对话或本机路径；示例数据为虚构。
 - 未运行产品测试/构建、未修改产品代码/测试/README/发布文件；本设计不宣称实现或真实服务已验证。
-- 开放事项：设计 PR 的独立复核（chat-review）、主负责人批准与用户最终确认（最终视觉与界面文案尚待用户确认）；共享文档已随本 PR 在 #8 合并后同步；用户已确认仅展示思考强度控件图、完整设置页以 #11 组合稿为准。
+- 批准状态：用户已确认四档控件、提示文案与切换行为（完整设置页随 #11 确认），主负责人（maintainer）已批准，本 PR 合并后生效；独立复核已通过（含增量确认）；共享文档已随本 PR 在 #8 合并后同步；完整设置页以 #11 组合稿为准。
 - 最高档 × #8 限额：lead 已决定接受 #8 现有上限并在文档/必要提示记录；保留最高档映射，不自动回退/降档/去参/重发，不新增常驻 UI 警示；128K 是可能上限、非每次请求必达；调整 #8 限额或 #10 映射不在本单范围。
 
 ## 8. 设计变更记录
@@ -331,3 +331,6 @@ stateDiagram-v2
 | 2026-12-29 | #17 | #8 共享文档合并后，以普通 merge 同步 main `0b2e272`（不 rebase/不强推）；同步 `docs/product.md`（思考强度独立增强边界）与 `docs/architecture.md`（请求级 `reasoning_effort` 与最高档限额不变量）；front matter 改 `in-review`，PR 转 Ready 交复核 | 待独立复核、主负责人批准与最终视觉用户确认；未批准 |
 | 2026-12-29 | #17 | 按 lead 复核统一可用提示为“模型默认档位为高。”，同步文案/说明/资产 SVG/PNG/README；记录用户确认仅展示思考强度控件图、完整设置页以 #11 组合稿为准；#10 最终视觉与界面文案仍待用户最终确认 | 待独立复核、主负责人批准与最终视觉用户确认；未批准 |
 | 2026-12-29 | #17 | 按 chat-review 非阻断措辞意见修正：资产 README 改为“不改 #8/#11 文档/资产；共享文档仅含 #10 必要更新”；设计文档图注与资产 README 明确 `settings-reasoning-effort` 三态图不是用户已确认整页稿（用户确认仅思考强度控件图，完整设置页以 #11 组合稿为准）；不改其他设计内容/视觉/资产/共享文档 | 复核无阻断项；待增量确认、主负责人批准与最终视觉用户确认；未批准 |
+| 2026-12-29T21:03:50+08:00 | #17 | 批准记录：用户（`user`）确认四档控件、提示文案与切换行为（完整设置页随 #11 确认）；主负责人（`maintainer`）批准；增量复核通过；本 PR 合并后生效 | `user` 已确认；`maintainer` 已批准；本 PR 合并后生效 |
+
+注：以上历史行中的待复核/未批准为各阶段当时状态；本设计现已被用户（`user`）确认、主负责人（`maintainer`）批准（见末行），本 PR 合并后生效。
