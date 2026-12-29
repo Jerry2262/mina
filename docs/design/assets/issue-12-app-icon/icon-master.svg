@@ -7,7 +7,7 @@
 
   <!-- foreground layer: transparent, ink only. Key visual stays inside the 66 x 66 safe zone. -->
   <g id="foreground" fill="none" stroke="#3E352D" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
-    <path id="m-left-arch" d="M33 72 V48 C33 28 54 28 54 48 V72"/>
-    <path id="m-right-arch" d="M54 48 C54 28 75 28 75 48 V72"/>
+    <path id="m-left-arch" d="M35 71 V48 C35 28 54 28 54 48 V71"/>
+    <path id="m-right-arch" d="M54 48 C54 28 73 28 73 48 V71"/>
   </g>
 </svg>

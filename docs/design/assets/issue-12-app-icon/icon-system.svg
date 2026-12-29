@@ -23,12 +23,12 @@
       <rect x="6" y="6" width="6" height="6" fill="#EDE4D7"/>
     </pattern>
     <g id="m-mark" fill="none" stroke="#3E352D" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M33 72 V48 C33 28 54 28 54 48 V72"/>
-      <path d="M54 48 C54 28 75 28 75 48 V72"/>
+      <path d="M35 71 V48 C35 28 54 28 54 48 V71"/>
+      <path d="M54 48 C54 28 73 28 73 48 V71"/>
     </g>
     <g id="m-mark-mono" fill="none" stroke="#000000" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M33 72 V48 C33 28 54 28 54 48 V72"/>
-      <path d="M54 48 C54 28 75 28 75 48 V72"/>
+      <path d="M35 71 V48 C35 28 54 28 54 48 V71"/>
+      <path d="M54 48 C54 28 73 28 73 48 V71"/>
     </g>
     <g id="icon-full">
       <rect width="108" height="108" fill="#FAF8EF"/>
@@ -77,8 +77,8 @@
   <text x="612" y="616" class="tiny">外圈 18dp 遮罩边距 · 虚线内 72dp 可见视口 · 66dp 安全区（按圆形校核）</text>
   <text x="1010" y="256" class="strong">原创 m</text>
   <text x="1010" y="288" class="label">两段圆拱 + 三条圆头竖笔；笔画 12dp，圆头收笔。</text>
-  <text x="1010" y="318" class="label">图形边界约 54 × 51dp，完整落在 66dp 安全区内；</text>
-  <text x="1010" y="344" class="label">视觉中心比画布中心高约 1.5dp，用于光学居中。</text>
+  <text x="1010" y="318" class="label">图形边界约 50 × 50dp，完整落在 66dp 安全区内；</text>
+  <text x="1010" y="344" class="label">视觉中心比画布中心高约 2dp，用于光学居中。</text>
   <text x="1010" y="380" class="label">全部为自绘几何路径，不描摹系统字体轮廓，</text>
   <text x="1010" y="406" class="label">不取自任何外部图标、字体或品牌资产。</text>
   <text x="1010" y="452" class="label">背景：满铺纸色，不烘焙圆角、边框或阴影。</text>
