@@ -28,7 +28,7 @@
       <rect x="126" y="766" width="108" height="4" rx="2" fill="#CDBFB0"/>
     </g>
     <g id="surface-bubble-outline">
-      <rect x="16" y="162" width="288" height="102" rx="18" fill="#FFFDF8" stroke="#E6DACB" stroke-width="1"/>
+      <rect x="16" y="162" width="288" height="102" rx="18" fill="#FFFDF8" stroke="#D9CCBC" stroke-width="1"/>
     </g>
   </defs>
 
@@ -54,7 +54,7 @@
     <rect x="184" y="278" width="160" height="50" rx="18" fill="#6B513C"/>
     <text x="200" y="309" font-size="16" fill="#FFF9F2">这样想轻松多了。</text>
 
-    <rect x="16" y="340" width="176" height="50" rx="18" fill="#FFFDF8" stroke="#E6DACB" stroke-width="1"/>
+    <rect x="16" y="340" width="176" height="50" rx="18" fill="#FFFDF8" stroke="#D9CCBC" stroke-width="1"/>
     <text x="32" y="371" font-size="16" fill="#3E352D">晚安，明天慢慢来。</text>
 
     <line x1="0" y1="650" x2="360" y2="650" stroke="#D9CCBC" stroke-width="1"/>
@@ -99,15 +99,15 @@
 
     <rect x="136" y="222" width="208" height="50" rx="18" fill="#6B513C"/>
     <text x="152" y="253" font-size="16" fill="#FFF9F2">今天有点累，想早点睡。</text>
-    <rect x="16" y="284" width="288" height="76" rx="18" fill="#FFFDF8" stroke="#E6DACB" stroke-width="1"/>
+    <rect x="16" y="284" width="288" height="76" rx="18" fill="#FFFDF8" stroke="#D9CCBC" stroke-width="1"/>
     <text x="32" y="315" font-size="16" fill="#3E352D">那就把今天收个尾吧。先喝点温水，</text>
     <text x="32" y="341" font-size="16" fill="#3E352D">剩下的留给明天。</text>
 
     <g filter="url(#menu-shadow)">
-      <rect x="128" y="88" width="216" height="112" rx="12" fill="#FFFDF8" stroke="#D9CCBC" stroke-width="1"/>
+      <rect x="136" y="88" width="208" height="112" rx="12" fill="#FFFDF8" stroke="#D9CCBC" stroke-width="1"/>
     </g>
-    <text x="152" y="126" font-size="16" fill="#3E352D">设置</text>
-    <text x="152" y="182" font-size="16" fill="#3E352D">更新与诊断</text>
+    <text x="152" y="126" font-size="16" font-weight="500" fill="#3E352D">设置</text>
+    <text x="152" y="182" font-size="16" font-weight="500" fill="#3E352D">更新与诊断</text>
 
     <line x1="0" y1="650" x2="360" y2="650" stroke="#D9CCBC" stroke-width="1"/>
     <rect x="16" y="660" width="226" height="48" rx="14" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>

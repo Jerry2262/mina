@@ -168,9 +168,9 @@
     <text x="400" y="30" font-size="12" fill="#6E6257" text-anchor="middle">32</text>
     <text x="476" y="11" font-size="12" fill="#6E6257">dp</text>
   </g>
-  <text x="860" y="654" class="note">屏幕边距 16dp（宽度 &lt; 360dp 时 12dp）；顶栏 56dp；触控目标 ≥ 48dp。</text>
+  <text x="860" y="654" class="note">屏幕边距 16dp（宽度 &lt; 360dp 时 12dp）；顶栏最小 56dp（字体放大可增高）；触控目标 ≥ 48dp。</text>
   <text x="860" y="680" class="note">正文列最大宽 520dp；用户气泡最大宽 84%，mina 气泡最大宽 92%。</text>
-  <text x="860" y="706" class="note">消息间距 12dp；气泡圆角 18dp，尾角 6dp；输入 / 菜单 12–14dp；按钮 14dp。</text>
+  <text x="860" y="706" class="note">消息间距 12dp；气泡圆角 18dp；输入 / 菜单 12–14dp；按钮 14dp。</text>
   <text x="860" y="748" class="label">圆角示意</text>
   <g transform="translate(860 760)">
     <rect width="64" height="64" rx="8" fill="#EFE3D6" stroke="#9E8A77"/>
@@ -222,7 +222,7 @@
   <text x="486" y="1338" font-size="14" fill="#3F6B4A">诊断记录已导出</text>
 
   <text x="60" y="1384" class="label">更新进度（原生）</text>
-  <rect x="60" y="1396" width="360" height="6" rx="3" fill="#E7DDD0"/>
+  <rect x="60" y="1396" width="360" height="6" rx="3" fill="#D9CCBC"/>
   <rect x="60" y="1396" width="160" height="6" rx="3" fill="#6B513C"/>
   <text x="436" y="1404" font-size="13" fill="#6E6257">contentDescription = “更新进度”；状态文字同时播报</text>
   <text x="60" y="1416" class="note">提示统一为页面内提示（非 Toast）；错误 / 警示 / 成功都要有文字说明，并作为实时区域播报。</text>

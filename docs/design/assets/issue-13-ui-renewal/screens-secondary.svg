@@ -43,7 +43,7 @@
 
     <text x="16" y="332" font-size="14" font-weight="600" fill="#3E352D">API Key</text>
     <rect x="84" y="314" width="56" height="24" rx="12" fill="#EFE3D6"/>
-    <text x="112" y="330" font-size="12" font-weight="500" fill="#3D2E22" text-anchor="middle">已保存</text>
+    <text x="112" y="331" font-size="13" font-weight="500" fill="#3D2E22" text-anchor="middle">已保存</text>
     <rect x="16" y="342" width="328" height="50" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
     <text x="30" y="373" font-size="16" fill="#6E6257">已保存，留空则保持不变</text>
 

@@ -82,7 +82,7 @@
     <use href="#more-icon"/>
     <rect x="136" y="100" width="208" height="50" rx="18" fill="#6B513C"/>
     <text x="152" y="131" font-size="16" fill="#FFF9F2">今天有点累，想早点睡。</text>
-    <rect x="16" y="162" width="288" height="76" rx="18" fill="#FFFDF8" stroke="#E6DACB"/>
+    <rect x="16" y="162" width="288" height="76" rx="18" fill="#FFFDF8" stroke="#D9CCBC"/>
     <text x="32" y="193" font-size="16" fill="#3E352D">那就把今天收个尾吧。先喝点温水，</text>
     <text x="32" y="219" font-size="16" fill="#3E352D">剩下的留给明天。</text>
     <line x1="0" y1="650" x2="360" y2="650" stroke="#D9CCBC"/>
