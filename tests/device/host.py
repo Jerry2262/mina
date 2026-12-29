@@ -1,9 +1,10 @@
 """Host acceptance: cold start, maintenance, local export, return navigation.
 
-The home page must show the chat card before the maintenance entry and must not
-contain any 2048/demo entry. The export flow writes exactly one new uniquely
-named file through the system document picker and verifies its JSON content;
-it never overwrites or deletes existing device data.
+Cold start opens the chat root directly (wordmark + More menu), with no old
+home page or demo entry. Maintenance is reached via the More menu; both its
+top/bottom "back to chat" actions and system back return to chat. The export
+flow writes exactly one new uniquely named file through the system document
+picker, shows in-page feedback (no Toast), and verifies its JSON content.
 """
 
 import json
@@ -12,7 +13,8 @@ import secrets
 import time
 import xml.etree.ElementTree as ET
 
-from harness import (PKG, assert_home_entries, node_center, require, until)
+from harness import (MAINTENANCE_LABEL, PKG, assert_chat_root, node_center,
+                     open_maintenance_from_menu, require, ui_texts, until)
 
 ALLOWED_EVENTS = frozenset({
     'start', 'maintenance_open',
@@ -130,29 +132,39 @@ def validate_export(export, version, version_code, api, since_ms):
 def run_host(session):
     device = session.device
 
-    # 冷启，返回桌面后从桌面回到首页：首页返回只切后台，进程不应退出。
+    # 冷启直达对话主界面；根页面返回只切后台，进程不应退出。
     session.launch()
     first = session.pids[-1]
-    assert_home_entries(device)
+    assert_chat_root(device)
     device.press('back')
-    until(lambda: device.app_current().get('package') != PKG, '首页返回未退出')
+    until(lambda: device.app_current().get('package') != PKG, '对话根页面返回未退出')
     session.adb('shell', 'am', 'start', '-W', '-n', f'{PKG}/.MainActivity')
-    require(device(text='mina', packageName=PKG).wait(timeout=10), '从桌面返回后未显示首页')
-    require(session.adb('shell', 'pidof', '-s', PKG) == first, '首页返回时进程意外退出')
+    assert_chat_root(device)
+    require(session.adb('shell', 'pidof', '-s', PKG) == first, '对话根页面返回时进程意外退出')
 
     # 杀进程后冷启：进程必须更换，后续导出仍需看到两段进程的本地记录。
     session.launch()
     require(session.pids[-1] != first, '强停后进程未更换')
+    assert_chat_root(device)
 
-    device(text='更新与诊断', packageName=PKG).click(timeout=6)
+    open_maintenance_from_menu(device, timeout=10)
     require(device(text='检查更新').wait(timeout=5), '缺少应用内更新入口')
     require(device(text='导出诊断记录').wait(timeout=5), '缺少诊断导出入口')
+    require(device(text='更新与诊断').wait(timeout=5), '缺少维护页标题')
+    require(device(text='返回对话').wait(timeout=5), '维护页缺少“返回对话”')
+    require(not any('返回首页' in text for text in ui_texts(device)),
+            '维护页仍出现旧“返回首页”')
 
     # 取消路径：系统选择器返回后应回到维护页。
     device(text='导出诊断记录').click(timeout=5)
     wait_picker(session)
     device.press('back')
     require(device(text='更新与诊断').wait(timeout=6), '取消导出后未回到诊断页')
+    time.sleep(0.6)
+    require(not any(text in ('诊断记录已导出', '导出失败，请重新选择保存位置')
+                    for text in ui_texts(device)),
+            '取消导出不应显示页面内成功/失败提示')
+    require(device(text='导出诊断记录').wait(timeout=3), '取消导出后反馈/按钮状态异常')
 
     # 保存路径：只写本次唯一命名的新文件，避免覆盖已有数据。
     device(text='导出诊断记录').click(timeout=5)
@@ -172,6 +184,8 @@ def run_host(session):
     until(lambda: device.app_current().get('package') == PKG,
           '保存导出后未回到维护页', 15)
     require(device(text='更新与诊断').wait(timeout=10), '保存导出后未回到诊断页')
+    require(device(text='诊断记录已导出').wait(timeout=8),
+            '保存导出后未显示页面内“诊断记录已导出”提示')
 
     path = until(lambda: locate_export(session, filename),
                  '未在设备存储中找到本次导出的唯一文件', 20)
@@ -188,11 +202,12 @@ def run_host(session):
     print(f'PASS 宿主：冷启、杀进程重启、维护页、取消导出、本地导出内容（{path}）',
           flush=True)
 
+    # 维护页系统返回→对话主界面；根页面返回→后台，返回后进程保留。
     device.press('back')
-    require(device(text='mina', packageName=PKG).wait(timeout=6), '维护页返回未回到首页')
+    assert_chat_root(device)
     device.press('back')
-    until(lambda: device.app_current().get('package') != PKG, '首页返回未退出')
+    until(lambda: device.app_current().get('package') != PKG, '对话根页面返回未退出')
     session.adb('shell', 'am', 'start', '-W', '-n', f'{PKG}/.MainActivity')
-    require(device(text='mina', packageName=PKG).wait(timeout=10), '从桌面返回后未显示首页')
+    assert_chat_root(device)
     require(session.adb('shell', 'pidof', '-s', PKG) == session.pids[-1],
-            '首页返回时进程意外退出')
+            '对话根页面返回时进程意外退出')

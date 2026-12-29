@@ -2,16 +2,16 @@ package com.jerry.mina
 
 import android.app.Activity
 import android.content.Intent
-import android.graphics.Color
-import android.graphics.Typeface
 import android.os.Bundle
+import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import com.jerry.mina.diagnostics.Diagnostics
 import com.jerry.mina.update.UpdateStatus
 import com.jerry.mina.update.UpdateText
@@ -29,74 +29,158 @@ class MaintenanceActivity : Activity() {
     private lateinit var checkButton: Button
     private lateinit var downloadButton: Button
     private lateinit var retryButton: Button
+    private lateinit var exportFeedback: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         updates = Updates(this, ::render)
-        val padding = (20 * resources.displayMetrics.density).toInt()
-        val column = LinearLayout(this).apply {
+        val horizontalPadding = dp(if (resources.configuration.screenWidthDp < 360) 12 else 16)
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(padding, padding, padding, padding)
-        }
-        fun label(value: String, heading: Boolean = false): TextView {
-            val view = TextView(this).apply {
-                text = value
-                textSize = if (heading) 23f else 15f
-                if (heading) setTypeface(typeface, Typeface.BOLD)
-                setTextColor(Color.rgb(96, 84, 75))
-                setPadding(0, if (heading) padding else padding / 2, 0, padding / 2)
-            }
-            column.addView(view)
-            return view
-        }
-        fun button(value: String, action: () -> Unit): Button {
-            val view = Button(this).apply {
-                text = value
-                isAllCaps = false
-                setOnClickListener { action() }
-            }
-            column.addView(view)
-            return view
+            setBackgroundColor(getColor(R.color.mina_paper))
         }
 
-        label("更新与诊断", heading = true)
-        label("mina ${BuildConfig.VERSION_NAME}  ·  版本号 ${BuildConfig.VERSION_CODE}")
-        statusView = TextView(this).apply {
-            contentDescription = "更新状态"
-            textSize = 15f
-            setTextColor(Color.rgb(96, 84, 75))
-            setPadding(0, padding / 2, 0, padding / 4)
-            setLineSpacing(0f, 1.15f)
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(56)
+            setPadding(dp(8), dp(4), dp(16), dp(4))
         }
-        column.addView(statusView)
+        val backButton = ImageButton(this).apply {
+            contentDescription = getString(R.string.back_to_chat)
+            setImageResource(R.drawable.ic_back)
+            background = getDrawable(R.drawable.bg_icon_button)
+            backgroundTintList = null
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setOnClickListener { finish() }
+        }
+        topBar.addView(backButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+        val titleView = TextView(this).apply {
+            text = getString(R.string.maintenance_title)
+            styleText(this, R.style.MinaTextPageTitle, 1.4f)
+        }
+        topBar.addView(
+            titleView,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(4)
+            },
+        )
+        root.addView(topBar)
+
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            )
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(horizontalPadding, dp(16), horizontalPadding, dp(24))
+        }
+
+        val versionView = TextView(this).apply {
+            text = getString(R.string.maintenance_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
+            styleText(this, R.style.MinaTextHelper, 20f / 13f)
+        }
+        content.addView(versionView)
+
+        statusView = TextView(this).apply {
+            styleText(this, R.style.MinaTextBody, 26f / 16f)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(0, dp(8), 0, 0)
+        }
+        content.addView(statusView)
+
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            contentDescription = "更新进度"
+            contentDescription = getString(R.string.update_progress_description)
+            progressDrawable = getDrawable(R.drawable.progress_update)
+            indeterminateDrawable = getDrawable(R.drawable.progress_update_indeterminate)
+            progressTintList = null
+            progressBackgroundTintList = null
+            indeterminateTintList = null
             max = 100
             isIndeterminate = false
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                topMargin = padding / 4
-                bottomMargin = padding / 4
-            }
+            minimumHeight = dp(6)
+            setPadding(0, 0, 0, 0)
         }
-        column.addView(progressBar)
-        checkButton = button(UpdateText.CHECK) { updates.check() }
-        downloadButton = button(UpdateText.DOWNLOAD) { updates.download() }.apply { visibility = View.GONE }
-        retryButton = button(UpdateText.RETRY) { updates.retry() }.apply { visibility = View.GONE }
-        label("运行日志", heading = true)
-        label("最近的运行事件只保存在本机。可导出 JSON 文件后手动传递。")
-        button("导出诊断记录") { startExport() }
-        button("返回首页") { finish() }
-        setContentView(ScrollView(this).apply { addView(column) })
+        content.addView(
+            progressBar,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply {
+                topMargin = dp(12)
+            },
+        )
+
+        downloadButton = actionButton(UpdateText.DOWNLOAD) { updates.download() }.apply {
+            visibility = View.GONE
+        }
+        content.addView(downloadButton, actionButtonParams(topMargin = 16))
+        retryButton = actionButton(UpdateText.RETRY) { updates.retry() }.apply {
+            visibility = View.GONE
+        }
+        content.addView(retryButton, actionButtonParams(topMargin = 16))
+        checkButton = actionButton(UpdateText.CHECK) { updates.check() }
+        content.addView(checkButton, actionButtonParams(topMargin = 16))
+
+        val sectionTitle = TextView(this).apply {
+            text = getString(R.string.diagnostics_section_title)
+            styleText(this, R.style.MinaTextSection, 24f / 17f)
+        }
+        content.addView(
+            sectionTitle,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(24)
+            },
+        )
+        val sectionDescription = TextView(this).apply {
+            text = getString(R.string.diagnostics_section_description)
+            styleText(this, R.style.MinaTextHelper, 20f / 13f)
+            setPadding(0, dp(8), 0, 0)
+        }
+        content.addView(sectionDescription)
+
+        val exportButton = actionButton(getString(R.string.export_diagnostics), ButtonStyle.SECONDARY) {
+            startExport()
+        }
+        content.addView(exportButton, actionButtonParams(topMargin = 16))
+
+        exportFeedback = TextView(this).apply {
+            visibility = View.GONE
+            styleText(this, R.style.MinaTextHint, 20f / 14f)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        content.addView(exportFeedback, actionButtonParams(topMargin = 12))
+
+        val backToChat = Button(this).apply {
+            text = getString(R.string.back_to_chat)
+            isAllCaps = false
+            gravity = Gravity.CENTER
+            minimumHeight = dp(48)
+            minWidth = dp(48)
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+            stateListAnimator = null
+            elevation = 0f
+            setTextAppearance(R.style.MinaTextButton)
+            setLineSpacing(0f, 1.5f)
+            styleButton(this, ButtonStyle.TEXT)
+            setOnClickListener { finish() }
+        }
+        content.addView(backToChat, actionButtonParams(topMargin = 24))
+
+        scroll.addView(content)
+        root.addView(scroll)
+        setContentView(root)
         render(updates.status)
     }
 
     private fun render(status: UpdateStatus) {
         if (!::statusView.isInitialized) return
         statusView.text = UpdateText.status(status)
+        statusView.setTextColor(getColor(if (status is UpdateStatus.Failed) R.color.mina_error else R.color.mina_ink))
         when {
             status.indeterminate -> {
                 progressBar.visibility = View.VISIBLE
@@ -110,14 +194,97 @@ class MaintenanceActivity : Activity() {
             }
             else -> progressBar.visibility = View.GONE
         }
-        checkButton.isEnabled = status.canCheck
-        downloadButton.visibility = if (status.canDownload) View.VISIBLE else View.GONE
-        downloadButton.isEnabled = status.canDownload
-        retryButton.visibility = if (status.canRetry) View.VISIBLE else View.GONE
-        retryButton.isEnabled = status.canRetry
+        val download = status.canDownload
+        val retry = status.canRetry
+        val check = status.canCheck
+        downloadButton.visibility = if (download) View.VISIBLE else View.GONE
+        retryButton.visibility = if (retry) View.VISIBLE else View.GONE
+        setButtonEnabled(downloadButton, download)
+        setButtonEnabled(retryButton, retry)
+        setButtonEnabled(checkButton, check)
+        styleButton(downloadButton, ButtonStyle.PRIMARY)
+        styleButton(retryButton, ButtonStyle.PRIMARY)
+        styleButton(checkButton, if (check && !download && !retry) ButtonStyle.PRIMARY else ButtonStyle.SECONDARY)
+        (checkButton.layoutParams as? LinearLayout.LayoutParams)?.let {
+            it.topMargin = dp(if (download || retry) 12 else 16)
+        }
+    }
+
+    private fun actionButton(label: String, style: ButtonStyle = ButtonStyle.PRIMARY, action: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            gravity = Gravity.CENTER
+            minimumHeight = dp(48)
+            minHeight = dp(48)
+            minWidth = dp(48)
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+            stateListAnimator = null
+            elevation = 0f
+            setTextAppearance(R.style.MinaTextButton)
+            setLineSpacing(0f, 1.5f)
+            styleButton(this, style)
+            setOnClickListener {
+                clearExportFeedback()
+                action()
+            }
+        }
+
+    private fun actionButtonParams(topMargin: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            this.topMargin = dp(topMargin)
+        }
+
+    private fun styleButton(button: Button, style: ButtonStyle) {
+        val backgroundRes = when (style) {
+            ButtonStyle.PRIMARY -> R.drawable.bg_button_primary
+            ButtonStyle.SECONDARY -> R.drawable.bg_button_secondary
+            ButtonStyle.TEXT -> R.drawable.bg_button_text
+        }
+        val colorRes = if (style == ButtonStyle.PRIMARY) {
+            R.color.mina_button_primary_text
+        } else {
+            R.color.mina_button_text
+        }
+        button.background = getDrawable(backgroundRes)
+        button.backgroundTintList = null
+        button.setTextColor(getColorStateList(colorRes))
+    }
+
+    private fun setButtonEnabled(button: Button, enabled: Boolean) {
+        button.isEnabled = enabled
+        button.isClickable = enabled
+        button.isFocusable = enabled
+    }
+
+    private fun styleText(view: TextView, styleRes: Int, lineSpacingMultiplier: Float) {
+        view.setTextAppearance(styleRes)
+        view.setLineSpacing(0f, lineSpacingMultiplier)
+    }
+
+    private fun showExportFeedback(messageRes: Int, success: Boolean) {
+        val message = getString(messageRes)
+        exportFeedback.text = message
+        exportFeedback.contentDescription = message
+        exportFeedback.setTextColor(getColor(if (success) R.color.mina_success else R.color.mina_error))
+        exportFeedback.background = getDrawable(
+            if (success) R.drawable.bg_feedback_success else R.drawable.bg_feedback_error,
+        )
+        exportFeedback.visibility = View.VISIBLE
+    }
+
+    private fun clearExportFeedback() {
+        if (!::exportFeedback.isInitialized) return
+        exportFeedback.visibility = View.GONE
+        exportFeedback.text = ""
+        exportFeedback.contentDescription = null
     }
 
     private fun startExport() {
+        clearExportFeedback()
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "application/json"
@@ -126,7 +293,7 @@ class MaintenanceActivity : Activity() {
         try {
             startActivityForResult(intent, REQUEST_EXPORT)
         } catch (_: RuntimeException) {
-            Toast.makeText(this, "无法打开系统文件选择器，请稍后重试", Toast.LENGTH_LONG).show()
+            showExportFeedback(R.string.export_picker_failed, success = false)
         }
     }
 
@@ -135,9 +302,9 @@ class MaintenanceActivity : Activity() {
         if (requestCode != REQUEST_EXPORT || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         runCatching { Diagnostics.export(this, uri) }.onSuccess {
-            Toast.makeText(this, "诊断记录已导出", Toast.LENGTH_SHORT).show()
+            showExportFeedback(R.string.export_success, success = true)
         }.onFailure {
-            Toast.makeText(this, "导出失败，请重新选择保存位置", Toast.LENGTH_LONG).show()
+            showExportFeedback(R.string.export_failed, success = false)
         }
     }
 
@@ -150,6 +317,10 @@ class MaintenanceActivity : Activity() {
         if (::updates.isInitialized) updates.close()
         super.onDestroy()
     }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
+
+    private enum class ButtonStyle { PRIMARY, SECONDARY, TEXT }
 
     private companion object {
         const val REQUEST_EXPORT = 1001

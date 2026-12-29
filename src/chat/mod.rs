@@ -62,7 +62,7 @@ struct Runtime {
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 /// 首次进入对话页时启动进程内工作线程并读取本机对话与配置；只启动一次。
-/// 首页不调用这里，因此不会在启动时访问密钥。
+/// 冷启动直接进入对话主界面，因此启动时会读取本机配置摘要（不发起网络请求）。
 #[cfg(target_os = "android")]
 pub fn start() -> Option<mpsc::UnboundedReceiver<ChatSnapshot>> {
     let runtime = RUNTIME.get_or_init(|| {
