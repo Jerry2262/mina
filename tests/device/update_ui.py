@@ -266,6 +266,7 @@ def leave_to_chat(session, timeout=10):
     wait_chat_root(session.device, timeout=timeout)
     require(session.device.app_current().get('package') == PKG,
             '维护页返回未回到应用对话主界面')
+    time.sleep(0.8)
 
 
 class DeviceNetwork:

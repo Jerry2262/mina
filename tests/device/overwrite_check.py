@@ -91,6 +91,30 @@ def apk_version(apk):
     return version, int(code)
 
 
+def dismiss_system_ui_anr(device):
+    hierarchy = device.dump_hierarchy()
+    if not any(marker in hierarchy for marker in
+               ("System UI isn't responding", 'System UI 无响应', 'System UI 没有响应')):
+        return False
+    for label in ('Wait', '等待'):
+        button = device(text=label, packageName='android')
+        if button.exists:
+            button.click()
+            time.sleep(1)
+            return True
+    return False
+
+
+def wait_root(device, timeout=25):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        dismiss_system_ui_anr(device)
+        if device(text='更多', packageName=PKG).exists:
+            return
+        time.sleep(0.5)
+    raise TimeoutError('新包对话主界面未渲染（更多入口缺失）')
+
+
 def execute(old_apk, new_apk, out, serial, avd):
     started = time.monotonic()
     adb = Adb(serial)
@@ -164,7 +188,7 @@ def execute(old_apk, new_apk, out, serial, avd):
 
         adb.text('shell', 'am', 'start', '-W', '-n', f'{PKG}/.MainActivity', timeout=60)
         device = u2.connect(serial)
-        find_text_node(device, ('更多',), timeout=25)
+        wait_root(device)
         assert_chat_root(device)
         (out / 'root.xml').write_text(device.dump_hierarchy())
         device.screenshot(str(out / 'root.png'))
