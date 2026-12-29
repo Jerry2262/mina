@@ -17,16 +17,16 @@ import xml.etree.ElementTree as ET
 import uiautomator2 as u2
 
 PKG = 'com.jerry.mina'
-HOME_TEXT = 'mina'
+WORDMARK_LABEL = 'mina'
+MORE_LABEL = '更多'
+MENU_LABEL = '更多菜单'
+BACK_TO_CHAT_LABEL = '返回对话'
+SETTINGS_LABEL = '设置'
 CRASH_PATTERN = r'FATAL EXCEPTION|Fatal signal|FORTIFY:|panicked at|UnsatisfiedLinkError'
 DEMO_MARKERS = ('2048', '演示', 'demo')
 MAINTENANCE_LABEL = '更新与诊断'
-# 首页对话卡片文案以最终界面为准；只在这里维护候选文案，缺入口时直接失败。
-CHAT_ENTRY_LABELS = (
-    '和 mina 说说话', '和Mina说说话', '和 Mina 说说话',
-    '和 mina 聊聊', '和Mina聊聊', '和 Mina 聊聊',
-    '对话', '开始对话',
-)
+# 旧首页/旧返回入口不得再出现；用于确认 #13 改版没有残留。
+OLD_HOME_MARKERS = ('个人生活伴侣', '返回首页', '和 mina 说说话')
 
 
 def require(condition, message):
@@ -92,21 +92,65 @@ def find_text_node(device, labels, timeout=10, exact=True):
         time.sleep(0.15)
 
 
-def assert_no_demo_entry(device, context='首页'):
+def assert_no_demo_entry(device, context='对话主界面'):
     found = sorted(text for text in ui_texts(device)
                    if any(marker in text.casefold() for marker in DEMO_MARKERS))
     require(not found,
             f'{context}仍有 2048/演示入口或文案：{"、".join(found)}；本版不应保留演示')
 
 
-def assert_home_entries(device):
-    # 首次启动时 WebView 无障碍树建立可能较慢，首页断言给足等待，避免把加载时序误判为缺失。
-    maintenance = find_text_node(device, (MAINTENANCE_LABEL,), timeout=15)
-    assert_no_demo_entry(device, '首页')
-    chat = find_text_node(device, CHAT_ENTRY_LABELS, timeout=15)
-    require(node_center(chat)[1] < node_center(maintenance)[1],
-            '首页对话入口应位于维护入口之前')
-    return chat, maintenance
+def assert_touch_target(device, node, label, dp=48):
+    density = (device.info or {}).get('displayDensity') or 420
+    x0, y0, x1, y1 = node_bounds(node)
+    minimum = dp * density / 160
+    require(x1 - x0 >= minimum and y1 - y0 >= minimum,
+            f'“{label}”触控目标不足 {dp}dp：{x1 - x0}x{y1 - y0}px，'
+            f'要求至少 {minimum:.0f}px（{density}dpi）')
+
+
+def wait_chat_root(device, timeout=20):
+    """等待对话主界面（mina 词标 + 更多；无旧首页/演示残留）。"""
+    wordmark = find_text_node(device, (WORDMARK_LABEL,), timeout=timeout)
+    more = find_text_node(device, (MORE_LABEL,), timeout=timeout)
+    assert_no_demo_entry(device, '对话主界面')
+    stale = sorted(set(OLD_HOME_MARKERS) & ui_texts(device))
+    require(not stale, f'对话主界面仍含旧首页元素：{"、".join(stale)}')
+    assert_touch_target(device, more, MORE_LABEL)
+    return wordmark, more
+
+
+def assert_chat_root(device, timeout=20):
+    wait_chat_root(device, timeout=timeout)
+
+
+def open_more_menu(device, timeout=10):
+    _, more = wait_chat_root(device, timeout=timeout)
+    device.click(*node_center(more))
+    settings = find_text_node(device, (SETTINGS_LABEL,), timeout=timeout)
+    maintenance = find_text_node(device, (MAINTENANCE_LABEL,), timeout=timeout)
+    require(node_center(settings)[1] < node_center(maintenance)[1],
+            '“更多”菜单项顺序应为“设置”在“更新与诊断”之前')
+    return settings, maintenance
+
+
+def close_more_menu(device, timeout=10):
+    device.press('back')
+    until(lambda: not any((node.get('text') or '').strip() in
+                          (SETTINGS_LABEL, MAINTENANCE_LABEL)
+                          for node in pkg_nodes(device)),
+          '“更多”菜单未关闭', timeout)
+    require(device.app_current().get('package') == PKG,
+            '关闭“更多”菜单时不应离开应用')
+
+
+def open_maintenance_from_menu(device, timeout=10):
+    _, maintenance = open_more_menu(device, timeout=timeout)
+    require(maintenance.get('enabled') != 'false',
+            '“更新与诊断”菜单项应始终可用')
+    device.click(*node_center(maintenance))
+    find_text_node(device, ('检查更新',), timeout=timeout)
+    require(device.app_current().get('package') == PKG,
+            '未能进入原生维护页')
 
 
 class Session:
@@ -170,18 +214,20 @@ class Session:
         self.started_ms = int(self.adb('shell', 'date', '+%s')) * 1000
 
     def launch(self):
-        """冷启动到首页，并记录本次进程 ID。"""
+        """冷启动直达对话主界面，并记录本次进程 ID。"""
         self.adb('shell', 'am', 'force-stop', PKG)
         self.adb('shell', 'am', 'start', '-W', '-n', f'{PKG}/.MainActivity')
         self.pids.append(self.adb('shell', 'pidof', '-s', PKG))
-        self.dismiss_system_ui_anr()
-        if self.device(text=HOME_TEXT, packageName=PKG).wait(timeout=25):
-            return
-        # 冷启动模拟器偶发 System UI ANR 弹窗抢占前台；只处理系统 UI 弹窗，
-        # 不掩盖 mina 自身的崩溃或 ANR。
-        self.dismiss_system_ui_anr()
-        require(self.device(text=HOME_TEXT, packageName=PKG).wait(timeout=25),
-                '首页未渲染')
+        deadline = time.monotonic() + 35
+        while True:
+            # 冷启动模拟器偶发 System UI ANR 弹窗抢占前台；只处理系统 UI 弹窗，
+            # 不掩盖 mina 自身的崩溃或 ANR。首次 WebView 加载也可能较慢。
+            self.dismiss_system_ui_anr()
+            if {WORDMARK_LABEL, MORE_LABEL} <= ui_texts(self.device):
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError('对话主界面未渲染')
+            time.sleep(0.3)
 
     def dismiss_system_ui_anr(self):
         hierarchy = self.device.dump_hierarchy()

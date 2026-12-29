@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="950" viewBox="0 0 800 950" font-family="'Noto Sans CJK SC', 'Noto Sans SC', sans-serif">
+  <defs>
+    <filter id="phone-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#3E352D" flood-opacity="0.10"/>
+    </filter>
+    <g id="status-bar">
+      <text x="16" y="16" font-size="11" font-weight="500" fill="#6E6257">9:41</text>
+      <rect x="310" y="9" width="3" height="6" rx="1" fill="#6E6257"/>
+      <rect x="315" y="7" width="3" height="8" rx="1" fill="#6E6257"/>
+      <rect x="320" y="5" width="3" height="10" rx="1" fill="#6E6257"/>
+      <rect x="331" y="5" width="19" height="11" rx="3" fill="none" stroke="#6E6257" stroke-width="1.2"/>
+      <rect x="333" y="7" width="13" height="7" rx="1.5" fill="#6E6257"/>
+      <rect x="351" y="8.5" width="2" height="4" rx="1" fill="#6E6257"/>
+    </g>
+    <g id="back-icon">
+      <path d="M30 43 L20 52 L30 61" fill="none" stroke="#3E352D" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <g id="nav-pill">
+      <rect x="126" y="766" width="108" height="4" rx="2" fill="#CDBFB0"/>
+    </g>
+    <clipPath id="content-clip">
+      <rect x="0" y="80" width="360" height="668"/>
+    </clipPath>
+
+    <g id="combined-form">
+      <text x="16" y="112" font-size="14" font-weight="600" fill="#3E352D">基础地址</text>
+      <rect x="16" y="122" width="328" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+      <text x="30" y="152" font-size="16" fill="#3E352D">https://api.deepseek.com</text>
+      <text x="16" y="190" font-size="13" fill="#6E6257">应用会追加 /chat/completions，只支持 HTTPS</text>
+
+      <text x="16" y="222" font-size="14" font-weight="600" fill="#3E352D">模型名</text>
+      <rect x="16" y="232" width="328" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+      <text x="30" y="262" font-size="16" fill="#3E352D">deepseek-flash</text>
+
+      <text x="16" y="310" font-size="14" font-weight="600" fill="#3E352D">API Key</text>
+      <rect x="84" y="292" width="56" height="24" rx="12" fill="#EFE3D6"/>
+      <text x="112" y="309" font-size="13" font-weight="500" fill="#3D2E22" text-anchor="middle">已保存</text>
+      <rect x="16" y="320" width="328" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+      <text x="30" y="350" font-size="16" fill="#6E6257">已保存，留空则保持不变</text>
+
+      <text x="16" y="400" font-size="14" font-weight="600" fill="#3E352D">思考强度</text>
+
+      <rect x="16" y="414" width="160" height="48" rx="12" fill="#EFE3D6" stroke="#6B513C" stroke-width="1"/>
+      <circle cx="38" cy="438" r="8" fill="none" stroke="#6B513C" stroke-width="1.5"/>
+      <circle cx="38" cy="438" r="3.5" fill="#6B513C"/>
+      <text x="54" y="444" font-size="15" fill="#3E352D">默认</text>
+      <rect x="184" y="414" width="160" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+      <circle cx="206" cy="438" r="8" fill="none" stroke="#9E8A77" stroke-width="1.5"/>
+      <text x="222" y="444" font-size="15" fill="#3E352D">低</text>
+
+      <rect x="16" y="474" width="160" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+      <circle cx="38" cy="498" r="8" fill="none" stroke="#9E8A77" stroke-width="1.5"/>
+      <text x="54" y="504" font-size="15" fill="#3E352D">高</text>
+      <rect x="184" y="474" width="160" height="48" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+      <circle cx="206" cy="498" r="8" fill="none" stroke="#9E8A77" stroke-width="1.5"/>
+      <text x="222" y="504" font-size="15" fill="#3E352D">最高</text>
+      <text x="16" y="546" font-size="13" fill="#6E6257">模型默认档位为高。</text>
+
+      <text x="16" y="604" font-size="14" font-weight="600" fill="#3E352D">流式输出</text>
+      <text x="276" y="602" font-size="13" fill="#6E6257" text-anchor="end">开启（默认）</text>
+      <rect x="288" y="578" width="52" height="30" rx="15" fill="#6B513C"/>
+      <circle cx="325" cy="593" r="11" fill="#FFF9F2"/>
+      <text x="16" y="632" font-size="13" fill="#6E6257">开启后逐步显示回复，关闭后一次显示完整回复。</text>
+
+      <text x="16" y="692" font-size="14" font-weight="600" fill="#3E352D">角色设定</text>
+      <rect x="16" y="702" width="328" height="112" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+      <text x="30" y="732" font-size="16" fill="#3E352D">你是一位说话温和、简洁的陪伴者。</text>
+      <text x="30" y="758" font-size="16" fill="#3E352D">先听完我的想法，再给出建议；</text>
+      <text x="30" y="784" font-size="16" fill="#3E352D">不要替我下结论，也不要反复追问。</text>
+      <text x="16" y="834" font-size="13" fill="#6E6257">描述你希望 mina 保持的身份、语气或回答方式；</text>
+      <text x="16" y="854" font-size="13" fill="#6E6257">留空则使用默认设置。</text>
+      <text x="16" y="878" font-size="13" fill="#6E6257">最多 2000 字</text>
+
+      <rect x="16" y="906" width="328" height="52" rx="14" fill="#6B513C"/>
+      <text x="180" y="938" font-size="16" font-weight="600" fill="#FFF9F2" text-anchor="middle">保存</text>
+    </g>
+  </defs>
+
+  <rect width="800" height="950" fill="#E7DFD3"/>
+  <text x="32" y="44" font-size="18" font-weight="600" fill="#3E352D">共享设置页 · 完整组合预览（#8/#10/#11 元素复用）</text>
+  <text x="768" y="44" font-size="13" fill="#6E6257" text-anchor="end">按真实顺序；两屏为同一页面滚动位置</text>
+  <text x="768" y="66" font-size="13" fill="#6E6257" text-anchor="end">仅组合预览，不重复定义各单规范；角色文本为虚构示例</text>
+
+  <!-- Top scroll position -->
+  <g transform="translate(32 84)">
+    <rect width="360" height="780" rx="24" fill="#FAF8EF" filter="url(#phone-shadow)"/>
+    <use href="#status-bar"/>
+    <use href="#back-icon"/>
+    <text x="68" y="60" font-size="20" font-weight="600" fill="#3E352D">设置</text>
+    <g clip-path="url(#content-clip)">
+      <use href="#combined-form"/>
+    </g>
+    <use href="#nav-pill"/>
+  </g>
+  <text x="212" y="896" font-size="15" font-weight="600" fill="#3E352D" text-anchor="middle">顶部 · 基础地址 → 模型 → API Key → 思考强度</text>
+  <text x="212" y="918" font-size="13" fill="#6E6257" text-anchor="middle">未滚动；流式输出可见，角色设定与保存需向下滚动</text>
+
+  <!-- Scrolled to bottom -->
+  <g transform="translate(408 84)">
+    <rect width="360" height="780" rx="24" fill="#FAF8EF" filter="url(#phone-shadow)"/>
+    <use href="#status-bar"/>
+    <use href="#back-icon"/>
+    <text x="68" y="60" font-size="20" font-weight="600" fill="#3E352D">设置</text>
+    <g clip-path="url(#content-clip)">
+      <use href="#combined-form" transform="translate(0 -300)"/>
+    </g>
+    <use href="#nav-pill"/>
+  </g>
+  <text x="588" y="896" font-size="15" font-weight="600" fill="#3E352D" text-anchor="middle">向下滚动 · 流式输出 → 角色设定 → 保存</text>
+  <text x="588" y="918" font-size="13" fill="#6E6257" text-anchor="middle">保存按钮可达；滚动/保存语义沿用 #13</text>
+</svg>

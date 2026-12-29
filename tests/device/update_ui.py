@@ -39,8 +39,9 @@ import time
 import traceback
 import urllib.request
 
-from harness import (HOME_TEXT, MAINTENANCE_LABEL, PKG, Session, find_text_node,
-                     node_center, pkg_nodes, require, sha256, until)
+from harness import (PKG, Session, assert_chat_root, find_text_node,
+                     node_center, open_maintenance_from_menu, pkg_nodes,
+                     require, sha256, until, wait_chat_root)
 from host import installed_version
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -56,7 +57,6 @@ EXPECTED_KEYS = ('versionName', 'versionCode', 'size', 'sha256')
 VERSION_PATTERN = re.compile(r'(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]?)){2}')
 
 # 更新页控件与文案（与实现对齐；只在此处维护）。
-STATE_DESC = '更新状态'
 PROGRESS_DESC = '更新进度'
 CHECK = '检查更新'
 DOWNLOAD = '下载'
@@ -221,6 +221,13 @@ def is_busy(status):
     return status in BUSY_STATUSES or bool(PROGRESS_PATTERN.fullmatch(status))
 
 
+def is_status_text(text):
+    """维护页状态由动态 text 暴露（task-215 移除静态 contentDescription）；
+    按固定状态文案、发现版本文案与下载进度文案识别，不依赖 contentDescription。"""
+    return (text in FIXED_STATUSES or text.startswith('发现新版本 ')
+            or PROGRESS_PATTERN.fullmatch(text) is not None)
+
+
 def snapshot(device):
     """一次读取维护页/对话框的当前状态、按钮、进度条与标题。"""
     info = {'status': None, 'progress': None, 'buttons': {},
@@ -231,7 +238,7 @@ def snapshot(device):
         desc = (node.get('content-desc') or '').strip()
         if text:
             info['texts'].add(text)
-        if desc == STATE_DESC and text:
+        if text and is_status_text(text):
             info['status'] = text
         if desc == PROGRESS_DESC:
             info['progress'] = {
@@ -256,15 +263,16 @@ def click(session, label, timeout=10):
 
 
 def open_maintenance(session, timeout=15):
-    node = find_text_node(session.device, (MAINTENANCE_LABEL,), timeout=timeout)
-    session.device.click(*node_center(node))
-    find_text_node(session.device, (CHECK,), timeout=timeout)
+    open_maintenance_from_menu(session.device, timeout=timeout)
 
 
-def leave_to_home(session, timeout=10):
+def leave_to_chat(session, timeout=10):
+    """维护页系统返回应回到对话主界面（#13 后无首页）。"""
     session.device.press('back')
-    require(session.device(text=HOME_TEXT, packageName=PKG).wait(timeout=timeout),
-            '维护页返回未回到首页')
+    wait_chat_root(session.device, timeout=timeout)
+    require(session.device.app_current().get('package') == PKG,
+            '维护页返回未回到应用对话主界面')
+    time.sleep(0.8)
 
 
 class DeviceNetwork:
@@ -515,8 +523,7 @@ class UpdateRun:
 
     def run(self):
         self.session.launch()
-        require(self.session.device(text=HOME_TEXT, packageName=PKG).wait(timeout=10),
-                '首页未显示')
+        assert_chat_root(self.session.device)
         open_maintenance(self.session)
         self.initial_state()
         self.scenario_online_check()
@@ -554,7 +561,7 @@ class UpdateRun:
         session.device.screenshot(str(self.out / 'found.png'))
 
         obs.start_phase('leave-finished')
-        leave_to_home(session)
+        leave_to_chat(session)
         open_maintenance(session)
         self.initial_state('离开维护页再返回后出现过期状态')
         self.pass_scenario(
@@ -681,7 +688,7 @@ class UpdateRun:
             lambda s: bool(PROGRESS_PATTERN.fullmatch(s['status'] or '')),
             '第二次下载未显示真实字节进度', 20)
         require(snap['progress'] is not None, '下载中未显示进度条')
-        leave_to_home(session)
+        leave_to_chat(session)
         obs.start_phase('after-leave')
         open_maintenance(session)
         self.initial_state('下载中离开维护页，返回后出现过期进行中状态或虚假进度')

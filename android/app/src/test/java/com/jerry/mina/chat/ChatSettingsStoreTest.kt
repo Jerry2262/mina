@@ -50,10 +50,53 @@ class ChatSettingsStoreTest {
         return json.toString()
     }
 
+    private fun streamRequest(
+        baseUrl: String,
+        model: String,
+        streamEnabled: Any?,
+        apiKey: String? = null,
+    ): String {
+        val json = JSONObject()
+            .put("baseUrl", baseUrl)
+            .put("model", model)
+            .put("streamEnabled", if (streamEnabled == null) JSONObject.NULL else streamEnabled)
+        if (apiKey != null) json.put("apiKey", apiKey)
+        return json.toString()
+    }
+
     private fun saveError(store: ChatSettingsStore, json: String): String {
         val result = JSONObject(store.save(json))
         assertFalse(result.getBoolean("ok"))
         return result.getString("error")
+    }
+
+    private fun writePlaintext(json: JSONObject) {
+        val sealed = cipher.encrypt(
+            json.toString().toByteArray(Charsets.UTF_8),
+            "com.jerry.mina.chat.settings:v1".toByteArray(Charsets.UTF_8),
+            requireExistingKey = true,
+        )
+        settingsFile.writeBytes("MCS1".toByteArray(Charsets.US_ASCII) + byteArrayOf(1) + sealed)
+    }
+
+    private val omitted = Any()
+
+    private fun combinedRequest(
+        baseUrl: String,
+        model: String,
+        apiKey: String? = null,
+        reasoningEffort: Any? = omitted,
+        streamEnabled: Any? = omitted,
+    ): String {
+        val json = JSONObject().put("baseUrl", baseUrl).put("model", model)
+        if (reasoningEffort !== omitted) {
+            json.put("reasoningEffort", if (reasoningEffort == null) JSONObject.NULL else reasoningEffort)
+        }
+        if (streamEnabled !== omitted) {
+            json.put("streamEnabled", if (streamEnabled == null) JSONObject.NULL else streamEnabled)
+        }
+        if (apiKey != null) json.put("apiKey", apiKey)
+        return json.toString()
     }
 
     private fun assertSummary(
@@ -62,15 +105,17 @@ class ChatSettingsStoreTest {
         model: String,
         hasKey: Boolean = true,
         reasoningEffort: String? = null,
+        streamEnabled: Boolean = true,
     ) {
         val summary = JSONObject(store.summary())
-        val expectedKeys = mutableSetOf("state", "baseUrl", "model", "hasKey")
+        val expectedKeys = mutableSetOf("state", "baseUrl", "model", "hasKey", "streamEnabled")
         if (reasoningEffort != null) expectedKeys += "reasoningEffort"
         assertEquals(expectedKeys, summary.keySet())
         assertEquals("ok", summary.getString("state"))
         assertEquals(baseUrl, summary.getString("baseUrl"))
         assertEquals(model, summary.getString("model"))
         assertEquals(hasKey, summary.getBoolean("hasKey"))
+        assertEquals(streamEnabled, summary.getBoolean("streamEnabled"))
         if (reasoningEffort != null) {
             assertEquals(reasoningEffort, summary.getString("reasoningEffort"))
         } else {
@@ -102,6 +147,7 @@ class ChatSettingsStoreTest {
         assertEquals("https://api.example.com/v1", summary.getString("baseUrl"))
         assertEquals("m1", summary.getString("model"))
         assertTrue(summary.getBoolean("hasKey"))
+        assertTrue(summary.getBoolean("streamEnabled"))
 
         assertSummary(store, "https://api.example.com/v1", "m1")
         val snapshot = store.snapshot()
@@ -128,8 +174,9 @@ class ChatSettingsStoreTest {
         assertFalse(summaryText.contains("apiKey"))
         assertFalse(summaryText.contains("\"key\""))
         val summary = JSONObject(summaryText)
-        assertEquals(setOf("state", "baseUrl", "model", "hasKey"), summary.keySet())
+        assertEquals(setOf("state", "baseUrl", "model", "hasKey", "streamEnabled"), summary.keySet())
         assertEquals("ok", summary.getString("state"))
+        assertTrue(summary.getBoolean("streamEnabled"))
 
         val fileText = String(settingsFile.readBytes(), Charsets.ISO_8859_1)
         assertFalse(fileText.contains(key))
@@ -690,6 +737,449 @@ class ChatSettingsStoreTest {
         )
         assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "max")
         assertEquals("max", store.snapshot()!!.reasoningEffort)
+    }
+
+    @Test
+    fun streamEnabledDefaultsAndRoundTripsWithoutChangingKey() {
+        val store = store()
+        val key = "sk-stream-secret-1111"
+        val first = JSONObject(
+            store.save(request("https://api.example.com/v1", "m1", key)),
+        )
+        assertTrue(first.getBoolean("ok"))
+        val firstSummary = first.getJSONObject("summary")
+        assertEquals(
+            setOf("state", "baseUrl", "model", "hasKey", "streamEnabled"),
+            firstSummary.keySet(),
+        )
+        assertTrue(firstSummary.getBoolean("streamEnabled"))
+        assertSummary(store, "https://api.example.com/v1", "m1")
+        assertTrue(store.snapshot()!!.streamEnabled)
+        val stored = JSONObject(cipher.plaintexts.last())
+        assertEquals(1, stored.getInt("version"))
+        assertEquals("https://api.example.com/v1", stored.getString("base_url"))
+        assertEquals("m1", stored.getString("model"))
+        assertTrue(stored.getBoolean("stream_enabled"))
+        assertEquals(1, cipher.generations)
+
+        assertTrue(
+            JSONObject(
+                store.save(streamRequest("https://api.example.com/v1", "m1", false)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+        assertFalse(JSONObject(cipher.plaintexts.last()).getBoolean("stream_enabled"))
+        assertEquals(1, cipher.generations)
+
+        // 缺省保留当前值（包括同源换模型）；显式布尔可覆盖。
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v2", "m2"))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v2", "m2", streamEnabled = false)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        assertTrue(
+            JSONObject(
+                store.save(streamRequest("https://api.example.com/v2", "m2", true)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v2", "m2", streamEnabled = true)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertTrue(JSONObject(cipher.plaintexts.last()).getBoolean("stream_enabled"))
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v2", "m2"))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v2", "m2", streamEnabled = true)
+        assertEquals(key, store.snapshot()!!.apiKey)
+        assertEquals(1, cipher.generations)
+        assertFalse(store.summary().contains(key))
+        assertFalse(store.summary().contains("apiKey"))
+    }
+
+    @Test
+    fun oldSettingsWithoutStreamEnabledDefaultTrueAndKeepKey() {
+        val store = store()
+        val key = "sk-old-stream-2222"
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v1", "m1", key))).getBoolean("ok"),
+        )
+        fun oldSettings() = JSONObject()
+            .put("version", 1)
+            .put("base_url", "https://api.example.com/v1")
+            .put("model", "m1")
+            .put("api_key", key)
+
+        writePlaintext(oldSettings())
+        assertSummary(store, "https://api.example.com/v1", "m1")
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        for (value in listOf("false", 0, 1, JSONObject.NULL, JSONArray(), JSONObject())) {
+            writePlaintext(oldSettings().put("stream_enabled", value))
+            assertSummary(store, "https://api.example.com/v1", "m1")
+            assertTrue(store.snapshot()!!.streamEnabled)
+            assertEquals(key, store.snapshot()!!.apiKey)
+        }
+
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v1", "m1"))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = true)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+        assertTrue(
+            JSONObject(
+                store.save(streamRequest("https://api.example.com/v1", "m1", false)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
+        assertFalse(store.snapshot()!!.streamEnabled)
+    }
+
+    @Test
+    fun invalidStreamEnabledRequestsLeaveSettingsUnchanged() {
+        val store = store()
+        val key = "sk-invalid-stream-3333"
+        assertTrue(
+            JSONObject(
+                store.save(streamRequest("https://api.example.com/v1", "m1", false, key)),
+            ).getBoolean("ok"),
+        )
+        val before = settingsFile.readBytes()
+        val invalid = listOf(
+            streamRequest("https://api.example.com/v1", "m1", "false"),
+            streamRequest("https://api.example.com/v1", "m1", 0),
+            streamRequest("https://api.example.com/v1", "m1", 1),
+            streamRequest("https://api.example.com/v1", "m1", JSONArray()),
+            streamRequest("https://api.example.com/v1", "m1", JSONObject()),
+            streamRequest("https://api.example.com/v1", "m1", null),
+        )
+        for (json in invalid) {
+            val result = JSONObject(store.save(json))
+            assertFalse("expected invalid for $json", result.getBoolean("ok"))
+            assertEquals("invalid", result.getString("error"))
+        }
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+    }
+
+    @Test
+    fun streamEnabledWriteFailureKeepsOldFile() {
+        var failWrites = false
+        val store = store { target, bytes ->
+            if (failWrites) throw IOException("disk full")
+            writeSettingsAtomically(target, bytes)
+        }
+        val key = "sk-stream-failure-4444"
+        assertTrue(
+            JSONObject(
+                store.save(streamRequest("https://api.example.com/v1", "m1", false, key)),
+            ).getBoolean("ok"),
+        )
+        val before = settingsFile.readBytes()
+
+        failWrites = true
+        assertEquals(
+            "storage",
+            saveError(store, streamRequest("https://api.example.com/v1", "m1", true)),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        failWrites = false
+        cipher.failNextEncrypt = true
+        assertEquals(
+            "storage",
+            saveError(store, streamRequest("https://api.example.com/v1", "m1", true)),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
+
+        assertTrue(
+            JSONObject(
+                store.save(streamRequest("https://api.example.com/v1", "m1", true)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = true)
+        assertTrue(store.snapshot()!!.streamEnabled)
+    }
+
+    @Test
+    fun combinedStreamAndEffortSettingsRoundTrip() {
+        val store = store()
+        val key = "sk-combined-7777"
+        val targetBase = "https://api.deepseek.com"
+        val targetModel = "deepseek-flash"
+        assertTrue(JSONObject(store.save(request(targetBase, targetModel, key))).getBoolean("ok"))
+        assertSummary(store, targetBase, targetModel)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertNull(store.snapshot()!!.reasoningEffort)
+
+        val combined = JSONObject(
+            store.save(
+                combinedRequest(
+                    targetBase,
+                    targetModel,
+                    reasoningEffort = "high",
+                    streamEnabled = false,
+                ),
+            ),
+        )
+        assertTrue(combined.getBoolean("ok"))
+        val combinedSummary = combined.getJSONObject("summary")
+        assertEquals(
+            setOf("state", "baseUrl", "model", "hasKey", "reasoningEffort", "streamEnabled"),
+            combinedSummary.keySet(),
+        )
+        assertEquals("high", combinedSummary.getString("reasoningEffort"))
+        assertFalse(combinedSummary.getBoolean("streamEnabled"))
+        assertSummary(store, targetBase, targetModel, reasoningEffort = "high", streamEnabled = false)
+        assertEquals("high", store.snapshot()!!.reasoningEffort)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        val storedCombined = JSONObject(cipher.plaintexts.last())
+        assertEquals("high", storedCombined.getString("reasoning_effort"))
+        assertFalse(storedCombined.getBoolean("stream_enabled"))
+
+        // streamEnabled 缺省保留 false；档位改为 low。
+        assertTrue(
+            JSONObject(
+                store.save(combinedRequest(targetBase, targetModel, reasoningEffort = "low")),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, targetBase, targetModel, reasoningEffort = "low", streamEnabled = false)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals("low", store.snapshot()!!.reasoningEffort)
+
+        // 档位缺省保留 low；显式 streamEnabled=true 覆盖。
+        assertTrue(
+            JSONObject(store.save(combinedRequest(targetBase, targetModel, streamEnabled = true))).getBoolean("ok"),
+        )
+        assertSummary(store, targetBase, targetModel, reasoningEffort = "low", streamEnabled = true)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertEquals("low", store.snapshot()!!.reasoningEffort)
+
+        // 显式最高档；streamEnabled 保持 true。
+        assertTrue(
+            JSONObject(store.save(combinedRequest(targetBase, targetModel, reasoningEffort = "max"))).getBoolean("ok"),
+        )
+        assertSummary(store, targetBase, targetModel, reasoningEffort = "max", streamEnabled = true)
+        assertEquals("max", store.snapshot()!!.reasoningEffort)
+        assertTrue(store.snapshot()!!.streamEnabled)
+
+        // 显式清空档位并关闭流式。
+        assertTrue(
+            JSONObject(
+                store.save(
+                    combinedRequest(
+                        targetBase,
+                        targetModel,
+                        reasoningEffort = null,
+                        streamEnabled = false,
+                    ),
+                ),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, targetBase, targetModel, streamEnabled = false)
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
+
+        // 换源：档位回默认、streamEnabled 保留、新源密钥生效。
+        assertTrue(
+            JSONObject(
+                store.save(
+                    combinedRequest(
+                        targetBase,
+                        targetModel,
+                        reasoningEffort = "high",
+                        streamEnabled = true,
+                    ),
+                ),
+            ).getBoolean("ok"),
+        )
+        val key2 = "sk-combined-8888"
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v1", "deepseek-flash", key2))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "deepseek-flash", streamEnabled = true)
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertEquals(key2, store.snapshot()!!.apiKey)
+
+        // 回到目标显式设置档位/关闭流式，再换模型：档位重置、流式开关保留。
+        assertTrue(
+            JSONObject(
+                store.save(
+                    combinedRequest(
+                        targetBase,
+                        targetModel,
+                        apiKey = key2,
+                        reasoningEffort = "low",
+                        streamEnabled = false,
+                    ),
+                ),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, targetBase, targetModel, reasoningEffort = "low", streamEnabled = false)
+        assertTrue(
+            JSONObject(store.save(request(targetBase, "deepseek-v4-flash"))).getBoolean("ok"),
+        )
+        assertSummary(store, targetBase, "deepseek-v4-flash", streamEnabled = false)
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals(key2, store.snapshot()!!.apiKey)
+        assertFalse(store.summary().contains(key2))
+    }
+
+    @Test
+    fun combinedOldSettingsAndInvalidValuesKeepConfigAndKey() {
+        val store = store()
+        val key = "sk-combined-old-9999"
+        val base = "https://api.deepseek.com"
+        val model = "deepseek-flash"
+        assertTrue(JSONObject(store.save(request(base, model, key))).getBoolean("ok"))
+        fun baseJson() = JSONObject()
+            .put("version", 1)
+            .put("base_url", base)
+            .put("model", model)
+            .put("api_key", key)
+
+        // 旧文件缺两个可选字段：streamEnabled=true、档位未设置。
+        writePlaintext(baseJson())
+        assertSummary(store, base, model)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 只有 #8 流式字段（关闭），缺档位。
+        writePlaintext(baseJson().put("stream_enabled", false))
+        assertSummary(store, base, model, streamEnabled = false)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 只有 #10 档位（max），缺流式字段：流式默认开启。
+        writePlaintext(baseJson().put("reasoning_effort", "max"))
+        assertSummary(store, base, model, reasoningEffort = "max", streamEnabled = true)
+        assertEquals("max", store.snapshot()!!.reasoningEffort)
+        assertTrue(store.snapshot()!!.streamEnabled)
+
+        // 两个字段同时非法：按各自默认值读取，配置与密钥保留。
+        writePlaintext(baseJson().put("stream_enabled", "yes").put("reasoning_effort", "none"))
+        assertSummary(store, base, model)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 非目标配置即使存量档位有效也不生效；流式开关仍读取。
+        writePlaintext(
+            JSONObject()
+                .put("version", 1)
+                .put("base_url", "https://api.example.com/v1")
+                .put("model", model)
+                .put("api_key", key)
+                .put("stream_enabled", false)
+                .put("reasoning_effort", "high"),
+        )
+        assertSummary(store, "https://api.example.com/v1", model, streamEnabled = false)
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 旧/非法存量仍可保存，缺省保留合法读取值并沿用密钥。
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v1", model))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", model, streamEnabled = false)
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals(key, store.snapshot()!!.apiKey)
+        assertTrue(
+            JSONObject(
+                store.save(
+                    combinedRequest(
+                        base,
+                        model,
+                        apiKey = key,
+                        reasoningEffort = "max",
+                        streamEnabled = true,
+                    ),
+                ),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, base, model, reasoningEffort = "max", streamEnabled = true)
+        assertEquals("max", store.snapshot()!!.reasoningEffort)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+    }
+
+    @Test
+    fun combinedSaveFailureKeepsOldFileAndBothFields() {
+        var failWrites = false
+        val store = store { target, bytes ->
+            if (failWrites) throw IOException("disk full")
+            writeSettingsAtomically(target, bytes)
+        }
+        val key = "sk-combined-failure-0000"
+        val base = "https://api.deepseek.com"
+        val model = "deepseek-flash"
+        assertTrue(
+            JSONObject(
+                store.save(
+                    combinedRequest(
+                        base,
+                        model,
+                        apiKey = key,
+                        reasoningEffort = "high",
+                        streamEnabled = true,
+                    ),
+                ),
+            ).getBoolean("ok"),
+        )
+        val before = settingsFile.readBytes()
+
+        failWrites = true
+        assertEquals(
+            "storage",
+            saveError(
+                store,
+                combinedRequest(base, model, reasoningEffort = "max", streamEnabled = false),
+            ),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, base, model, reasoningEffort = "high", streamEnabled = true)
+        assertEquals("high", store.snapshot()!!.reasoningEffort)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        failWrites = false
+        cipher.failNextEncrypt = true
+        assertEquals(
+            "storage",
+            saveError(
+                store,
+                combinedRequest(base, model, reasoningEffort = "low", streamEnabled = false),
+            ),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, base, model, reasoningEffort = "high", streamEnabled = true)
+
+        assertTrue(
+            JSONObject(
+                store.save(
+                    combinedRequest(base, model, reasoningEffort = "max", streamEnabled = false),
+                ),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, base, model, reasoningEffort = "max", streamEnabled = false)
+        assertEquals("max", store.snapshot()!!.reasoningEffort)
+        assertFalse(store.snapshot()!!.streamEnabled)
     }
 }
 

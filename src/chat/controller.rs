@@ -4,6 +4,7 @@
 use super::conversation::{self, Conversation, ErrorCode, InputError, Message, Turn, TurnState};
 use super::protocol::{
     self, ReasoningEffortUpdate, RequestConfig, SaveSettingsError, SettingsError, SettingsState,
+    StreamAccumulator, TransportTerminal,
 };
 use super::store::{LoadOutcome, Store, UnavailableReason};
 
@@ -35,9 +36,24 @@ pub enum ChatPhase {
     Unconfigured,
     ConfigUnreadable,
     Waiting,
+    Streaming,
     Failed,
     Empty,
     Ready,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamProjectionState {
+    Streaming,
+    FailedPartial,
+}
+
+/// 仅内存的流式临时投影；不写入对话文件、不参与上下文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamProjection {
+    pub attempt_id: u64,
+    pub text: String,
+    pub state: StreamProjectionState,
 }
 
 /// 界面渲染所需的完整投影；规则与存档才是真源。
@@ -46,6 +62,7 @@ pub struct ChatSnapshot {
     pub loading: bool,
     pub settings: SettingsState,
     pub conversation: ConversationView,
+    pub stream: Option<StreamProjection>,
 }
 
 impl ChatSnapshot {
@@ -54,6 +71,7 @@ impl ChatSnapshot {
             loading: true,
             settings: SettingsState::Missing,
             conversation: ConversationView::Loading,
+            stream: None,
         }
     }
 
@@ -75,7 +93,16 @@ impl ChatSnapshot {
             return ChatPhase::Unavailable;
         };
         match &conversation.turn {
-            Some(turn) if turn.state == TurnState::Pending => ChatPhase::Waiting,
+            Some(turn) if turn.state == TurnState::Pending => {
+                if self.stream.as_ref().is_some_and(|projection| {
+                    projection.attempt_id == turn.attempt_id
+                        && projection.state == StreamProjectionState::Streaming
+                }) {
+                    ChatPhase::Streaming
+                } else {
+                    ChatPhase::Waiting
+                }
+            }
             Some(_) => ChatPhase::Failed,
             None if conversation.messages.is_empty() => ChatPhase::Empty,
             None => ChatPhase::Ready,
@@ -125,6 +152,10 @@ impl ChatSnapshot {
             ConversationView::Ready { corrupted, .. } => *corrupted,
             _ => false,
         }
+    }
+
+    pub fn stream(&self) -> Option<&StreamProjection> {
+        self.stream.as_ref()
     }
 
     /// 设置入口在读取中与等待回复时禁用；对话不可用或未配置时仍可用。
@@ -185,6 +216,9 @@ pub struct ChatController {
     unavailable: Option<UnavailableReason>,
     corrupted: bool,
     loaded: bool,
+    stream: Option<StreamProjection>,
+    stream_parser: Option<StreamAccumulator>,
+    attempt_stream: bool,
 }
 
 impl ChatController {
@@ -202,12 +236,18 @@ impl ChatController {
             unavailable: None,
             corrupted: false,
             loaded: false,
+            stream: None,
+            stream_parser: None,
+            attempt_stream: false,
         }
     }
 
     /// 首次读取本机对话与设置摘要；只执行一次，不发起网络请求。
     pub fn load(&mut self) -> ChatSnapshot {
         if !self.loaded {
+            self.stream = None;
+            self.stream_parser = None;
+            self.attempt_stream = false;
             self.settings_state = self.settings.summary();
             match self.store.load() {
                 LoadOutcome::Loaded {
@@ -244,6 +284,7 @@ impl ChatController {
             loading: !self.loaded,
             settings: self.settings_state.clone(),
             conversation,
+            stream: self.stream.clone(),
         }
     }
 
@@ -271,6 +312,7 @@ impl ChatController {
             Ok(config) => config,
             Err(rejection) => return SendOutcome::Rejected(rejection),
         };
+        let stream_enabled = self.settings_state.stream_enabled();
         let mut next = current;
         let attempt_id = match next.begin_new_turn(text) {
             Ok(attempt_id) => attempt_id,
@@ -280,7 +322,8 @@ impl ChatController {
             return SendOutcome::Rejected(SendRejection::NotSaved);
         }
         self.conversation = Some(next);
-        self.dispatch(attempt_id, &config);
+        self.begin_stream_attempt(stream_enabled);
+        self.dispatch(attempt_id, &config, stream_enabled);
         SendOutcome::Accepted { attempt_id }
     }
 
@@ -307,6 +350,7 @@ impl ChatController {
             Err(SendRejection::Config) => return RetryOutcome::Rejected(RetryRejection::Config),
             Err(_) => return RetryOutcome::Rejected(RetryRejection::Unavailable),
         };
+        let stream_enabled = self.settings_state.stream_enabled();
         let mut next = current;
         let attempt_id = match next.begin_retry() {
             Ok(attempt_id) => attempt_id,
@@ -316,11 +360,37 @@ impl ChatController {
             return RetryOutcome::Rejected(RetryRejection::NotSaved);
         }
         self.conversation = Some(next);
-        self.dispatch(attempt_id, &config);
+        self.begin_stream_attempt(stream_enabled);
+        self.dispatch(attempt_id, &config, stream_enabled);
         RetryOutcome::Accepted { attempt_id }
     }
 
-    /// 处理传输回调；只有当前等待中的尝试编号才被接受，其余全部丢弃。
+    /// 处理流式数据回调；只接受当前等待中的尝试，旧/重复/终止后丢弃。
+    pub fn on_stream_data(&mut self, attempt_id: u64, data: &str) {
+        let Some(current) = self.conversation.as_ref() else {
+            return;
+        };
+        let Some(turn) = current.turn.as_ref() else {
+            return;
+        };
+        if turn.state != TurnState::Pending || turn.attempt_id != attempt_id {
+            return;
+        }
+        if !self.attempt_stream {
+            return;
+        }
+        let Some(parser) = self.stream_parser.as_mut() else {
+            return;
+        };
+        parser.on_data(data);
+        self.stream = parser.partial().map(|text| StreamProjection {
+            attempt_id,
+            text: text.to_string(),
+            state: StreamProjectionState::Streaming,
+        });
+    }
+
+    /// 处理传输终态回调；只有当前等待中的尝试编号才被接受，其余全部丢弃。
     pub fn on_result(&mut self, attempt_id: u64, result_json: &str) {
         let Some(current) = self.conversation.clone() else {
             return;
@@ -331,27 +401,81 @@ impl ChatController {
         if turn.state != TurnState::Pending || turn.attempt_id != attempt_id {
             return;
         }
-        let result = protocol::parse_transport_result(result_json)
-            .and_then(|body| protocol::parse_chat_response(&body));
-        match result {
-            Ok(content) => {
-                let mut next = current;
-                if next.complete_turn(attempt_id, content).is_err() {
+        match protocol::parse_transport_terminal(result_json) {
+            Ok(TransportTerminal::Error(code)) => {
+                self.finish_terminal_error(attempt_id, code);
+            }
+            Ok(TransportTerminal::Body(body)) => {
+                let stream_data_seen = self.attempt_stream
+                    && self
+                        .stream_parser
+                        .as_ref()
+                        .is_some_and(StreamAccumulator::saw_data);
+                if stream_data_seen {
+                    self.finish_terminal_error(attempt_id, ErrorCode::InvalidResponse);
                     return;
                 }
-                if self.store.save(&next).is_ok() {
-                    self.conversation = Some(next);
-                } else {
-                    // 回复未能落盘：丢弃回复，该轮按存储失败处理。
-                    self.fail_attempt(attempt_id, ErrorCode::Storage);
+                self.stream = None;
+                self.stream_parser = None;
+                self.attempt_stream = false;
+                let completion = protocol::parse_chat_completion(&body);
+                match completion.result {
+                    Ok(content) => self.complete_attempt(attempt_id, content),
+                    Err(code) => {
+                        self.fail_attempt_with_partial(attempt_id, code, completion.partial)
+                    }
                 }
             }
-            Err(code) => {
-                self.fail_attempt(attempt_id, code);
-                if matches!(code, ErrorCode::Config | ErrorCode::NotConfigured) {
-                    self.refresh_settings();
+            Ok(TransportTerminal::StreamEnd) => {
+                if !self.attempt_stream {
+                    self.fail_attempt(attempt_id, ErrorCode::InvalidResponse);
+                    return;
+                }
+                let Some(parser) = self.stream_parser.take() else {
+                    self.fail_attempt(attempt_id, ErrorCode::InvalidResponse);
+                    return;
+                };
+                self.attempt_stream = false;
+                let completion = parser.finish();
+                match completion.result {
+                    Ok(content) => self.complete_attempt(attempt_id, content),
+                    Err(code) => {
+                        self.fail_attempt_with_partial(attempt_id, code, completion.partial)
+                    }
                 }
             }
+            Err(code) => self.finish_terminal_error(attempt_id, code),
+        }
+    }
+
+    fn finish_terminal_error(&mut self, attempt_id: u64, terminal_code: ErrorCode) {
+        let parser_error = self
+            .stream_parser
+            .as_ref()
+            .and_then(StreamAccumulator::error);
+        let filtered = self
+            .stream_parser
+            .as_ref()
+            .is_some_and(StreamAccumulator::filtered);
+        let partial = if filtered {
+            None
+        } else {
+            self.stream_parser
+                .as_ref()
+                .and_then(|parser| parser.partial().map(str::to_string))
+        };
+        let code = parser_error.unwrap_or_else(|| {
+            if filtered {
+                ErrorCode::Filtered
+            } else {
+                terminal_code
+            }
+        });
+        let config_changed = matches!(code, ErrorCode::Config | ErrorCode::NotConfigured)
+            || matches!(terminal_code, ErrorCode::Config | ErrorCode::NotConfigured);
+        self.fail_attempt_with_partial(attempt_id, code, partial);
+        if config_changed {
+            self.refresh_settings();
         }
     }
 
@@ -366,7 +490,29 @@ impl ChatController {
         if turn.state != TurnState::Pending || turn.attempt_id != attempt_id {
             return false;
         }
-        self.fail_attempt(attempt_id, ErrorCode::Timeout);
+        let parser_error = self
+            .stream_parser
+            .as_ref()
+            .and_then(StreamAccumulator::error);
+        let filtered = self
+            .stream_parser
+            .as_ref()
+            .is_some_and(StreamAccumulator::filtered);
+        let partial = if filtered {
+            None
+        } else {
+            self.stream_parser
+                .as_ref()
+                .and_then(|parser| parser.partial().map(str::to_string))
+        };
+        let code = parser_error.unwrap_or_else(|| {
+            if filtered {
+                ErrorCode::Filtered
+            } else {
+                ErrorCode::Timeout
+            }
+        });
+        self.fail_attempt_with_partial(attempt_id, code, partial);
         true
     }
 
@@ -377,16 +523,51 @@ impl ChatController {
         model: &str,
         api_key: &str,
     ) -> SaveSettingsOutcome {
-        self.save_settings_with_effort(base_url, model, api_key, ReasoningEffortUpdate::Omitted)
+        self.save_settings_with_stream_and_effort(
+            base_url,
+            model,
+            api_key,
+            None,
+            ReasoningEffortUpdate::Omitted,
+        )
     }
 
-    /// 保存设置并提交思考强度更新；`Omitted` 保留旧值，`Clear` 显式清空。Rust 先校验，
-    /// Kotlin 权威；只读写设置文件，不碰对话、不发送。
+    /// 保存设置并显式提交流式开关；`None` 时请求省略 `streamEnabled`。
+    pub fn save_settings_with_stream(
+        &mut self,
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+        stream_enabled: Option<bool>,
+    ) -> SaveSettingsOutcome {
+        self.save_settings_with_stream_and_effort(
+            base_url,
+            model,
+            api_key,
+            stream_enabled,
+            ReasoningEffortUpdate::Omitted,
+        )
+    }
+
+    /// 保存设置并提交思考强度更新；`Omitted` 保留旧值，`Clear` 显式清空。
     pub fn save_settings_with_effort(
         &mut self,
         base_url: &str,
         model: &str,
         api_key: &str,
+        reasoning_effort: ReasoningEffortUpdate,
+    ) -> SaveSettingsOutcome {
+        self.save_settings_with_stream_and_effort(base_url, model, api_key, None, reasoning_effort)
+    }
+
+    /// 组合保存设置：流式开关与思考强度同一次原子提交。Rust 先校验，Kotlin 权威；
+    /// 只读写设置文件，不碰对话、不发送。
+    pub fn save_settings_with_stream_and_effort(
+        &mut self,
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+        stream_enabled: Option<bool>,
         reasoning_effort: ReasoningEffortUpdate,
     ) -> SaveSettingsOutcome {
         if self.has_pending_turn() {
@@ -397,6 +578,7 @@ impl ChatController {
             base_url,
             model,
             api_key,
+            stream_enabled,
             reasoning_effort,
         ) {
             Ok(validated) => validated,
@@ -451,7 +633,22 @@ impl ChatController {
             .is_some_and(|turn| turn.state == TurnState::Pending)
     }
 
-    fn dispatch(&mut self, attempt_id: u64, config: &RequestConfig) {
+    /// 当前等待中的尝试是否使用流式请求（供宿主兜底计时选择时限）。
+    pub fn pending_stream_enabled(&self) -> bool {
+        self.has_pending_turn() && self.attempt_stream
+    }
+
+    fn begin_stream_attempt(&mut self, stream_enabled: bool) {
+        self.stream = None;
+        self.attempt_stream = stream_enabled;
+        self.stream_parser = if stream_enabled {
+            Some(StreamAccumulator::new())
+        } else {
+            None
+        };
+    }
+
+    fn dispatch(&mut self, attempt_id: u64, config: &RequestConfig, stream_enabled: bool) {
         let reasoning_effort = self.settings_state.reasoning_effort();
         let body = match self
             .conversation
@@ -462,6 +659,7 @@ impl ChatController {
                 &config.base_url,
                 &config.model,
                 &context,
+                stream_enabled,
                 reasoning_effort,
             ),
             None => Err(ErrorCode::Internal),
@@ -482,7 +680,47 @@ impl ChatController {
         }
     }
 
+    fn complete_attempt(&mut self, attempt_id: u64, content: String) {
+        let Some(current) = self.conversation.clone() else {
+            return;
+        };
+        let mut next = current;
+        if next.complete_turn(attempt_id, content).is_err() {
+            return;
+        }
+        if self.store.save(&next).is_ok() {
+            self.conversation = Some(next);
+            self.stream = None;
+            self.stream_parser = None;
+            self.attempt_stream = false;
+        } else {
+            // 回复未能落盘：丢弃回复，该轮按存储失败处理。
+            self.fail_attempt(attempt_id, ErrorCode::Storage);
+        }
+    }
+
     fn fail_attempt(&mut self, attempt_id: u64, code: ErrorCode) {
+        self.fail_attempt_with_partial(attempt_id, code, None);
+    }
+
+    fn fail_attempt_with_partial(
+        &mut self,
+        attempt_id: u64,
+        code: ErrorCode,
+        partial: Option<String>,
+    ) {
+        let partial = if code == ErrorCode::Filtered {
+            None
+        } else {
+            partial.filter(|text| !text.trim().is_empty())
+        };
+        self.stream = partial.map(|text| StreamProjection {
+            attempt_id,
+            text,
+            state: StreamProjectionState::FailedPartial,
+        });
+        self.stream_parser = None;
+        self.attempt_stream = false;
         let Some(conversation) = self.conversation.as_mut() else {
             return;
         };
@@ -497,7 +735,7 @@ impl ChatController {
 mod tests {
     use super::*;
     use crate::chat::conversation::Role;
-    use crate::chat::protocol::{self, ReasoningEffort, ReasoningEffortUpdate};
+    use crate::chat::protocol::ReasoningEffort;
     use serde_json::Value;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -562,6 +800,13 @@ mod tests {
             let model = value["model"].as_str().unwrap().to_string();
             let has_key = value.get("apiKey").is_some()
                 || matches!(&fake.summary, SettingsState::Ok { has_key: true, .. });
+            let stream_enabled = match value.get("streamEnabled") {
+                Some(stream) => stream.as_bool().unwrap(),
+                None => match &fake.summary {
+                    SettingsState::Ok { stream_enabled, .. } => *stream_enabled,
+                    _ => true,
+                },
+            };
             let target = protocol::is_reasoning_effort_target(&base_url, &model);
             let old_target = matches!(
                 &fake.summary,
@@ -601,6 +846,7 @@ mod tests {
                 base_url,
                 model,
                 has_key,
+                stream_enabled,
                 reasoning_effort,
             };
             fake.summary = summary.clone();
@@ -637,7 +883,11 @@ mod tests {
     }
 
     fn ok_settings(base_url: &str, model: &str) -> SettingsState {
-        ok_settings_with_effort(base_url, model, None)
+        ok_settings_with_stream(base_url, model, true)
+    }
+
+    fn ok_settings_with_stream(base_url: &str, model: &str, stream_enabled: bool) -> SettingsState {
+        ok_settings_with_stream_and_effort(base_url, model, stream_enabled, None)
     }
 
     fn ok_settings_with_effort(
@@ -645,10 +895,20 @@ mod tests {
         model: &str,
         reasoning_effort: Option<ReasoningEffort>,
     ) -> SettingsState {
+        ok_settings_with_stream_and_effort(base_url, model, true, reasoning_effort)
+    }
+
+    fn ok_settings_with_stream_and_effort(
+        base_url: &str,
+        model: &str,
+        stream_enabled: bool,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> SettingsState {
         SettingsState::Ok {
             base_url: base_url.to_string(),
             model: model.to_string(),
             has_key: true,
+            stream_enabled,
             reasoning_effort,
         }
     }
@@ -781,6 +1041,22 @@ mod tests {
         serde_json::json!({"ok": false, "error": code}).to_string()
     }
 
+    fn stream_content(content: &str) -> String {
+        serde_json::json!({"choices": [{"delta": {"content": content}}]}).to_string()
+    }
+
+    fn stream_finish(reason: &str) -> String {
+        serde_json::json!({"choices": [{"delta": {}, "finish_reason": reason}]}).to_string()
+    }
+
+    fn stream_end_result() -> String {
+        r#"{"ok":true}"#.to_string()
+    }
+
+    fn body_result(body: &str) -> String {
+        serde_json::json!({"ok": true, "body": body}).to_string()
+    }
+
     fn body_messages(body: &str) -> Vec<(String, String)> {
         let value: Value = serde_json::from_str(body).unwrap();
         value["messages"]
@@ -833,7 +1109,7 @@ mod tests {
         assert_eq!(send.endpoint_url, "https://a.example/v1/chat/completions");
         let value: Value = serde_json::from_str(&send.request_body).unwrap();
         assert_eq!(value["model"], "m1");
-        assert_eq!(value["stream"], false);
+        assert_eq!(value["stream"], true);
         assert_eq!(
             body_messages(&send.request_body),
             vec![("user".to_string(), "hello".to_string())]
@@ -1689,6 +1965,7 @@ mod tests {
             base_url: "https://a.example".to_string(),
             model: "m".to_string(),
             has_key: false,
+            stream_enabled: true,
             reasoning_effort: None,
         })
         .load();
@@ -1706,6 +1983,7 @@ mod tests {
             base_url: "http://bad.example".to_string(),
             model: "m".to_string(),
             has_key: true,
+            stream_enabled: true,
             reasoning_effort: None,
         })
         .load();
@@ -1807,11 +2085,11 @@ mod tests {
             SaveSettingsOutcome::Busy
         );
         assert_eq!(
-            harness.controller.save_settings_with_effort(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "",
-                ReasoningEffortUpdate::Value(ReasoningEffort::Max),
+            harness.controller.save_settings_with_stream(
+                "https://a.example",
+                "m",
+                "k",
+                Some(false)
             ),
             SaveSettingsOutcome::Busy
         );
@@ -1834,48 +2112,771 @@ mod tests {
     }
 
     #[test]
+    fn streaming_lifecycle_is_in_memory_until_saved_and_ignores_stale_events() {
+        let mut harness = Harness::new(default_settings()).load();
+        assert_eq!(
+            harness.controller.send_message("hello"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["stream"], true);
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
+        assert!(harness.controller.pending_stream_enabled());
+
+        let disk_pending = harness.on_disk_bytes().unwrap();
+        harness.controller.on_stream_data(
+            1,
+            r#"{"choices":[{"delta":{"role":"assistant","content":""}}]}"#,
+        );
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
+        assert_eq!(harness.controller.snapshot().stream(), None);
+
+        harness.controller.on_stream_data(1, &stream_content("Hel"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Streaming);
+        assert_eq!(
+            snapshot.stream(),
+            Some(&StreamProjection {
+                attempt_id: 1,
+                text: "Hel".to_string(),
+                state: StreamProjectionState::Streaming,
+            })
+        );
+        assert_eq!(snapshot.pending_attempt(), Some(1));
+        assert!(!snapshot.settings_enabled());
+        assert_eq!(snapshot.messages().len(), 1);
+        assert_eq!(harness.on_disk_bytes().unwrap(), disk_pending);
+        assert_eq!(harness.sends().len(), 1);
+
+        // 其他尝试编号的数据被丢弃；投影只存在内存中。
+        harness
+            .controller
+            .on_stream_data(99, &stream_content("bad"));
+        assert_eq!(harness.controller.snapshot().stream().unwrap().text, "Hel");
+        harness.controller.on_stream_data(1, &stream_content("lo"));
+        assert_eq!(
+            harness.controller.snapshot().stream().unwrap().text,
+            "Hello"
+        );
+        assert_eq!(harness.on_disk_bytes().unwrap(), disk_pending);
+
+        harness.controller.on_stream_data(1, &stream_finish("stop"));
+        harness.controller.on_stream_data(1, "[DONE]");
+        harness.controller.on_result(1, &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Ready);
+        assert_eq!(snapshot.stream(), None);
+        assert!(!harness.controller.pending_stream_enabled());
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(snapshot.messages()[1].role, Role::Assistant);
+        assert_eq!(snapshot.messages()[1].text, "Hello");
+        let disk = harness.on_disk().unwrap();
+        assert_eq!(disk.turn, None);
+        assert_eq!(disk.messages.len(), 2);
+        assert_eq!(disk.last_attempt_id, 1);
+
+        // 重复终态与迟到数据都不会覆盖已保存消息。
+        harness
+            .controller
+            .on_stream_data(1, &stream_content("late"));
+        harness.controller.on_result(1, &stream_end_result());
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        assert_eq!(harness.controller.snapshot().messages()[1].text, "Hello");
+
+        // 后续请求只使用已保存消息。
+        assert_eq!(
+            harness.controller.send_message("next"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        assert_eq!(
+            body_messages(&harness.last_send().request_body),
+            vec![
+                ("user".to_string(), "hello".to_string()),
+                ("assistant".to_string(), "Hello".to_string()),
+                ("user".to_string(), "next".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn truncated_stream_keeps_partial_in_memory_and_new_message_clears_it() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("hi");
+        harness.controller.on_stream_data(1, &stream_content("cut"));
+        harness
+            .controller
+            .on_stream_data(1, &stream_finish("length"));
+        harness.controller.on_stream_data(1, "[DONE]");
+        harness.controller.on_result(1, &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Truncated)
+        );
+        assert_eq!(
+            snapshot.failure_message(),
+            Some("回复达到长度上限，未保存，请重试")
+        );
+        assert_eq!(snapshot.messages().len(), 1);
+        assert_eq!(
+            snapshot.stream(),
+            Some(&StreamProjection {
+                attempt_id: 1,
+                text: "cut".to_string(),
+                state: StreamProjectionState::FailedPartial,
+            })
+        );
+        let disk = harness.on_disk().unwrap();
+        assert_eq!(disk.messages.len(), 1);
+        assert_eq!(
+            disk.turn.as_ref().unwrap().error,
+            Some(ErrorCode::Truncated)
+        );
+        assert!(!String::from_utf8(harness.on_disk_bytes().unwrap())
+            .unwrap()
+            .contains("cut"));
+
+        // 进程重启后残文消失，失败轮次与已保存的用户消息保留。
+        let (mut reopened, _settings, transport) = harness.reopen(default_settings());
+        let reopened_snapshot = reopened.load();
+        assert_eq!(reopened_snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            reopened_snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Truncated)
+        );
+        assert_eq!(reopened_snapshot.stream(), None);
+        assert_eq!(reopened_snapshot.messages().len(), 1);
+        assert!(transport.0.lock().unwrap().sends.is_empty());
+
+        // 新消息清空残文；失败轮次不进入上下文。
+        assert_eq!(
+            harness.controller.send_message("next"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Waiting);
+        assert_eq!(snapshot.stream(), None);
+        assert_eq!(
+            body_messages(&harness.last_send().request_body),
+            vec![("user".to_string(), "next".to_string())]
+        );
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(snapshot.messages()[0].text, "hi");
+        assert_eq!(snapshot.messages()[1].text, "next");
+        harness
+            .controller
+            .on_stream_data(1, &stream_content("stale"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
+        assert_eq!(harness.controller.snapshot().stream(), None);
+    }
+
+    #[test]
+    fn filtered_stream_hides_partial_and_never_saves_content() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("hi");
+        harness
+            .controller
+            .on_stream_data(1, &stream_content("hidden"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Streaming);
+        harness.controller.on_stream_data(
+            1,
+            &serde_json::json!({"choices": [{"delta": {"refusal": "blocked"}}]}).to_string(),
+        );
+        assert_eq!(harness.controller.snapshot().stream(), None);
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
+        harness.controller.on_stream_data(1, &stream_finish("stop"));
+        harness.controller.on_stream_data(1, "[DONE]");
+        harness.controller.on_result(1, &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Filtered)
+        );
+        assert_eq!(
+            snapshot.failure_message(),
+            Some("回复被内容过滤拦截，未保存")
+        );
+        assert_eq!(snapshot.stream(), None);
+        assert_eq!(snapshot.messages().len(), 1);
+        assert!(!String::from_utf8(harness.on_disk_bytes().unwrap())
+            .unwrap()
+            .contains("hidden"));
+
+        // 200 JSON 的 content_filter 同样不展示残文。
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let body = r#"{"choices":[{"message":{"content":"hidden-json"},"finish_reason":"content_filter"}]}"#;
+        harness.controller.on_result(2, &body_result(body));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Filtered)
+        );
+        assert_eq!(snapshot.stream(), None);
+        assert_eq!(snapshot.messages().len(), 1);
+        assert!(!String::from_utf8(harness.on_disk_bytes().unwrap())
+            .unwrap()
+            .contains("hidden-json"));
+    }
+
+    #[test]
+    fn stream_error_beats_done_and_keeps_partial() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("hi");
+        harness
+            .controller
+            .on_stream_data(1, &stream_content("kept"));
+        harness
+            .controller
+            .on_stream_data(1, r#"{"error":{"message":"secret provider detail"}}"#);
+        harness.controller.on_stream_data(1, "[DONE]");
+        harness.controller.on_result(1, &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Server)
+        );
+        assert_eq!(snapshot.failure_message(), Some("模型服务暂时不可用"));
+        assert_eq!(
+            snapshot.stream(),
+            Some(&StreamProjection {
+                attempt_id: 1,
+                text: "kept".to_string(),
+                state: StreamProjectionState::FailedPartial,
+            })
+        );
+        assert_eq!(snapshot.messages().len(), 1);
+        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
+        assert!(!disk.contains("secret provider detail"));
+        assert!(!disk.contains("kept"));
+        // 不自动重试或补发请求。
+        assert_eq!(harness.sends().len(), 1);
+
+        // 已发生的流内错误优先于后续到达的传输错误终态。
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        harness
+            .controller
+            .on_stream_data(2, &stream_content("kept-again"));
+        harness
+            .controller
+            .on_stream_data(2, r#"{"error":{"message":"secret again"}}"#);
+        harness.controller.on_result(2, &error_result("network"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Server)
+        );
+        assert_eq!(
+            snapshot.stream().map(|projection| projection.text.as_str()),
+            Some("kept-again")
+        );
+        assert_eq!(harness.sends().len(), 2);
+    }
+
+    #[test]
+    fn stream_protocol_violation_and_missing_termination_keep_partial_with_failure_code() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("hi");
+        harness
+            .controller
+            .on_stream_data(1, &stream_content("kept"));
+        harness.controller.on_stream_data(1, &stream_finish("stop"));
+        harness
+            .controller
+            .on_stream_data(1, &stream_content("late"));
+        harness.controller.on_stream_data(1, "[DONE]");
+        harness.controller.on_result(1, &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::InvalidResponse)
+        );
+        assert_eq!(
+            snapshot.stream().map(|projection| projection.text.as_str()),
+            Some("kept")
+        );
+        assert_eq!(snapshot.messages().len(), 1);
+
+        // 干净 EOF 前既无 [DONE] 也无 finish_reason → network，残文保留。
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        harness
+            .controller
+            .on_stream_data(2, &stream_content("partial"));
+        harness.controller.on_result(2, &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Network)
+        );
+        assert_eq!(
+            snapshot.stream(),
+            Some(&StreamProjection {
+                attempt_id: 2,
+                text: "partial".to_string(),
+                state: StreamProjectionState::FailedPartial,
+            })
+        );
+
+        // 传输终态错误在已有残文时保留残文并采用传输错误码。
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 3 }
+        );
+        harness
+            .controller
+            .on_stream_data(3, &stream_content("part"));
+        harness.controller.on_result(3, &error_result("timeout"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Timeout)
+        );
+        assert_eq!(
+            snapshot.stream().map(|projection| projection.text.as_str()),
+            Some("part")
+        );
+        assert_eq!(snapshot.messages().len(), 1);
+        assert_eq!(harness.sends().len(), 3);
+    }
+
+    #[test]
+    fn streaming_save_failure_clears_projection_and_marks_storage() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("hi");
+        harness
+            .controller
+            .on_stream_data(1, &stream_content("answer"));
+        harness.controller.on_stream_data(1, &stream_finish("stop"));
+        harness.controller.on_stream_data(1, "[DONE]");
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Streaming);
+        harness.sabotage_writes();
+        harness.controller.on_result(1, &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Storage)
+        );
+        assert_eq!(snapshot.failure_message(), Some("无法保存到本机"));
+        assert_eq!(snapshot.stream(), None);
+        assert_eq!(snapshot.messages().len(), 1);
+        let disk = harness.on_disk().unwrap();
+        assert_eq!(disk.messages.len(), 1);
+        assert_eq!(disk.turn.as_ref().unwrap().state, TurnState::Pending);
+
+        harness.repair_writes();
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        harness.controller.on_result(2, &success_result("saved"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Ready);
+        assert_eq!(snapshot.messages()[1].text, "saved");
+    }
+
+    #[test]
+    fn retry_after_stream_failure_clears_projection_and_uses_current_stream_setting() {
+        let mut harness =
+            Harness::new(ok_settings_with_stream("https://a.example/v1", "m1", true)).load();
+        harness.controller.send_message("hi");
+        harness.controller.on_stream_data(1, &stream_content("cut"));
+        harness
+            .controller
+            .on_stream_data(1, &stream_finish("length"));
+        harness.controller.on_stream_data(1, "[DONE]");
+        harness.controller.on_result(1, &stream_end_result());
+        assert_eq!(
+            harness.controller.snapshot().stream(),
+            Some(&StreamProjection {
+                attempt_id: 1,
+                text: "cut".to_string(),
+                state: StreamProjectionState::FailedPartial,
+            })
+        );
+        let disk_before = harness.on_disk_bytes().unwrap();
+
+        // 设置保存成功：不清残文、不请求、不改对话文件；显式关闭流式。
+        assert_eq!(
+            harness.controller.save_settings_with_stream(
+                "https://a.example/v2",
+                "m2",
+                "",
+                Some(false)
+            ),
+            SaveSettingsOutcome::Saved(ok_settings_with_stream(
+                "https://a.example/v2",
+                "m2",
+                false
+            ))
+        );
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes().unwrap(), disk_before);
+        assert_eq!(
+            harness
+                .controller
+                .snapshot()
+                .stream()
+                .map(|p| p.text.as_str()),
+            Some("cut")
+        );
+        let request: Value = serde_json::from_str(&harness.save_requests()[0]).unwrap();
+        assert_eq!(request["streamEnabled"], false);
+        assert!(request.get("apiKey").is_none());
+
+        // 旧保存入口省略 streamEnabled 时保留当前开关。
+        assert_eq!(
+            harness
+                .controller
+                .save_settings("https://a.example/v3", "m3", ""),
+            SaveSettingsOutcome::Saved(ok_settings_with_stream(
+                "https://a.example/v3",
+                "m3",
+                false
+            ))
+        );
+        let request: Value = serde_json::from_str(&harness.save_requests()[1]).unwrap();
+        assert!(request.get("streamEnabled").is_none());
+        assert!(request.get("apiKey").is_none());
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes().unwrap(), disk_before);
+        assert_eq!(
+            harness
+                .controller
+                .snapshot()
+                .stream()
+                .map(|p| p.text.as_str()),
+            Some("cut")
+        );
+
+        // 重试：清投影、复用用户消息、使用当前配置与关闭流式，尝试编号递增。
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Waiting);
+        assert_eq!(snapshot.stream(), None);
+        assert!(!harness.controller.pending_stream_enabled());
+        assert!(!snapshot.settings_enabled());
+        let send = harness.last_send();
+        assert_eq!(send.endpoint_url, "https://a.example/v3/chat/completions");
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert_eq!(value["model"], "m3");
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![("user".to_string(), "hi".to_string())]
+        );
+        assert_eq!(harness.sends().len(), 2);
+        let disk = harness.on_disk().unwrap();
+        assert_eq!(disk.messages.len(), 1);
+        assert_eq!(disk.turn.as_ref().unwrap().attempt_id, 2);
+        assert_eq!(disk.turn.as_ref().unwrap().state, TurnState::Pending);
+
+        // 旧尝试/当前非流式尝试的流式事件与旧终态都被丢弃。
+        harness
+            .controller
+            .on_stream_data(1, &stream_content("stale"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
+        assert_eq!(harness.controller.snapshot().stream(), None);
+        harness.controller.on_result(1, &stream_end_result());
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
+        harness
+            .controller
+            .on_stream_data(2, &stream_content("ignored"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
+        assert_eq!(harness.controller.snapshot().stream(), None);
+
+        harness.controller.on_result(2, &success_result("fresh"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Ready);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(snapshot.messages()[1].text, "fresh");
+        assert_eq!(snapshot.stream(), None);
+        assert_eq!(harness.on_disk().unwrap().last_attempt_id, 2);
+        assert!(!String::from_utf8(harness.on_disk_bytes().unwrap())
+            .unwrap()
+            .contains("cut"));
+    }
+
+    #[test]
+    fn json_200_with_stream_enabled_skips_streaming_and_uses_common_classification() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("hi");
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["stream"], true);
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
+
+        let length_body = r#"{"choices":[{"message":{"content":"cut"},"finish_reason":"length"}]}"#;
+        harness.controller.on_result(1, &body_result(length_body));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Truncated)
+        );
+        assert_eq!(
+            snapshot.stream(),
+            Some(&StreamProjection {
+                attempt_id: 1,
+                text: "cut".to_string(),
+                state: StreamProjectionState::FailedPartial,
+            })
+        );
+        assert_eq!(snapshot.messages().len(), 1);
+        assert_eq!(harness.sends().len(), 1);
+        assert!(!String::from_utf8(harness.on_disk_bytes().unwrap())
+            .unwrap()
+            .contains("cut"));
+
+        // 顶层 error 不展示其响应内容。
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let error_body = r#"{"error":{"message":"secret"},"choices":[{"message":{"content":"hidden"},"finish_reason":"stop"}]}"#;
+        harness.controller.on_result(2, &body_result(error_body));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Server)
+        );
+        assert_eq!(snapshot.stream(), None);
+        assert_eq!(snapshot.messages().len(), 1);
+        assert_eq!(harness.sends().len(), 2);
+        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
+        assert!(!disk.contains("hidden"));
+        assert!(!disk.contains("secret"));
+    }
+
+    #[test]
+    fn non_stream_requests_ignore_stream_data_and_reject_sse_paths() {
+        let mut harness =
+            Harness::new(ok_settings_with_stream("https://a.example/v1", "m1", false)).load();
+        harness.controller.send_message("hi");
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert!(!harness.controller.pending_stream_enabled());
+        let disk_pending = harness.on_disk_bytes().unwrap();
+        harness
+            .controller
+            .on_stream_data(1, &stream_content("ignored"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
+        assert_eq!(harness.controller.snapshot().stream(), None);
+        assert_eq!(harness.on_disk_bytes().unwrap(), disk_pending);
+
+        harness.controller.on_result(1, &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::InvalidResponse)
+        );
+        assert_eq!(snapshot.stream(), None);
+        assert_eq!(snapshot.messages().len(), 1);
+
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        let raw_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n";
+        harness.controller.on_result(2, &body_result(raw_sse));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::InvalidResponse)
+        );
+        assert_eq!(snapshot.stream(), None);
+        assert_eq!(snapshot.messages().len(), 1);
+        assert_eq!(harness.sends().len(), 2);
+
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 3 }
+        );
+        harness.controller.on_result(3, &success_result("plain"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Ready);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(snapshot.messages()[1].text, "plain");
+        assert_eq!(snapshot.stream(), None);
+        assert_eq!(harness.sends().len(), 3);
+
+        assert_eq!(
+            harness.controller.send_message("next"),
+            SendOutcome::Accepted { attempt_id: 4 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["stream"], false);
+    }
+
+    #[test]
+    fn stream_timeout_keeps_partial_and_filtered_timeout_hides_it() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("hi");
+        harness
+            .controller
+            .on_stream_data(1, &stream_content("slow"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Streaming);
+        assert!(harness.controller.expire_attempt(1));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Timeout)
+        );
+        assert_eq!(snapshot.failure_message(), Some("等待模型回复超时"));
+        assert_eq!(
+            snapshot.stream(),
+            Some(&StreamProjection {
+                attempt_id: 1,
+                text: "slow".to_string(),
+                state: StreamProjectionState::FailedPartial,
+            })
+        );
+        assert_eq!(snapshot.messages().len(), 1);
+        assert_eq!(
+            harness.on_disk().unwrap().turn.as_ref().unwrap().error,
+            Some(ErrorCode::Timeout)
+        );
+
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        harness
+            .controller
+            .on_stream_data(2, &stream_content("hidden"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Streaming);
+        harness.controller.on_stream_data(
+            2,
+            &serde_json::json!({"choices": [{"delta": {"refusal": "blocked"}}]}).to_string(),
+        );
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
+        assert_eq!(harness.controller.snapshot().stream(), None);
+        assert!(harness.controller.expire_attempt(2));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Filtered)
+        );
+        assert_eq!(
+            snapshot.failure_message(),
+            Some("回复被内容过滤拦截，未保存")
+        );
+        assert_eq!(snapshot.stream(), None);
+        assert_eq!(snapshot.messages().len(), 1);
+        assert!(!String::from_utf8(harness.on_disk_bytes().unwrap())
+            .unwrap()
+            .contains("hidden"));
+    }
+
+    #[test]
+    fn restart_during_streaming_drops_projection_and_keeps_interrupted_turn() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("hi");
+        harness
+            .controller
+            .on_stream_data(1, &stream_content("draft"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Streaming);
+        assert_eq!(
+            harness.controller.snapshot().stream().unwrap().text,
+            "draft"
+        );
+
+        let (mut restarted, _settings, transport) = harness.reopen(default_settings());
+        let snapshot = restarted.load();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(snapshot.failure_message(), Some("上次发送未完成"));
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Interrupted)
+        );
+        assert_eq!(snapshot.stream(), None);
+        assert_eq!(snapshot.messages().len(), 1);
+        assert!(transport.0.lock().unwrap().sends.is_empty());
+        assert_eq!(
+            harness.on_disk().unwrap().turn.as_ref().unwrap().error,
+            Some(ErrorCode::Interrupted)
+        );
+
+        assert_eq!(restarted.retry(), RetryOutcome::Accepted { attempt_id: 2 });
+        assert_eq!(restarted.snapshot().phase(), ChatPhase::Waiting);
+        assert_eq!(restarted.snapshot().stream(), None);
+        assert_eq!(transport.0.lock().unwrap().sends.len(), 1);
+        restarted.on_result(2, &success_result("ok"));
+        assert_eq!(restarted.snapshot().phase(), ChatPhase::Ready);
+    }
+
+    #[test]
     fn target_reasoning_effort_request_matrix_and_non_target_omits() {
+        // stream:true/false × 目标配置低/高/最高档：顶层 reasoning_effort 正确且 stream 保持。
         for (effort, wire) in [
             (ReasoningEffort::Low, "low"),
             (ReasoningEffort::High, "high"),
             (ReasoningEffort::Max, "max"),
         ] {
-            let mut harness = Harness::new(ok_settings_with_effort(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                Some(effort),
-            ))
-            .load();
-            assert_eq!(
-                harness.controller.snapshot().settings.reasoning_effort(),
-                Some(effort)
-            );
-            assert_eq!(
-                harness.controller.send_message("hi"),
-                SendOutcome::Accepted { attempt_id: 1 }
-            );
-            let send = harness.last_send();
-            let value: Value = serde_json::from_str(&send.request_body).unwrap();
-            assert_eq!(value["reasoning_effort"], wire);
-            assert_eq!(value["stream"], false);
-            let object = value.as_object().unwrap();
-            assert_eq!(object.len(), 4);
-            for forbidden in [
-                "system",
-                "thinking",
-                "temperature",
-                "top_p",
-                "reasoning_content",
-                "stream_options",
-                "tools",
-            ] {
-                assert!(
-                    !object.contains_key(forbidden),
-                    "unexpected field {forbidden}"
+            for stream in [false, true] {
+                let mut harness = Harness::new(ok_settings_with_stream_and_effort(
+                    "https://api.deepseek.com",
+                    "deepseek-flash",
+                    stream,
+                    Some(effort),
+                ))
+                .load();
+                assert_eq!(
+                    harness.controller.snapshot().settings.reasoning_effort(),
+                    Some(effort)
                 );
+                assert_eq!(
+                    harness.controller.snapshot().settings.stream_enabled(),
+                    stream
+                );
+                assert_eq!(
+                    harness.controller.send_message("hi"),
+                    SendOutcome::Accepted { attempt_id: 1 }
+                );
+                let send = harness.last_send();
+                let value: Value = serde_json::from_str(&send.request_body).unwrap();
+                assert_eq!(value["reasoning_effort"], wire);
+                assert_eq!(value["stream"], stream);
+                let object = value.as_object().unwrap();
+                assert_eq!(object.len(), 4);
+                for forbidden in [
+                    "system",
+                    "thinking",
+                    "temperature",
+                    "top_p",
+                    "reasoning_content",
+                    "stream_options",
+                    "tools",
+                ] {
+                    assert!(
+                        !object.contains_key(forbidden),
+                        "unexpected field {forbidden}"
+                    );
+                }
+                harness.controller.on_result(1, &success_result("ok"));
+                assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
             }
-            harness.controller.on_result(1, &success_result("ok"));
-            assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
         }
 
         // 非规范化目标在请求前按现有规则规范化，档位保持生效。
@@ -1897,14 +2898,24 @@ mod tests {
         let value: Value = serde_json::from_str(&send.request_body).unwrap();
         assert_eq!(value["model"], "deepseek-flash");
         assert_eq!(value["reasoning_effort"], "max");
+        assert_eq!(value["stream"], true);
 
-        // 目标配置默认档位：省略。
-        let mut default = Harness::new(default_settings()).load();
-        default.controller.send_message("hi");
-        let value: Value = serde_json::from_str(&default.last_send().request_body).unwrap();
-        assert_eq!(value.as_object().unwrap().len(), 3);
-        assert!(!value.as_object().unwrap().contains_key("reasoning_effort"));
-        assert!(!value.as_object().unwrap().contains_key("system"));
+        // 目标配置默认档位：省略 reasoning_effort，stream 保持。
+        for stream in [false, true] {
+            let mut default = Harness::new(ok_settings_with_stream_and_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                stream,
+                None,
+            ))
+            .load();
+            default.controller.send_message("hi");
+            let value: Value = serde_json::from_str(&default.last_send().request_body).unwrap();
+            assert_eq!(value.as_object().unwrap().len(), 3);
+            assert!(!value.as_object().unwrap().contains_key("reasoning_effort"));
+            assert!(!value.as_object().unwrap().contains_key("system"));
+            assert_eq!(value["stream"], stream);
+        }
 
         // 非目标配置（含旧名/其他主机/路径）即使摘要带档位也不发送。
         for (base, model) in [
@@ -1913,28 +2924,32 @@ mod tests {
             ("https://api.deepseek.com", "deepseek-v4-pro"),
             ("https://proxy.example/v1", "deepseek-flash"),
         ] {
-            let mut harness = Harness::new(ok_settings_with_effort(
-                base,
-                model,
-                Some(ReasoningEffort::Max),
-            ))
-            .load();
-            assert_eq!(
-                harness.controller.snapshot().settings.reasoning_effort(),
-                None
-            );
-            assert_eq!(
-                harness.controller.send_message("hi"),
-                SendOutcome::Accepted { attempt_id: 1 }
-            );
-            let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-            let object = value.as_object().unwrap();
-            assert_eq!(object.len(), 3, "{base} / {model}");
-            assert!(!object.contains_key("reasoning_effort"), "{base} / {model}");
-            assert!(!object.contains_key("system"));
-            assert_eq!(harness.sends().len(), 1);
-            harness.controller.on_result(1, &success_result("ok"));
-            assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+            for stream in [false, true] {
+                let mut harness = Harness::new(ok_settings_with_stream_and_effort(
+                    base,
+                    model,
+                    stream,
+                    Some(ReasoningEffort::Max),
+                ))
+                .load();
+                assert_eq!(
+                    harness.controller.snapshot().settings.reasoning_effort(),
+                    None
+                );
+                assert_eq!(
+                    harness.controller.send_message("hi"),
+                    SendOutcome::Accepted { attempt_id: 1 }
+                );
+                let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+                let object = value.as_object().unwrap();
+                assert_eq!(object.len(), 3, "{base} / {model}");
+                assert!(!object.contains_key("reasoning_effort"), "{base} / {model}");
+                assert!(!object.contains_key("system"));
+                assert_eq!(value["stream"], stream);
+                assert_eq!(harness.sends().len(), 1);
+                harness.controller.on_result(1, &success_result("ok"));
+                assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+            }
         }
     }
 
@@ -1969,6 +2984,7 @@ mod tests {
         );
         let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
         assert_eq!(value["reasoning_effort"], "max");
+        assert_eq!(value["stream"], true);
         harness.controller.on_result(1, &success_result("a1"));
 
         // 旧保存入口省略 reasoningEffort：目标/目标缺省保留旧档位，且不发送、不改历史。
@@ -2030,6 +3046,7 @@ mod tests {
         let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
         assert_eq!(value.as_object().unwrap().len(), 3);
         assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(value["stream"], true);
         harness.controller.on_result(3, &success_result("a3"));
 
         // 显式设置低/高：只影响之后的发送，不触发请求或修改历史。
@@ -2094,6 +3111,7 @@ mod tests {
         );
         let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
         assert_eq!(value["reasoning_effort"], "max");
+        assert_eq!(value["stream"], true);
         harness.controller.on_result(1, &error_result("rejected"));
         let snapshot = harness.controller.snapshot();
         assert_eq!(snapshot.phase(), ChatPhase::Failed);
@@ -2163,6 +3181,7 @@ mod tests {
         let send = harness.last_send();
         let value: Value = serde_json::from_str(&send.request_body).unwrap();
         assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(value["stream"], true);
         assert_eq!(
             body_messages(&send.request_body),
             vec![("user".to_string(), "hi".to_string())]
@@ -2211,6 +3230,7 @@ mod tests {
         let send = harness.last_send();
         let value: Value = serde_json::from_str(&send.request_body).unwrap();
         assert_eq!(value["reasoning_effort"], "high");
+        assert_eq!(value["stream"], true);
         assert_eq!(
             body_messages(&send.request_body),
             vec![
@@ -2223,6 +3243,167 @@ mod tests {
         harness.controller.on_result(4, &success_result("done"));
         assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
         assert_eq!(harness.controller.snapshot().messages().len(), 4);
+    }
+
+    #[test]
+    fn combined_save_and_rejected_single_request_use_current_stream_and_effort() {
+        let mut harness = Harness::new(default_settings()).load();
+        let disabled_high = ok_settings_with_stream_and_effort(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            false,
+            Some(ReasoningEffort::High),
+        );
+        assert_eq!(
+            harness.controller.save_settings_with_stream_and_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "sk-combined",
+                Some(false),
+                ReasoningEffortUpdate::Value(ReasoningEffort::High),
+            ),
+            SaveSettingsOutcome::Saved(disabled_high.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert_eq!(request["apiKey"], "sk-combined");
+        assert_eq!(request["streamEnabled"], false);
+        assert_eq!(request["reasoningEffort"], "high");
+        assert_eq!(harness.controller.snapshot().settings, disabled_high);
+        assert_eq!(harness.sends().len(), 0);
+
+        // 传输层将 HTTP 400/422 等映射为 rejected；Rust 控制器只做单次失败，不自动降级或重试。
+        assert_eq!(
+            harness.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert_eq!(value["reasoning_effort"], "high");
+        harness.controller.on_result(1, &error_result("rejected"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Rejected)
+        );
+        assert_eq!(snapshot.settings, disabled_high);
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.save_calls(), 1);
+
+        // 手动重试仍使用当前配置，不自动降级档位或流式开关。
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert_eq!(value["reasoning_effort"], "high");
+        assert_eq!(harness.sends().len(), 2);
+        harness.controller.on_result(2, &error_result("rejected"));
+        assert_eq!(harness.sends().len(), 2);
+
+        // 改回默认档位并开启流式：手动重试使用当前配置，不带 reasoning_effort。
+        let default_stream = ok_settings_with_stream_and_effort(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            true,
+            None,
+        );
+        assert_eq!(
+            harness.controller.save_settings_with_stream_and_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "",
+                Some(true),
+                ReasoningEffortUpdate::Clear,
+            ),
+            SaveSettingsOutcome::Saved(default_stream.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert_eq!(request["streamEnabled"], true);
+        assert!(request["reasoningEffort"].is_null());
+        assert_eq!(harness.controller.snapshot().settings, default_stream);
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 3 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["stream"], true);
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(harness.sends().len(), 3);
+        harness.controller.on_result(3, &success_result("ok"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+    }
+
+    #[test]
+    fn max_effort_stream_uses_existing_content_limit_and_expiry_layers() {
+        let max_settings = ok_settings_with_effort(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            Some(ReasoningEffort::Max),
+        );
+        let mut harness = Harness::new(max_settings.clone()).load();
+        assert_eq!(
+            harness.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["stream"], true);
+        assert_eq!(value["reasoning_effort"], "max");
+
+        // 内容限额复用既有流式累计器：每帧 50k/35k 远低于传输单帧 64 KiB 上限，
+        // 无需等待即可触发 TooLarge，并保留溢出前已累计的残文。
+        for size in [50_000, 50_000, 50_000, 50_000, 35_000, 35_000] {
+            harness
+                .controller
+                .on_stream_data(1, &stream_content(&"a".repeat(size)));
+        }
+        harness.controller.on_result(1, &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::TooLarge)
+        );
+        assert_eq!(snapshot.messages().len(), 1);
+        let stream = snapshot.stream().unwrap();
+        assert_eq!(stream.attempt_id, 1);
+        assert_eq!(stream.state, StreamProjectionState::FailedPartial);
+        assert_eq!(stream.text.len(), 235_000);
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.controller.snapshot().settings, max_settings);
+
+        // 超时继续复用既有控制器到期/过滤分层，不重复传输层长等待。
+        assert_eq!(
+            harness.controller.send_message("second"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        harness
+            .controller
+            .on_stream_data(2, &stream_content("slow"));
+        assert!(harness.controller.expire_attempt(2));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Timeout)
+        );
+        assert_eq!(snapshot.failure_message(), Some("等待模型回复超时"));
+        assert_eq!(
+            snapshot.stream(),
+            Some(&StreamProjection {
+                attempt_id: 2,
+                text: "slow".to_string(),
+                state: StreamProjectionState::FailedPartial,
+            })
+        );
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(harness.controller.snapshot().settings, max_settings);
     }
 
     #[test]
@@ -2280,6 +3461,7 @@ mod tests {
         let value: Value = serde_json::from_str(&missing.last_send().request_body).unwrap();
         assert_eq!(value.as_object().unwrap().len(), 3);
         assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(value["stream"], true);
         missing.controller.on_result(1, &success_result("ok"));
 
         let target_max = ok_settings_with_effort(
@@ -2465,6 +3647,7 @@ mod tests {
         let value: Value = serde_json::from_str(&send.request_body).unwrap();
         assert!(value.get("reasoning_effort").is_none());
         assert_eq!(value["model"], "deepseek-v4-flash");
+        assert_eq!(value["stream"], true);
         assert_eq!(
             body_messages(&send.request_body),
             vec![("user".to_string(), "hi".to_string())]

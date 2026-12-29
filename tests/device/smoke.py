@@ -1,8 +1,8 @@
 """Exercise a frozen release APK on Mina's dedicated test AVD.
 
-Run = host acceptance on a release candidate: cold start, maintenance page,
-local diagnostics export, and system back navigation. The home page is asserted
-to show the chat card before maintenance and to contain no 2048/demo entry.
+Run = host acceptance on a release candidate: cold start directly to chat
+(wordmark + More menu), maintenance via More, in-page export feedback, and
+system back navigation. No old home page or 2048/demo entry is allowed.
 """
 
 import argparse

@@ -1,8 +1,10 @@
 package com.jerry.mina
 
 import android.app.AlertDialog
+import android.content.res.Configuration
 import android.content.Intent
 import android.os.Bundle
+import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import com.jerry.mina.chat.ChatBridge
 import com.jerry.mina.diagnostics.DiagnosticEvents
@@ -11,6 +13,7 @@ import dev.dioxus.main.WryActivity
 
 class MainActivity : WryActivity() {
     private var chatBridge: ChatBridge? = null
+    private var webView: WebView? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // WryActivity.onCreate 会启动 Rust 线程，先初始化私有目录和崩溃记录。
@@ -34,6 +37,27 @@ class MainActivity : WryActivity() {
                 }
             }
         )
+    }
+
+    override fun onWebViewCreate(webView: WebView) {
+        super.onWebViewCreate(webView)
+        this.webView = webView
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Manifest 声明了 fontScale，切换系统字号不会重建 Activity；既有 WebView 的 textZoom
+        // 不会随配置自动更新，这里按冷启动相同的 fontScale 百分比同步并触发当前页重排。
+        applyFontScale(newConfig.fontScale)
+    }
+
+    private fun applyFontScale(fontScale: Float) {
+        val target = webView ?: return
+        // 与 WebView 默认逻辑一致，textZoom 是绝对百分比而非叠加增量。
+        val textZoom = (fontScale * 100).toInt()
+        if (target.settings.textZoom != textZoom) {
+            target.settings.textZoom = textZoom
+        }
     }
 
     private fun showCrashReminder() {

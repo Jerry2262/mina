@@ -22,6 +22,12 @@ use std::sync::{Mutex, OnceLock};
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(target_os = "android")]
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "android")]
+const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+
+#[cfg(target_os = "android")]
 use self::controller::{
     ChatController, RetryOutcome, RetryRejection, SaveSettingsOutcome, SendOutcome, SendRejection,
 };
@@ -43,8 +49,16 @@ enum Command {
         base_url: String,
         model: String,
         api_key: String,
+        stream_enabled: Option<bool>,
         reasoning_effort: ReasoningEffortUpdate,
         reply: oneshot::Sender<SaveSettingsOutcome>,
+    },
+    StreamData {
+        attempt_id: u64,
+        data: String,
+    },
+    FlushStream {
+        attempt_id: u64,
     },
     Result {
         attempt_id: u64,
@@ -65,7 +79,7 @@ struct Runtime {
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 /// 首次进入对话页时启动进程内工作线程并读取本机对话与配置；只启动一次。
-/// 首页不调用这里，因此不会在启动时访问密钥。
+/// 冷启动直接进入对话主界面，因此启动时会读取本机配置摘要（不发起网络请求）。
 #[cfg(target_os = "android")]
 pub fn start() -> Option<mpsc::UnboundedReceiver<ChatSnapshot>> {
     let runtime = RUNTIME.get_or_init(|| {
@@ -96,67 +110,146 @@ fn worker_loop(
         Box::new(android::AndroidSettingsGateway),
         Box::new(android::AndroidTransportGateway),
     );
-    controller.load();
-    let _ = ui_tx.send(controller.snapshot());
+    let initial = controller.load();
+    let _ = ui_tx.send(initial.clone());
+    let mut last_sent = initial;
+    let mut last_stream_emit: Option<Instant> = None;
+    let mut flush_pending: Option<u64> = None;
     while let Some(command) = cmd_rx.blocking_recv() {
         match command {
             Command::Send { text, reply } => {
                 let outcome = controller.send_message(&text);
                 if let SendOutcome::Accepted { attempt_id } = outcome {
-                    schedule_expiry(cmd_tx.clone(), attempt_id);
+                    last_stream_emit = None;
+                    flush_pending = None;
+                    schedule_expiry(
+                        cmd_tx.clone(),
+                        attempt_id,
+                        controller.pending_stream_enabled(),
+                    );
                 }
-                let _ = ui_tx.send(controller.snapshot());
+                publish_snapshot(&ui_tx, &mut last_sent, &controller);
                 let _ = reply.send(outcome);
             }
             Command::Retry { reply } => {
                 let outcome = controller.retry();
                 if let RetryOutcome::Accepted { attempt_id } = outcome {
-                    schedule_expiry(cmd_tx.clone(), attempt_id);
+                    last_stream_emit = None;
+                    flush_pending = None;
+                    schedule_expiry(
+                        cmd_tx.clone(),
+                        attempt_id,
+                        controller.pending_stream_enabled(),
+                    );
                 }
-                let _ = ui_tx.send(controller.snapshot());
+                publish_snapshot(&ui_tx, &mut last_sent, &controller);
                 let _ = reply.send(outcome);
             }
             Command::SaveSettings {
                 base_url,
                 model,
                 api_key,
+                stream_enabled,
                 reasoning_effort,
                 reply,
             } => {
-                let outcome = controller.save_settings_with_effort(
+                let outcome = controller.save_settings_with_stream_and_effort(
                     &base_url,
                     &model,
                     &api_key,
+                    stream_enabled,
                     reasoning_effort,
                 );
-                let _ = ui_tx.send(controller.snapshot());
+                publish_snapshot(&ui_tx, &mut last_sent, &controller);
                 let _ = reply.send(outcome);
+            }
+            Command::StreamData { attempt_id, data } => {
+                controller.on_stream_data(attempt_id, &data);
+                let snapshot = controller.snapshot();
+                if snapshot != last_sent {
+                    let now = Instant::now();
+                    let due = last_stream_emit.map_or(true, |last| {
+                        now.duration_since(last) >= STREAM_FLUSH_INTERVAL
+                    });
+                    if due {
+                        let _ = ui_tx.send(snapshot.clone());
+                        last_sent = snapshot;
+                        last_stream_emit = Some(now);
+                        flush_pending = None;
+                    } else if flush_pending != Some(attempt_id) {
+                        schedule_flush(cmd_tx.clone(), attempt_id);
+                        flush_pending = Some(attempt_id);
+                    }
+                }
+            }
+            Command::FlushStream { attempt_id } => {
+                let due = last_stream_emit.map_or(true, |last| {
+                    Instant::now().duration_since(last) >= STREAM_FLUSH_INTERVAL
+                });
+                if due && flush_pending == Some(attempt_id) {
+                    flush_pending = None;
+                    let snapshot = controller.snapshot();
+                    if snapshot != last_sent {
+                        let _ = ui_tx.send(snapshot.clone());
+                        last_sent = snapshot;
+                        last_stream_emit = Some(Instant::now());
+                    }
+                }
             }
             Command::Result {
                 attempt_id,
                 result_json,
             } => {
                 controller.on_result(attempt_id, &result_json);
-                let _ = ui_tx.send(controller.snapshot());
+                if !controller.pending_stream_enabled() {
+                    last_stream_emit = None;
+                    flush_pending = None;
+                }
+                publish_snapshot(&ui_tx, &mut last_sent, &controller);
             }
             Command::Expire { attempt_id } => {
                 if controller.expire_attempt(attempt_id) {
-                    let _ = ui_tx.send(controller.snapshot());
+                    last_stream_emit = None;
+                    flush_pending = None;
+                    publish_snapshot(&ui_tx, &mut last_sent, &controller);
                 }
             }
         }
     }
 }
 
-/// 100 秒兜底计时：传输层应在 90 秒内断开并回调；只在回调丢失时标记超时。
+/// 兜底计时：非流式 100 秒（传输层 90 秒 + 余量）；流式 310 秒（总时限 300 秒 + 余量）。
 #[cfg(target_os = "android")]
-fn schedule_expiry(cmd_tx: mpsc::UnboundedSender<Command>, attempt_id: u64) {
+fn schedule_expiry(cmd_tx: mpsc::UnboundedSender<Command>, attempt_id: u64, streaming: bool) {
+    let wait = if streaming { 310 } else { 100 };
     let _ = std::thread::Builder::new()
         .name("mina-chat-timer".to_string())
         .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(100));
+            std::thread::sleep(Duration::from_secs(wait));
             let _ = cmd_tx.send(Command::Expire { attempt_id });
         });
+}
+
+/// 合并高频流式增量：约 50ms 发一次刷新，首段与终态立即刷新。
+#[cfg(target_os = "android")]
+fn schedule_flush(cmd_tx: mpsc::UnboundedSender<Command>, attempt_id: u64) {
+    let _ = std::thread::Builder::new()
+        .name("mina-chat-flush".to_string())
+        .spawn(move || {
+            std::thread::sleep(STREAM_FLUSH_INTERVAL);
+            let _ = cmd_tx.send(Command::FlushStream { attempt_id });
+        });
+}
+
+#[cfg(target_os = "android")]
+fn publish_snapshot(
+    ui_tx: &mpsc::UnboundedSender<ChatSnapshot>,
+    last_sent: &mut ChatSnapshot,
+    controller: &ChatController,
+) {
+    let snapshot = controller.snapshot();
+    let _ = ui_tx.send(snapshot.clone());
+    *last_sent = snapshot;
 }
 
 #[cfg(target_os = "android")]
@@ -194,7 +287,30 @@ pub fn request_save_settings(
     model: String,
     api_key: String,
 ) -> oneshot::Receiver<SaveSettingsOutcome> {
-    request_save_settings_with_effort(base_url, model, api_key, ReasoningEffortUpdate::Omitted)
+    request_save_settings_with_stream_and_effort(
+        base_url,
+        model,
+        api_key,
+        None,
+        ReasoningEffortUpdate::Omitted,
+    )
+}
+
+#[cfg(target_os = "android")]
+/// 界面显式提交流式开关；`None` 时请求省略 `streamEnabled`。
+pub fn request_save_settings_with_stream(
+    base_url: String,
+    model: String,
+    api_key: String,
+    stream_enabled: Option<bool>,
+) -> oneshot::Receiver<SaveSettingsOutcome> {
+    request_save_settings_with_stream_and_effort(
+        base_url,
+        model,
+        api_key,
+        stream_enabled,
+        ReasoningEffortUpdate::Omitted,
+    )
 }
 
 #[cfg(target_os = "android")]
@@ -205,6 +321,18 @@ pub fn request_save_settings_with_effort(
     api_key: String,
     reasoning_effort: ReasoningEffortUpdate,
 ) -> oneshot::Receiver<SaveSettingsOutcome> {
+    request_save_settings_with_stream_and_effort(base_url, model, api_key, None, reasoning_effort)
+}
+
+#[cfg(target_os = "android")]
+/// 组合保存：流式开关与思考强度一次提交，供设置页使用。
+pub fn request_save_settings_with_stream_and_effort(
+    base_url: String,
+    model: String,
+    api_key: String,
+    stream_enabled: Option<bool>,
+    reasoning_effort: ReasoningEffortUpdate,
+) -> oneshot::Receiver<SaveSettingsOutcome> {
     let (reply, rx) = oneshot::channel();
     match RUNTIME.get() {
         Some(runtime) => {
@@ -212,6 +340,7 @@ pub fn request_save_settings_with_effort(
                 base_url,
                 model,
                 api_key,
+                stream_enabled,
                 reasoning_effort,
                 reply,
             });
@@ -221,6 +350,16 @@ pub fn request_save_settings_with_effort(
         }
     }
     rx
+}
+
+/// Kotlin 流式数据回调只快速入队；工作线程按顺序合并刷新。
+#[cfg(target_os = "android")]
+pub(super) fn enqueue_stream_data(attempt_id: u64, data: String) {
+    if let Some(runtime) = RUNTIME.get() {
+        let _ = runtime
+            .cmd_tx
+            .send(Command::StreamData { attempt_id, data });
+    }
 }
 
 /// Kotlin 传输回调只快速入队；工作线程按顺序处理，不阻塞、不碰界面。

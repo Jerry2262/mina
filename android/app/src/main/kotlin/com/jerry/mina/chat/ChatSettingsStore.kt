@@ -14,6 +14,7 @@ internal data class ChatSettings(
     val apiKey: String,
     val source: String,
     val reasoningEffort: String? = null,
+    val streamEnabled: Boolean = true,
 )
 
 /**
@@ -68,12 +69,14 @@ internal class ChatSettingsStore(
                 ReasoningEffortUpdate.Clear -> null
                 is ReasoningEffortUpdate.Value -> update.value
             }
+            val streamEnabled = request.streamEnabled ?: current?.streamEnabled ?: true
             val settings = ChatSettings(
-                request.baseUrl.canonical,
-                request.model,
-                key,
-                request.baseUrl.source,
-                reasoningEffort,
+                baseUrl = request.baseUrl.canonical,
+                model = request.model,
+                apiKey = key,
+                source = request.baseUrl.source,
+                reasoningEffort = reasoningEffort,
+                streamEnabled = streamEnabled,
             )
             val plaintext = encodeSettings(settings)
             writer(file, seal(plaintext, requireExistingKey = current != null))
@@ -127,6 +130,7 @@ internal class ChatSettingsStore(
             .put("model", settings.model)
             .put("api_key", settings.apiKey)
         effectiveReasoningEffort(settings)?.let { json.put("reasoning_effort", it) }
+        json.put("stream_enabled", settings.streamEnabled)
         return json.toString().toByteArray(Charsets.UTF_8)
     }
 
@@ -142,7 +146,15 @@ internal class ChatSettingsStore(
                 ChatRules.isValidReasoningEffort(it) &&
                     ChatRules.isReasoningEffortTarget(base.canonical, model)
             }
-            ChatSettings(base.canonical, model, apiKey, base.source, reasoningEffort)
+            val streamEnabled = (json.opt("stream_enabled") as? Boolean) ?: true
+            ChatSettings(
+                baseUrl = base.canonical,
+                model = model,
+                apiKey = apiKey,
+                source = base.source,
+                reasoningEffort = reasoningEffort,
+                streamEnabled = streamEnabled,
+            )
         } catch (_: Exception) {
             null
         }
@@ -155,6 +167,7 @@ internal class ChatSettingsStore(
             .put("model", settings.model)
             .put("hasKey", settings.apiKey.isNotEmpty())
         effectiveReasoningEffort(settings)?.let { json.put("reasoningEffort", it) }
+        json.put("streamEnabled", settings.streamEnabled)
         return json
     }
 
@@ -176,7 +189,11 @@ internal class ChatSettingsStore(
             val apiKey = if (rawKey == null || rawKey.isBlank()) null else ChatRules.normalizeApiKey(rawKey) ?: return null
             val target = ChatRules.isReasoningEffortTarget(base.canonical, model)
             val reasoningEffort = parseReasoningEffortUpdate(json, target) ?: return null
-            SaveRequest(base, model, apiKey, reasoningEffort)
+            val streamEnabled = when {
+                !json.has("streamEnabled") -> null
+                else -> json.opt("streamEnabled") as? Boolean ?: return null
+            }
+            SaveRequest(base, model, apiKey, reasoningEffort, streamEnabled)
         } catch (_: Exception) {
             null
         }
@@ -204,6 +221,7 @@ internal class ChatSettingsStore(
         val model: String,
         val apiKey: String?,
         val reasoningEffort: ReasoningEffortUpdate,
+        val streamEnabled: Boolean?,
     )
 
     private sealed interface State {
