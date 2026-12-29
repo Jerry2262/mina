@@ -156,7 +156,7 @@
   <text x="790" y="1002" class="small">用户开启“主题图标”且 launcher 支持时，系统用壁纸与主题为该 m 着色；</text>
   <text x="790" y="1026" class="small">若用户未开启或 launcher 不支持，则显示普通彩色自适应图标。</text>
   <text x="790" y="1060" class="small">Android 16 QPR 2 起，系统也会为未提供单色层的应用自动设主题；</text>
-  <text x="790" y="1084" class="small">本设计仍提供单色层，保证 Android 13 至 15 的主题入口与轮廓可控。</text>
+  <text x="790" y="1084" class="small">本设计仍提供单色层，使 Android 16 QPR 2 之前的主题入口与轮廓可控。</text>
 
   <line x1="48" y1="1138" x2="1552" y2="1138" class="rule"/>
   <text x="48" y="1154" class="tiny">#12 设计稿 · 裁切/主题形状为示意，真实效果以 launcher 为准 · 最终视觉待用户确认</text>

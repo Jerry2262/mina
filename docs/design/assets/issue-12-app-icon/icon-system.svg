@@ -74,7 +74,7 @@
   </g>
 
   <!-- construction annotations -->
-  <text x="612" y="616" class="tiny">外圈 18dp 遮罩边距 · 虚线内 72dp 可见视口 · 圆内 66dp 安全区</text>
+  <text x="612" y="616" class="tiny">外圈 18dp 遮罩边距 · 虚线内 72dp 可见视口 · 66dp 安全区（按圆形校核）</text>
   <text x="1010" y="256" class="strong">原创 m</text>
   <text x="1010" y="288" class="label">两段圆拱 + 三条圆头竖笔；笔画 12dp，圆头收笔。</text>
   <text x="1010" y="318" class="label">图形边界约 54 × 51dp，完整落在 66dp 安全区内；</text>

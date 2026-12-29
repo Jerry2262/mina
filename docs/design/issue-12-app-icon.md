@@ -127,7 +127,7 @@ flowchart LR
 
 - 官方 Image Asset Studio 预览的圆形、squircle、圆角方形、方形及 full-bleed 均作为设计验收范围；预览板中的 squircle/圆角方形为近似示意，真实形状由 OEM/launcher 决定。水滴形未出现在官方预览列表中，不写成平台保证；若目标 launcher 提供该形状，实现验收时追加实测。
 - 48dp 是 launcher 入口基准尺寸；预览板同时给出 1× 实际大小与 3× 放大检查。m 的笔画不依赖颜色或细线，纸底提供稳定轮廓。
-- Android 13+ 主题图标：官方要求自适应图标 + `monochrome` 层，并由用户开启、launcher 支持；未提供单色层时，Android 13 至 15 不显示主题图标；Android 16 QPR 2 起系统会自动为未提供单色层的图标设主题。本稿提供单色 m，不把主题图标出现写成必然结果。
+- Android 13+ 主题图标：官方要求自适应图标 + `monochrome` 层，并由用户开启、launcher 支持；未提供单色层时，低于 Android 16 QPR 2 的设备不显示主题图标；Android 16 QPR 2 起系统会自动为未提供单色层的图标设主题。本稿提供单色 m，不把主题图标出现写成必然结果。
 - 圆形、squircle、圆角方形、方形和 full-bleed 预览均为设计示意，不作为真机截图或 launcher 行为证据。
 
 ### 4.5 五密度 legacy 兜底
