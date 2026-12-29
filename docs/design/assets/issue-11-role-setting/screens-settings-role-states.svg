@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1168" height="1040" viewBox="0 0 1168 1040" font-family="'Noto Sans CJK SC', 'Noto Sans SC', sans-serif">
+  <defs>
+    <g id="field-normal">
+      <rect x="16" y="42" width="328" height="112" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1"/>
+    </g>
+    <g id="save-primary">
+      <rect x="16" y="286" width="328" height="48" rx="14" fill="#6B513C"/>
+      <text x="180" y="316" font-size="16" font-weight="600" fill="#FFF9F2" text-anchor="middle">保存</text>
+    </g>
+    <g id="helper">
+      <text x="16" y="176" font-size="13" fill="#6E6257">描述你希望 mina 保持的身份、语气或回答方式；</text>
+      <text x="16" y="196" font-size="13" fill="#6E6257">留空则使用默认设置。</text>
+      <text x="16" y="220" font-size="13" fill="#6E6257">最多 2000 字</text>
+    </g>
+  </defs>
+
+  <rect width="1168" height="1040" fill="#E7DFD3"/>
+  <text x="32" y="42" font-size="18" font-weight="600" fill="#3E352D">设置 · 角色设定字段状态</text>
+  <text x="1136" y="42" font-size="13" fill="#6E6257" text-anchor="end">沿用 #13 字段 / 错误面板 / 按钮与 token；不新增视觉体系</text>
+
+  <!-- Empty / cleared -->
+  <g transform="translate(32 68)">
+    <rect width="536" height="462" rx="18" fill="#FFFDF8" stroke="#E0D5C5"/>
+    <text x="24" y="34" font-size="17" font-weight="600" fill="#3E352D">01 · 空 / 清空</text>
+    <g transform="translate(24 56)">
+      <rect width="360" height="360" rx="16" fill="#FAF8EF" stroke="#E0D5C5"/>
+      <text x="16" y="32" font-size="14" font-weight="600" fill="#3E352D">角色设定</text>
+      <use href="#field-normal"/>
+      <text x="30" y="70" font-size="16" fill="#6E6257">例如：说话温和、简洁的陪伴者。</text>
+      <use href="#helper"/>
+      <use href="#save-primary"/>
+    </g>
+    <text x="404" y="104" font-size="13" fill="#3E352D">留空 = 清空</text>
+    <text x="404" y="130" font-size="13" fill="#6E6257">全空白也按清空</text>
+    <text x="404" y="160" font-size="13" fill="#6E6257">后续请求不带</text>
+    <text x="404" y="186" font-size="13" fill="#6E6257">system 消息</text>
+    <text x="404" y="216" font-size="13" fill="#6E6257">保存后再次打开</text>
+    <text x="404" y="242" font-size="13" fill="#6E6257">回读为空</text>
+  </g>
+
+  <!-- Validation error -->
+  <g transform="translate(600 68)">
+    <rect width="536" height="462" rx="18" fill="#FFFDF8" stroke="#E0D5C5"/>
+    <text x="24" y="34" font-size="17" font-weight="600" fill="#3E352D">02 · 校验失败</text>
+    <g transform="translate(24 56)">
+      <rect width="360" height="360" rx="16" fill="#FAF8EF" stroke="#E0D5C5"/>
+      <text x="16" y="32" font-size="14" font-weight="600" fill="#3E352D">角色设定</text>
+      <use href="#field-normal"/>
+      <text x="30" y="70" font-size="16" fill="#3E352D">你是一位说话温和、简洁的陪伴者。</text>
+      <text x="30" y="96" font-size="16" fill="#3E352D">先听完我的想法，再给出建议；</text>
+      <text x="30" y="122" font-size="16" fill="#3E352D">不要替我下结论，也不要反复追问。</text>
+      <use href="#helper"/>
+      <rect x="16" y="236" width="328" height="44" rx="12" fill="#F9E5DF"/>
+      <text x="30" y="264" font-size="14" fill="#9B3A2A">角色设定最多 2000 字</text>
+      <use href="#save-primary"/>
+    </g>
+    <text x="404" y="104" font-size="13" fill="#3E352D">超长 / 非法字符</text>
+    <text x="404" y="130" font-size="13" fill="#6E6257">拒绝保存并提示</text>
+    <text x="404" y="160" font-size="13" fill="#6E6257">保留全部输入</text>
+    <text x="404" y="186" font-size="13" fill="#6E6257">旧设置不变</text>
+    <text x="404" y="216" font-size="13" fill="#6E6257">非法字符文案：</text>
+    <text x="404" y="242" font-size="13" fill="#6E6257">角色设定包含</text>
+    <text x="404" y="268" font-size="13" fill="#6E6257">不支持的字符</text>
+  </g>
+
+  <!-- Saving -->
+  <g transform="translate(32 550)">
+    <rect width="536" height="462" rx="18" fill="#FFFDF8" stroke="#E0D5C5"/>
+    <text x="24" y="34" font-size="17" font-weight="600" fill="#3E352D">03 · 保存中</text>
+    <g transform="translate(24 56)">
+      <rect width="360" height="360" rx="16" fill="#FAF8EF" stroke="#E0D5C5"/>
+      <text x="16" y="32" font-size="14" font-weight="600" fill="#3E352D">角色设定</text>
+      <rect x="16" y="42" width="328" height="112" rx="12" fill="#E8DFD3" stroke="#D9CCBC" stroke-width="1"/>
+      <text x="30" y="70" font-size="16" fill="#9A8C7E">你是一位说话温和、简洁的陪伴者。</text>
+      <text x="30" y="96" font-size="16" fill="#9A8C7E">先听完我的想法，再给出建议；</text>
+      <text x="30" y="122" font-size="16" fill="#9A8C7E">不要替我下结论，也不要反复追问。</text>
+      <use href="#helper"/>
+      <rect x="16" y="286" width="328" height="48" rx="14" fill="#E8DFD3"/>
+      <text x="180" y="316" font-size="16" font-weight="600" fill="#9A8C7E" text-anchor="middle">正在保存…</text>
+    </g>
+    <text x="404" y="104" font-size="13" fill="#3E352D">全部字段与返回禁用</text>
+    <text x="404" y="130" font-size="13" fill="#6E6257">按钮：正在保存…</text>
+    <text x="404" y="160" font-size="13" fill="#6E6257">仅写设置文件</text>
+    <text x="404" y="186" font-size="13" fill="#6E6257">不发起模型请求</text>
+    <text x="404" y="216" font-size="13" fill="#6E6257">保存中忽略返回</text>
+  </g>
+
+  <!-- Save failure -->
+  <g transform="translate(600 550)">
+    <rect width="536" height="462" rx="18" fill="#FFFDF8" stroke="#E0D5C5"/>
+    <text x="24" y="34" font-size="17" font-weight="600" fill="#3E352D">04 · 保存失败</text>
+    <g transform="translate(24 56)">
+      <rect width="360" height="360" rx="16" fill="#FAF8EF" stroke="#E0D5C5"/>
+      <text x="16" y="32" font-size="14" font-weight="600" fill="#3E352D">角色设定</text>
+      <use href="#field-normal"/>
+      <text x="30" y="70" font-size="16" fill="#3E352D">你是一位说话温和、简洁的陪伴者。</text>
+      <text x="30" y="96" font-size="16" fill="#3E352D">先听完我的想法，再给出建议；</text>
+      <text x="30" y="122" font-size="16" fill="#3E352D">不要替我下结论，也不要反复追问。</text>
+      <use href="#helper"/>
+      <rect x="16" y="236" width="328" height="44" rx="12" fill="#F9E5DF"/>
+      <text x="30" y="264" font-size="14" fill="#9B3A2A">保存失败，请稍后重试</text>
+      <use href="#save-primary"/>
+    </g>
+    <text x="404" y="104" font-size="13" fill="#3E352D">错误面板提示</text>
+    <text x="404" y="130" font-size="13" fill="#6E6257">保留全部输入</text>
+    <text x="404" y="160" font-size="13" fill="#6E6257">旧设置不变</text>
+    <text x="404" y="186" font-size="13" fill="#6E6257">不自动请求</text>
+    <text x="404" y="216" font-size="13" fill="#6E6257">不静默截断角色</text>
+  </g>
+</svg>
