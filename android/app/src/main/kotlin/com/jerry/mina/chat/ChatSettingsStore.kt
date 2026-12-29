@@ -13,6 +13,7 @@ internal data class ChatSettings(
     val model: String,
     val apiKey: String,
     val source: String,
+    val streamEnabled: Boolean = true,
 )
 
 /**
@@ -53,7 +54,14 @@ internal class ChatSettingsStore(
                 current == null || sourceChanged -> return failure("key_required")
                 else -> current.apiKey
             }
-            val settings = ChatSettings(request.baseUrl.canonical, request.model, key, request.baseUrl.source)
+            val streamEnabled = request.streamEnabled ?: current?.streamEnabled ?: true
+            val settings = ChatSettings(
+                request.baseUrl.canonical,
+                request.model,
+                key,
+                request.baseUrl.source,
+                streamEnabled,
+            )
             val plaintext = encodeSettings(settings)
             writer(file, seal(plaintext, requireExistingKey = current != null))
             JSONObject()
@@ -104,6 +112,7 @@ internal class ChatSettingsStore(
         .put("base_url", settings.baseUrl)
         .put("model", settings.model)
         .put("api_key", settings.apiKey)
+        .put("stream_enabled", settings.streamEnabled)
         .toString()
         .toByteArray(Charsets.UTF_8)
 
@@ -115,7 +124,8 @@ internal class ChatSettingsStore(
             val base = ChatRules.parseBaseUrl(json.opt("base_url") as? String ?: return null) ?: return null
             val model = ChatRules.normalizeModel(json.opt("model") as? String ?: return null) ?: return null
             val apiKey = ChatRules.normalizeApiKey(json.opt("api_key") as? String ?: return null) ?: return null
-            ChatSettings(base.canonical, model, apiKey, base.source)
+            val streamEnabled = (json.opt("stream_enabled") as? Boolean) ?: true
+            ChatSettings(base.canonical, model, apiKey, base.source, streamEnabled)
         } catch (_: Exception) {
             null
         }
@@ -126,6 +136,7 @@ internal class ChatSettingsStore(
         .put("baseUrl", settings.baseUrl)
         .put("model", settings.model)
         .put("hasKey", settings.apiKey.isNotEmpty())
+        .put("streamEnabled", settings.streamEnabled)
 
     private fun parseSaveRequest(requestJson: String): SaveRequest? {
         return try {
@@ -137,7 +148,11 @@ internal class ChatSettingsStore(
                 else -> json.opt("apiKey") as? String ?: return null
             }
             val apiKey = if (rawKey == null || rawKey.isBlank()) null else ChatRules.normalizeApiKey(rawKey) ?: return null
-            SaveRequest(base, model, apiKey)
+            val streamEnabled = when {
+                !json.has("streamEnabled") -> null
+                else -> json.opt("streamEnabled") as? Boolean ?: return null
+            }
+            SaveRequest(base, model, apiKey, streamEnabled)
         } catch (_: Exception) {
             null
         }
@@ -145,7 +160,12 @@ internal class ChatSettingsStore(
 
     private fun failure(code: String): String = "{\"ok\":false,\"error\":\"$code\"}"
 
-    private data class SaveRequest(val baseUrl: ChatRules.BaseUrl, val model: String, val apiKey: String?)
+    private data class SaveRequest(
+        val baseUrl: ChatRules.BaseUrl,
+        val model: String,
+        val apiKey: String?,
+        val streamEnabled: Boolean?,
+    )
 
     private sealed interface State {
         data object Missing : State
