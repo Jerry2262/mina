@@ -319,7 +319,9 @@ pub fn ChatPage(
     }
 }
 
-/// 设置页：打开时读取当前摘要预填；API Key 始终为空；保存期间禁用输入和返回。
+/// 设置页：打开时读取当前摘要预填；API Key 只显示本次新输入（单行可见文本，
+/// 关闭自动填充、拼写、自动纠正与自动大写，不自动读取剪贴板），已保存密钥不回显；
+/// 保存期间禁用输入和返回。
 #[component]
 pub fn SettingsPage(
     snapshot: Signal<ChatSnapshot>,
@@ -416,8 +418,12 @@ pub fn SettingsPage(
                     }
                     input {
                         class: "settings-input",
-                        r#type: "password",
+                        r#type: "text",
                         autocomplete: "off",
+                        autocorrect: "off",
+                        autocapitalize: "off",
+                        spellcheck: "false",
+                        inputmode: "text",
                         placeholder: key_placeholder,
                         value: "{key_value}",
                         disabled: saving(),

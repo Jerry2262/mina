@@ -5,6 +5,7 @@
 """
 
 import time
+import xml.etree.ElementTree as ET
 
 from harness import (CHAT_ENTRY_LABELS, MAINTENANCE_LABEL, node_bounds,
                      node_center, pkg_nodes, require, until)
@@ -24,8 +25,9 @@ ERROR_SERVER_HINTS = ('模型服务暂时不可用',)
 ERROR_KEY_REQUIRED_HINTS = ('更换基础地址后需要重新输入 API Key', '重新输入 API Key')
 ERROR_NOT_SAVED_HINTS = ('消息未保存，未发送',)
 ERROR_TIMEOUT_HINTS = ('等待模型回复超时',)
+ERROR_SETTINGS_SAVE_FAILED_HINTS = ('保存失败，请稍后重试',)
 SAVED_KEY_TEXTS = ('已保存',)
-# 空密码输入框在无障碍树中可能只暴露占位文案；这些都不是已保存的密钥。
+# 空 API Key 输入框在无障碍树中可能只暴露占位文案；这些都不是已保存的密钥。
 KEY_PLACEHOLDER_TEXTS = ('', 'API Key', 'API 密钥', '密钥', '请输入 API Key',
                          '已保存，留空则保持不变')
 DEFAULT_BASE_URL = 'https://api.deepseek.com'
@@ -53,6 +55,10 @@ def _node_now(device, labels, exact):
                 if matched:
                     return node
     return None
+
+
+def all_nodes(device):
+    return list(ET.fromstring(device.dump_hierarchy()).iter('node'))
 
 
 def _find_text_or_reason(device, labels, exact, timeout, reason):
@@ -170,9 +176,10 @@ def _field_selector(session, name):
 
 
 def set_settings_field(session, name, value, timeout=8):
-    """把设置页字段改为 value；对非密钥字段读回验证。"""
+    """把设置页字段改为 value，并读回确认（API Key 输入现已可见）。"""
     node = settings_fields(session, timeout)[name]
     device = session.device
+    index = {'base': 0, 'model': 1, 'key': 2}[name]
     device.click(*node_center(node))
     time.sleep(0.2)
     try:
@@ -186,18 +193,124 @@ def set_settings_field(session, name, value, timeout=8):
                 raise RuntimeError('设置页密钥输入失败') from None
             raise
     time.sleep(0.3)
-    if name != 'key':
-        index = {'base': 0, 'model': 1}[name]
+    current = field_texts(session)[index]
+    if current != value:
+        device.click(*node_center(editable_nodes(device)[index]))
+        time.sleep(0.2)
+        device.send_keys(value, clear=True)
+        time.sleep(0.3)
         current = field_texts(session)[index]
-        if current != value:
-            device.click(*node_center(editable_nodes(device)[index]))
-            time.sleep(0.2)
-            device.send_keys(value, clear=True)
-            time.sleep(0.3)
-            current = field_texts(session)[index]
-            require(current == value,
-                    f'设置页{name}字段未接受输入（期望长度 {len(value)}，实际长度 {len(current)}）')
+    require(current == value,
+            f'设置页{name}字段未接受输入（期望长度 {len(value)}，实际长度 {len(current)}）')
+    if name == 'key':
+        assert_key_input_visible(session, value)
     settings_fields(session, timeout)
+
+
+def _key_value_visible(session, value):
+    texts = field_texts(session)
+    return len(texts) >= 3 and texts[2] == value
+
+
+def _wait_key_value(session, value, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _key_value_visible(session, value):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def assert_key_input_visible(session, value):
+    """断言 API Key 是可见文本输入：无 password 掩码属性、有可见边界并完整显示测试密钥。"""
+    nodes = editable_nodes(session.device)
+    require(len(nodes) == 3,
+            f'设置页输入框数量不符：期望 3，实际 {len(nodes)}')
+    node = nodes[2]
+    x0, y0, x1, y1 = node_bounds(node)
+    require(x1 > x0 and y1 > y0, 'API Key 输入框没有有效可见边界')
+    require((node.get('password') or '').lower() != 'true',
+            'API Key 输入框仍为 password 掩码')
+    require(node.get('enabled') != 'false', 'API Key 输入框不可编辑')
+    text = (node.get('text') or '').strip()
+    require(text == value,
+            'API Key 输入框未完整显示测试密钥：'
+            f'期望长度 {len(value)}，实际长度 {len(text)}')
+    return node
+
+
+def _click_paste_menu(session, timeout=2.5):
+    labels = ('Paste', '粘贴', '貼上')
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for node in all_nodes(session.device):
+            for attribute in ('text', 'content-desc'):
+                value = (node.get(attribute) or '').strip()
+                if value in labels:
+                    session.device.click(*node_center(node))
+                    return True
+        time.sleep(0.15)
+    return False
+
+
+def _clear_system_clipboard(session, secret):
+    device = session.device
+    for value in ('', ' '):
+        try:
+            device.set_clipboard(value)
+        except Exception:
+            continue
+        try:
+            return device.clipboard != secret
+        except Exception:
+            return False
+    return False
+
+
+def paste_settings_key_from_system_clipboard(session, value, timeout=20):
+    """把假 Key 放入 Android 系统剪贴板，再用系统粘贴写入 API Key 输入框。
+
+    不调用 ACTION_SET_TEXT / set_text；粘贴后必须完整可见（长度与内容一致）。
+    返回实际生效的系统粘贴方式，供验收证据记录。
+    """
+    device = session.device
+    settings_fields(session)
+    node = settings_fields(session)['key']
+    x, y = node_center(node)
+    method = None
+    try:
+        device.set_clipboard(value)
+        require(device.clipboard == value,
+                'Android 系统剪贴板未保留完整假 API Key')
+        device.click(x, y)
+        time.sleep(0.4)
+        # 优先使用系统剪贴板粘贴通道（Ctrl+V 注入当前焦点输入框）。
+        try:
+            device.jsonrpc.pasteClipboard()
+        except Exception:
+            pass
+        if _wait_key_value(session, value, 4):
+            method = 'system-clipboard-paste'
+        if method is None:
+            # 备选真实系统交互：长按输入框，选择系统菜单中的粘贴。
+            device.long_click(x, y, duration=0.8)
+            if _click_paste_menu(session) and _wait_key_value(session, value, 5):
+                method = 'long-press-menu'
+        if method is None:
+            # 备选：向聚焦输入框发送 Android KEYCODE_PASTE。
+            try:
+                session.adb('shell', 'input', 'keyevent', '279')
+            except Exception:
+                pass
+            if _wait_key_value(session, value, 5):
+                method = 'keyevent-paste'
+    finally:
+        cleared = _clear_system_clipboard(session, value)
+    require(method is not None,
+            '系统剪贴板粘贴未将完整假 API Key 写入输入框')
+    assert_key_input_visible(session, value)
+    require(cleared, '测试结束前未能清除系统剪贴板中的假 API Key')
+    return method
 
 
 def open_settings(session, timeout=8):
@@ -210,6 +323,15 @@ def save_settings(session, timeout=10):
     click_text(session, SAVE_TEXTS, timeout=timeout, reason='设置页未找到保存按钮')
     until(lambda: on_chat_page(session.device),
           '保存设置后未回到对话页（可能保存失败，检查界面）', timeout)
+
+
+def save_settings_failed(session, hints, timeout=10):
+    """点击保存并断言仍停留设置页且显示固定失败提示。"""
+    click_text(session, SAVE_TEXTS, timeout=timeout, reason='设置页未找到保存按钮')
+    _find_text_or_reason(session.device, hints, False, timeout,
+                         '保存失败时未显示预期提示')
+    require(not on_chat_page(session.device), '保存失败后不应离开设置页')
+    require(has_text(session.device, SAVE_TEXTS), '保存失败后设置页保存按钮应保持可用')
 
 
 def chat_input_node(session, timeout=10):

@@ -42,6 +42,7 @@ EVENTS_PATH = 'no_backup/events.json'
 OLD_SAVE_PATH = 'files/mina_save_v1.json'
 OLD_SAVE = (b'{"version":1,"board":[2,4,8,16,32,64,128,256,0,0,0,0,0,0,0,0],'
             b'"score":128,"best_score":512}')
+LONG_KEY_RANDOM_BYTES = 300
 ENDPOINT = '/v1/chat/completions'
 ALLOWED_EVENTS = frozenset({
     'start', 'maintenance_open', 'update_check', 'update_ready', 'update_failed',
@@ -68,7 +69,7 @@ class ChatRun:
         self.completed = []
         self.scenarios = []
         self.all_keys = tuple(self.keys[name] for name in
-                              ('a1', 'a2', 'a3', 'b', 'b2', 'a4', 'a5'))
+                              ('a1', 'a2', 'a3', 'b', 'b2', 'a4', 'a5', 'a6'))
 
     # ---- 通用断言与取证 ---------------------------------------------------
     def pass_scenario(self, name):
@@ -250,7 +251,15 @@ class ChatRun:
 
         ui.set_settings_field(session, 'base', self.base_a)
         ui.set_settings_field(session, 'model', self.models['a'])
-        ui.set_settings_field(session, 'key', self.keys['a1'])
+        paste_method = ui.paste_settings_key_from_system_clipboard(
+            session, self.keys['a1'])
+        ui.assert_key_input_visible(session, self.keys['a1'])
+        pasted = ui.field_texts(session)
+        require(len(pasted) >= 3 and pasted[2] == self.keys['a1'],
+                '系统剪贴板粘贴后 API Key 输入框未完整显示较长的测试密钥')
+        visible_key_length = len(pasted[2])
+        # 设备验收阶段直接核对截图中的测试密钥可见性（不增加 OCR 等复杂度）。
+        session.device.screenshot(str(self.out / 'key-visible.png'))
         ui.save_settings(session)
         ui.chat_input_node(session)
         self.require_no_requests(0, 0, '保存设置')
@@ -262,9 +271,20 @@ class ChatRun:
         require(ui.saved_key_shown(session),
                 '已保存密钥时设置页未显示“已保存”')
         ui.ui_lacks(session, self.keys['a1'], '设置页回显了假密钥')
+        (self.out / 'key-visible.json').write_text(json.dumps({
+            'systemPasteMethod': paste_method,
+            'fakeKeyLength': len(self.keys['a1']),
+            'visibleKeyLength': visible_key_length,
+            'visibleFullValue': True,
+            'notPasswordMasked': True,
+            'screenshot': 'key-visible.png',
+            'clearedAfterSave': True,
+            'echoedAfterReopen': False,
+            'clipboardCleared': True,
+        }, ensure_ascii=False, indent=2) + '\n')
         ui.leave_settings(session)
-        self.pass_scenario('未配置→设置页默认预填→覆盖成本地假服务并保存；'
-                           '保存不联网、密钥不回显')
+        self.pass_scenario('未配置→设置页默认预填→系统剪贴板粘贴较长的测试密钥并保存；'
+                           '整串可见、保存清空不回显、不联网')
 
     def scenario_first_send(self):
         session = self.session
@@ -782,6 +802,54 @@ class ChatRun:
         self.pass_scenario('90 秒超时后立即重试：新结果保留，旧请求迟到结果被丢弃，'
                            '用户消息不重复且不自动重发')
 
+    def scenario_settings_save_failure(self):
+        session = self.session
+        ui.open_settings(session)
+        texts = ui.field_texts(session)
+        require(texts[0] == self.base_a and texts[1] == self.models['a'],
+                '保存失败测试前设置页预填与已保存配置不符')
+        require(ui.is_empty_key_field(texts[2]),
+                '保存失败测试前 API Key 输入框应为空')
+        ui.set_settings_field(session, 'key', self.keys['a6'])
+        require(ui.field_texts(session)[2] == self.keys['a6'],
+                '保存前新输入的 API Key 未完整可见')
+        mode = session.private_mode('no_backup/chat')
+        require(re.fullmatch(r'[0-7]{3,4}', mode),
+                f'无法读取 chat 目录权限：{mode!r}')
+        mark_a, mark_b = self.marks()
+        try:
+            session.private_chmod('no_backup/chat', '555')
+            ui.save_settings_failed(session, ui.ERROR_SETTINGS_SAVE_FAILED_HINTS)
+            ui.assert_key_input_visible(session, self.keys['a6'])
+            require(ui.saved_key_shown(session),
+                    '设置保存失败后旧密钥的“已保存”状态不应丢失')
+            require(not ui.on_chat_page(session.device),
+                    '设置保存失败后不应离开设置页')
+            self.require_no_requests(mark_a, mark_b, '设置保存失败')
+        finally:
+            session.private_chmod('no_backup/chat', mode)
+        ui.save_settings(session)
+        self.require_no_requests(mark_a, mark_b, '恢复可写后重新保存设置')
+        ui.open_settings(session)
+        texts = ui.field_texts(session)
+        require(texts[0] == self.base_a and texts[1] == self.models['a'],
+                '重新保存后设置页预填与配置不符')
+        require(ui.is_empty_key_field(texts[2]),
+                '重新保存成功后 API Key 输入框应清空')
+        require(ui.saved_key_shown(session), '重新保存后应显示“已保存”')
+        ui.ui_lacks(session, self.keys['a6'], '保存成功后设置页回显了新密钥')
+        (self.out / 'key-save-failure.json').write_text(json.dumps({
+            'errorText': '保存失败，请稍后重试',
+            'keyRetainedOnFailure': True,
+            'notPasswordMasked': True,
+            'saveSucceededAfterRestore': True,
+            'clearedAfterSave': True,
+            'echoedAfterReopen': False,
+        }, ensure_ascii=False, indent=2) + '\n')
+        ui.leave_settings(session)
+        self.pass_scenario('设置保存失败：新输入的可见 Key 保留、旧“已保存”状态保留；'
+                           '恢复可写后重试保存成功并清空、不回显')
+
     def scenario_privacy(self):
         session = self.session
         ui.open_settings(session)
@@ -914,6 +982,7 @@ class ChatRun:
         self.scenario_config_recovery()
         self.scenario_presend_write_failure()
         self.scenario_timeout_late_result()
+        self.scenario_settings_save_failure()
         self.scenario_privacy()
         return self.scenarios
 
@@ -935,13 +1004,14 @@ def execute(apk, out, serial, avd, chat_dir):
     print(f'{serial} 调试包聊天验收 APK sha256={digest} 证据目录：{out}', flush=True)
     session = Session(apk, out, digest, serial, avd)
     keys = {
-        'a1': 'sk-mina-test-a1-' + secrets.token_urlsafe(18),
+        'a1': 'sk-mina-test-a1-' + secrets.token_urlsafe(LONG_KEY_RANDOM_BYTES),
         'a2': 'sk-mina-test-a2-' + secrets.token_urlsafe(18),
         'a3': 'sk-mina-test-a3-' + secrets.token_urlsafe(18),
         'b': 'sk-mina-test-b-' + secrets.token_urlsafe(18),
         'b2': 'sk-mina-test-b2-' + secrets.token_urlsafe(18),
         'a4': 'sk-mina-test-a4-' + secrets.token_urlsafe(18),
         'a5': 'sk-mina-test-a5-' + secrets.token_urlsafe(18),
+        'a6': 'sk-mina-test-a6-' + secrets.token_urlsafe(24),
     }
     models = {'a': 'mina-test-model-a', 'b': 'mina-test-model-b'}
     status = 'FAIL'
