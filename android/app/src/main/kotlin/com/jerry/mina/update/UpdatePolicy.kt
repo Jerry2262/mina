@@ -42,15 +42,27 @@ internal data class Update(val versionName: String, val versionCode: Long, val s
             archive.versionCode == versionCode && versionCode > installed.versionCode &&
             installed.signers.isNotEmpty() && archive.signers == installed.signers
 
-    fun copyVerified(input: InputStream, output: OutputStream) {
+    fun copyVerified(
+        input: InputStream,
+        output: OutputStream,
+        onProgress: (Long) -> Unit = {},
+        onVerifying: () -> Unit = {},
+    ) {
         val hash = MessageDigest.getInstance("SHA-256")
-        require(copyBounded(input, DigestOutputStream(output, hash), size) == size)
+        val total = copyBounded(input, DigestOutputStream(output, hash), size, onProgress)
+        onVerifying()
+        require(total == size)
         require(hash.digest().joinToString("") { "%02x".format(it) } == sha256)
     }
 }
 
 // 不依赖 Content-Length：分块传输、声明长度错误和用户离开页面都必须安全终止。
-internal fun copyBounded(input: InputStream, output: OutputStream, limit: Long): Long {
+internal fun copyBounded(
+    input: InputStream,
+    output: OutputStream,
+    limit: Long,
+    onProgress: (Long) -> Unit = {},
+): Long {
     val buffer = ByteArray(32 * 1024)
     var total = 0L
     while (true) {
@@ -60,5 +72,6 @@ internal fun copyBounded(input: InputStream, output: OutputStream, limit: Long):
         total += count
         require(total <= limit)
         output.write(buffer, 0, count)
+        onProgress(total)
     }
 }
