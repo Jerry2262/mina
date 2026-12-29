@@ -214,9 +214,9 @@ class StreamingRun:
                 '对话消息与预期不符：期望角色 '
                 f'{[role for role, _ in pairs]}，实际角色 '
                 f'{[role for role, _ in actual]}，条数 {len(actual)}（期望 {len(pairs)}）')
-        for needle in (self.key, self.base, self.prefix):
+        for needle in (self.key, self.base):
             require(needle not in json.dumps(convo, ensure_ascii=False),
-                    '对话文件包含假密钥、测试服务地址或消息正文标记')
+                    '对话文件包含假密钥或测试服务地址')
 
     def assert_turn(self, convo, state, error):
         turn = convo.get('turn')
@@ -280,6 +280,38 @@ class StreamingRun:
         require(self.server.count() == mark,
                 f'{reason}时假服务出现额外请求：期望 {mark}，实际 {self.server.count()}')
 
+    def capture(self, name):
+        self.session.device.screenshot(str(self.out / f'{name}.png'))
+        (self.out / f'{name}.xml').write_text(self.session.device.dump_hierarchy())
+
+    def long_partial_badge_reachable(self, name):
+        """失败面板/重试已在视口时，上滚确认长残文顶部的“未完成 · 未保存”标记可读。"""
+        session = self.session
+        for _ in range(8):
+            try:
+                ui._find_chat_text(
+                    session, PARTIAL_HINTS, False, 0.8, '未找到可见的残文徽标',
+                    require_full=True)
+                self.capture(f'{name}-badge')
+                return True
+            except TimeoutError:
+                session.device.swipe(540, 500, 540, 1900, duration=0.3)
+                time.sleep(0.4)
+        return False
+
+    def scroll_back_to_retry(self, timeout=15):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                ui._find_chat_text(
+                    self.session, ('重试',), True, 1.0, '未找到可见的重试按钮',
+                    require_full=True)
+                return
+            except TimeoutError:
+                self.session.device.swipe(540, 1900, 540, 500, duration=0.3)
+                time.sleep(0.4)
+        raise RuntimeError('上滚查看长残文徽标后未能滚回重试按钮')
+
     def configure(self):
         session = self.session
         ui.wait_unconfigured(session)
@@ -287,6 +319,9 @@ class StreamingRun:
         ui.set_settings_field(session, 'base', self.base)
         ui.set_settings_field(session, 'model', self.model)
         ui.paste_settings_key_from_system_clipboard(session, self.key)
+        # 长 API Key 粘贴后输入法/焦点过渡可能吞掉紧随其后的保存点击（#13 同屏保存可达）。
+        ui.hide_keyboard_if_shown(session)
+        time.sleep(0.4)
         ui.save_settings(session)
         ui.wait_chat_page(session)
         ui.wait_empty(session)
@@ -316,8 +351,28 @@ class StreamingRun:
             self.server.respond_sse_script(script)
         else:
             self.server.respond_json(json_payload)
-        ui.click_retry(self.session)
-        record = self.server.wait_for_request(mark, timeout=20)
+        record = None
+        last_error = None
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            if self.server.count() > mark:
+                record = self.server.wait_for_request(mark, timeout=2)
+                break
+            try:
+                # 精确命中“重试”按钮；失败文案“请重试”不能被当作按钮。
+                node = ui._find_chat_text(
+                    self.session, ('重试',), True, 4, '未找到可见的重试按钮',
+                    require_full=True)
+                self.session.device.click(*node_center(node))
+            except Exception as error:
+                last_error = error
+            try:
+                record = self.server.wait_for_request(mark, timeout=3)
+                break
+            except TimeoutError:
+                continue
+        if record is None:
+            raise TimeoutError(f'点击重试后假服务未收到新请求：{last_error}')
         self.assert_request(record, user, stream=stream, context=list(self.saved))
         return mark, record
 
@@ -340,6 +395,7 @@ class StreamingRun:
         ui.wait_contains(session, part1, timeout=10, reason='首段内容未在终态前显示')
         require(not record.completed, '首段显示时服务端请求已结束，不能证明增量显示')
         ui.ui_lacks(session, part2, '终态前界面已出现未发送的最终内容')
+        self.capture('typical-streaming-first-chunk')
         # 首段只存在内存投影：对话文件只有用户消息且 turn=pending，不含助手内容。
         convo = until(self._pending_user_only, '流式期间对话文件未保持 pending 且无助手消息',
                      10)
@@ -353,6 +409,7 @@ class StreamingRun:
         ui.wait_contains(session, part2, timeout=25, reason='后台返回后未完成流式内容')
         ui.wait_contains(session, reply, timeout=20, reason='完成后未显示完整回复')
         self.wait_convo([('user', user), ('assistant', reply)])
+        self.capture('typical-complete')
         record = self.server.wait_for_request_completed(mark, timeout=20)
         require(record.json.get('stream') is True, '请求 stream 不是 true')
         self.no_extra_request(mark + 1, '流式正常完成')
@@ -361,6 +418,7 @@ class StreamingRun:
         session.launch()
         ui.wait_chat_page(session)
         ui.wait_contains(session, reply, timeout=15, reason='重开对话后未显示已保存回复')
+        self.capture('typical-reopened')
         self.no_extra_request(mark + 1, '重开对话')
         self.pass_scenario('首段早于终态；流式投影不落盘；后台返回继续；完成只保存一条；'
                            '重开可见且不自动重发')
@@ -421,6 +479,7 @@ class StreamingRun:
         ui.wait_hint(session, ui.ERROR_SERVER_HINTS, '流内 error 未显示固定服务失败文案',
                      timeout=12)
         ui.wait_contains(session, partial, timeout=10, reason='失败后未显示未保存残文')
+        self.capture('partial-error')
         self.wait_turn(self.saved + [('user', user)], 'server')
         self.no_extra_request(mark + 1, '流内 error 失败')
         # 手动重试：同一用户消息、无重复用户、旧残文不作为上下文，一次新请求。
@@ -446,6 +505,7 @@ class StreamingRun:
         ui.wait_hint(session, TRUNCATED_HINTS, 'length 未显示固定截断文案', timeout=12)
         ui.wait_hint(session, PARTIAL_HINTS, 'length 未显示未保存残文标记', timeout=12)
         ui.wait_contains(session, partial, timeout=10, reason='截断后未显示残文')
+        self.capture('truncated-failure')
         self.wait_turn(self.saved + [('user', user)], 'truncated')
         self.no_extra_request(mark + 1, '截断失败')
         reply = f'{self.prefix}-retry-after-truncated'
@@ -475,6 +535,7 @@ class StreamingRun:
         require(not _has_any_text(session.device, PARTIAL_HINTS),
                 '内容过滤失败不应显示未保存残文/残文标记')
         ui.ui_lacks(session, hidden, '被过滤内容出现在界面/无障碍树中')
+        self.capture('filtered-failure')
         self.wait_turn(self.saved + [('user', user)], 'filtered')
         self.no_extra_request(mark + 1, '内容过滤失败')
         reply = f'{self.prefix}-retry-after-filtered'
@@ -524,6 +585,7 @@ class StreamingRun:
                      timeout=5)
         require(not _has_any_text(session.device, STREAMING_HINTS),
                 '200 JSON 兼容路径不应进入“正在回复”流式状态')
+        self.capture('json200-waiting')
         ui.wait_contains(session, reply, timeout=15, reason='200 JSON 兼容未显示完整回复')
         self.wait_convo(self.saved + [('user', user), ('assistant', reply)])
         self.server.wait_for_request_completed(mark, timeout=10)
@@ -543,6 +605,7 @@ class StreamingRun:
         record = self.server.wait_for_request(mark, timeout=20)
         self.assert_request(record, user, stream=True, context=list(self.saved))
         ui.wait_hint(session, REJECTED_HINTS, '400 未显示固定拒绝文案', timeout=12)
+        self.capture('strict-400-failure')
         self.wait_turn(self.saved + [('user', user)], 'rejected')
         self.no_extra_request(mark + 1, '严格 400 失败')
         # 用户关闭“流式输出”后手动重试：stream:false 完整 JSON，成功保存。
@@ -725,7 +788,11 @@ class StreamingRun:
                        interval=2.0)
         ui.wait_hint(session, ui.ERROR_TIMEOUT_HINTS, 'SSE 总时限超时未显示固定文案',
                      timeout=15)
-        ui.wait_hint(session, PARTIAL_HINTS, 'SSE 总时限超时未显示未保存残文', timeout=10)
+        # 长残文的徽标在残文气泡顶部；自动滚到失败面板/重试后可能需上滚，要求存在与可读，
+        # 同时失败面板与重试仍必须出现在视口内（上一行已断言）。
+        require(self.long_partial_badge_reachable('timeout-total'),
+                'SSE 总时限超时未在界面/无障碍树标出未保存残文')
+        self.scroll_back_to_retry()
         self.no_extra_request(mark + 1, 'SSE 总时限超时失败')
         reply = f'{self.prefix}-retry-total'
         script2 = sc.typical_sse_script(
