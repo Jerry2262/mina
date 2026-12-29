@@ -1,4 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="mina_background">#FAF8EF</color>
+    <color name="mina_paper">#FAF8EF</color>
+    <color name="mina_surface">#FFFDF8</color>
+    <color name="mina_ink">#3E352D</color>
+    <color name="mina_muted">#6E6257</color>
+    <color name="mina_primary">#6B513C</color>
+    <color name="mina_on_primary">#FFF9F2</color>
+    <color name="mina_primary_container">#EFE3D6</color>
+    <color name="mina_on_primary_container">#3D2E22</color>
+    <color name="mina_outline">#D9CCBC</color>
+    <color name="mina_outline_strong">#9E8A77</color>
+    <color name="mina_error">#9B3A2A</color>
+    <color name="mina_error_container">#F9E5DF</color>
+    <color name="mina_success">#3F6B4A</color>
+    <color name="mina_success_container">#E7F0E5</color>
+    <color name="mina_warning">#8A5A1F</color>
+    <color name="mina_warning_container">#FBF0DD</color>
+    <color name="mina_focus">#2A211A</color>
+    <color name="mina_disabled_background">#E8DFD3</color>
+    <color name="mina_disabled_text">#9A8C7E</color>
 </resources>

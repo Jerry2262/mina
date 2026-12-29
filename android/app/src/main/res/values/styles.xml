@@ -1,9 +1,112 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="AppTheme" parent="Theme.AppCompat.Light.NoActionBar">
-        <item name="android:windowBackground">@color/mina_background</item>
-        <item name="android:statusBarColor">@color/mina_background</item>
-        <item name="android:navigationBarColor">@color/mina_background</item>
+        <item name="android:windowBackground">@color/mina_paper</item>
+        <item name="android:statusBarColor">@color/mina_paper</item>
+        <item name="android:navigationBarColor">@color/mina_paper</item>
         <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">@color/mina_primary</item>
+        <item name="colorAccent">@color/mina_primary</item>
+        <item name="android:textColorPrimary">@color/mina_ink</item>
+        <item name="android:textColorSecondary">@color/mina_muted</item>
+        <item name="android:alertDialogTheme">@style/MinaAlertDialog</item>
+        <item name="alertDialogTheme">@style/MinaAlertDialog</item>
+    </style>
+
+    <style name="MinaTextPageTitle">
+        <item name="android:textSize">20sp</item>
+        <item name="android:textColor">@color/mina_ink</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="MinaTextSection">
+        <item name="android:textSize">17sp</item>
+        <item name="android:textColor">@color/mina_ink</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="MinaTextBody">
+        <item name="android:textSize">16sp</item>
+        <item name="android:textColor">@color/mina_ink</item>
+        <item name="android:fontFamily">sans-serif</item>
+    </style>
+
+    <style name="MinaTextHelper">
+        <item name="android:textSize">13sp</item>
+        <item name="android:textColor">@color/mina_muted</item>
+        <item name="android:fontFamily">sans-serif</item>
+    </style>
+
+    <style name="MinaTextHint">
+        <item name="android:textSize">14sp</item>
+        <item name="android:textColor">@color/mina_ink</item>
+        <item name="android:fontFamily">sans-serif</item>
+    </style>
+
+    <style name="MinaTextButton">
+        <item name="android:textSize">16sp</item>
+        <item name="android:textColor">@color/mina_button_text</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="MinaAlertDialog" parent="android:Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/bg_dialog</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:textColorPrimary">@color/mina_ink</item>
+        <item name="android:textColorSecondary">@color/mina_muted</item>
+        <item name="android:colorAccent">@color/mina_primary</item>
+        <item name="android:windowTitleStyle">@style/MinaAlertDialogTitle</item>
+        <item name="android:textAppearanceMedium">@style/MinaAlertDialogBody</item>
+        <item name="android:textAppearanceSmall">@style/MinaAlertDialogHelper</item>
+        <item name="android:buttonBarButtonStyle">@style/MinaAlertDialogButton</item>
+        <item name="android:buttonBarPositiveButtonStyle">@style/MinaAlertDialogPositiveButton</item>
+        <item name="android:buttonBarNegativeButtonStyle">@style/MinaAlertDialogNegativeButton</item>
+    </style>
+
+    <style name="MinaAlertDialogTitle">
+        <item name="android:textSize">18sp</item>
+        <item name="android:textColor">@color/mina_ink</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:lineSpacingMultiplier">1.35</item>
+    </style>
+
+    <style name="MinaAlertDialogBody">
+        <item name="android:textSize">15sp</item>
+        <item name="android:textColor">@color/mina_ink</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:lineSpacingMultiplier">1.45</item>
+    </style>
+
+    <style name="MinaAlertDialogHelper">
+        <item name="android:textSize">13sp</item>
+        <item name="android:textColor">@color/mina_muted</item>
+        <item name="android:fontFamily">sans-serif</item>
+    </style>
+
+    <style name="MinaAlertDialogButton" parent="android:Widget.Material.Button.Borderless">
+        <item name="android:minHeight">48dp</item>
+        <item name="android:minWidth">48dp</item>
+        <item name="android:textSize">16sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textColor">@color/mina_button_text</item>
+        <item name="android:background">@drawable/bg_button_text</item>
+        <item name="android:backgroundTint">@null</item>
+        <item name="android:paddingLeft">16dp</item>
+        <item name="android:paddingRight">16dp</item>
+        <item name="android:stateListAnimator">@null</item>
+    </style>
+
+    <style name="MinaAlertDialogPositiveButton" parent="MinaAlertDialogButton">
+        <item name="android:background">@drawable/bg_button_primary</item>
+        <item name="android:textColor">@color/mina_button_primary_text</item>
+        <item name="android:paddingLeft">20dp</item>
+        <item name="android:paddingRight">20dp</item>
+    </style>
+
+    <style name="MinaAlertDialogNegativeButton" parent="MinaAlertDialogButton">
+        <item name="android:textColor">@color/mina_button_text</item>
     </style>
 </resources>
