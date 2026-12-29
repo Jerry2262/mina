@@ -32,10 +32,10 @@
     <circle cx="206" cy="128" r="8" fill="none" stroke="#9E8A77" stroke-width="1.5"/>
     <text x="222" y="134" font-size="15" fill="#3E352D">最高</text>
 
-    <text x="16" y="176" font-size="13" fill="#6E6257">默认由模型决定，当前为高。</text>
+    <text x="16" y="176" font-size="13" fill="#6E6257">模型默认档位为高。</text>
   </g>
   <text x="212" y="342" font-size="15" font-weight="600" fill="#3E352D" text-anchor="middle">可用 · 默认</text>
-  <text x="212" y="364" font-size="13" fill="#6E6257" text-anchor="middle">默认由模型决定，当前为高</text>
+  <text x="212" y="364" font-size="13" fill="#6E6257" text-anchor="middle">模型默认档位为高</text>
 
   <!-- Available: max -->
   <g transform="translate(416 64)">
@@ -59,7 +59,7 @@
     <circle cx="206" cy="128" r="3.5" fill="#6B513C"/>
     <text x="222" y="134" font-size="15" fill="#3E352D">最高</text>
 
-    <text x="16" y="176" font-size="13" fill="#6E6257">默认由模型决定，当前为高。</text>
+    <text x="16" y="176" font-size="13" fill="#6E6257">模型默认档位为高。</text>
   </g>
   <text x="596" y="342" font-size="15" font-weight="600" fill="#3E352D" text-anchor="middle">可用 · 最高</text>
   <text x="596" y="364" font-size="13" fill="#6E6257" text-anchor="middle">请求值 reasoning_effort: max</text>

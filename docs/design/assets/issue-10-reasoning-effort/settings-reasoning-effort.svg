@@ -66,7 +66,7 @@
     <circle cx="206" cy="456" r="8" fill="none" stroke="#9E8A77" stroke-width="1.5"/>
     <text x="222" y="462" font-size="15" fill="#3E352D">最高</text>
 
-    <text x="16" y="502" font-size="13" fill="#6E6257">默认由模型决定，当前为高。</text>
+    <text x="16" y="502" font-size="13" fill="#6E6257">模型默认档位为高。</text>
 
     <text x="16" y="548" font-size="14" font-weight="600" fill="#3E352D">角色设定</text>
     <rect x="16" y="556" width="328" height="82" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1" stroke-dasharray="6 4"/>
@@ -78,7 +78,7 @@
     <use href="#nav-pill"/>
   </g>
   <text x="212" y="876" font-size="15" font-weight="600" fill="#3E352D" text-anchor="middle">目标配置 · 默认</text>
-  <text x="212" y="898" font-size="13" fill="#6E6257" text-anchor="middle">官方 Flash；默认由模型决定，当前为高</text>
+  <text x="212" y="898" font-size="13" fill="#6E6257" text-anchor="middle">官方 Flash；模型默认档位为高</text>
 
   <!-- Panel 2: target, max -->
   <g transform="translate(416 64)">
@@ -121,7 +121,7 @@
     <circle cx="206" cy="456" r="3.5" fill="#6B513C"/>
     <text x="222" y="462" font-size="15" fill="#3E352D">最高</text>
 
-    <text x="16" y="502" font-size="13" fill="#6E6257">默认由模型决定，当前为高。</text>
+    <text x="16" y="502" font-size="13" fill="#6E6257">模型默认档位为高。</text>
 
     <text x="16" y="548" font-size="14" font-weight="600" fill="#3E352D">角色设定</text>
     <rect x="16" y="556" width="328" height="82" rx="12" fill="#FFFDF8" stroke="#9E8A77" stroke-width="1" stroke-dasharray="6 4"/>
