@@ -3,8 +3,8 @@
 
 use super::conversation::{self, Conversation, ErrorCode, InputError, Message, Turn, TurnState};
 use super::protocol::{
-    self, RequestConfig, SaveSettingsError, SettingsError, SettingsState, StreamAccumulator,
-    TransportTerminal,
+    self, ReasoningEffortUpdate, RequestConfig, SaveSettingsError, SettingsError, SettingsState,
+    StreamAccumulator, TransportTerminal,
 };
 use super::store::{LoadOutcome, Store, UnavailableReason};
 
@@ -516,14 +516,20 @@ impl ChatController {
         true
     }
 
-    /// 保存设置：Rust 先校验，Kotlin 权威；只读写设置文件，不碰对话、不发送。
+    /// 旧界面保存入口：省略 reasoningEffort，由 Kotlin 保留旧值或按换源/换模型清除。
     pub fn save_settings(
         &mut self,
         base_url: &str,
         model: &str,
         api_key: &str,
     ) -> SaveSettingsOutcome {
-        self.save_settings_with_stream(base_url, model, api_key, None)
+        self.save_settings_with_stream_and_effort(
+            base_url,
+            model,
+            api_key,
+            None,
+            ReasoningEffortUpdate::Omitted,
+        )
     }
 
     /// 保存设置并显式提交流式开关；`None` 时请求省略 `streamEnabled`。
@@ -534,6 +540,36 @@ impl ChatController {
         api_key: &str,
         stream_enabled: Option<bool>,
     ) -> SaveSettingsOutcome {
+        self.save_settings_with_stream_and_effort(
+            base_url,
+            model,
+            api_key,
+            stream_enabled,
+            ReasoningEffortUpdate::Omitted,
+        )
+    }
+
+    /// 保存设置并提交思考强度更新；`Omitted` 保留旧值，`Clear` 显式清空。
+    pub fn save_settings_with_effort(
+        &mut self,
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+        reasoning_effort: ReasoningEffortUpdate,
+    ) -> SaveSettingsOutcome {
+        self.save_settings_with_stream_and_effort(base_url, model, api_key, None, reasoning_effort)
+    }
+
+    /// 组合保存设置：流式开关与思考强度同一次原子提交。Rust 先校验，Kotlin 权威；
+    /// 只读写设置文件，不碰对话、不发送。
+    pub fn save_settings_with_stream_and_effort(
+        &mut self,
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+        stream_enabled: Option<bool>,
+        reasoning_effort: ReasoningEffortUpdate,
+    ) -> SaveSettingsOutcome {
         if self.has_pending_turn() {
             return SaveSettingsOutcome::Busy;
         }
@@ -543,6 +579,7 @@ impl ChatController {
             model,
             api_key,
             stream_enabled,
+            reasoning_effort,
         ) {
             Ok(validated) => validated,
             Err(SettingsError::Invalid) => return SaveSettingsOutcome::Invalid,
@@ -612,12 +649,19 @@ impl ChatController {
     }
 
     fn dispatch(&mut self, attempt_id: u64, config: &RequestConfig, stream_enabled: bool) {
+        let reasoning_effort = self.settings_state.reasoning_effort();
         let body = match self
             .conversation
             .as_ref()
             .and_then(|conversation| conversation.context_for_current())
         {
-            Some(context) => protocol::build_request_body(&config.model, &context, stream_enabled),
+            Some(context) => protocol::build_request_body(
+                &config.base_url,
+                &config.model,
+                &context,
+                stream_enabled,
+                reasoning_effort,
+            ),
             None => Err(ErrorCode::Internal),
         };
         let body = match body {
@@ -691,6 +735,7 @@ impl ChatController {
 mod tests {
     use super::*;
     use crate::chat::conversation::Role;
+    use crate::chat::protocol::ReasoningEffort;
     use serde_json::Value;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -762,11 +807,47 @@ mod tests {
                     _ => true,
                 },
             };
+            let target = protocol::is_reasoning_effort_target(&base_url, &model);
+            let old_target = matches!(
+                &fake.summary,
+                SettingsState::Ok {
+                    base_url: old_base,
+                    model: old_model,
+                    ..
+                } if protocol::is_reasoning_effort_target(old_base, old_model)
+            );
+            let preserved = if target && old_target {
+                match &fake.summary {
+                    SettingsState::Ok {
+                        reasoning_effort, ..
+                    } => *reasoning_effort,
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let requested = match value.get("reasoningEffort") {
+                None => preserved,
+                Some(Value::Null) => None,
+                Some(Value::String(text)) if text.is_empty() => None,
+                Some(Value::String(text)) => {
+                    let effort =
+                        ReasoningEffort::parse(text).expect("Rust request carries valid effort");
+                    assert!(
+                        target,
+                        "non-target effort must be rejected before the bridge"
+                    );
+                    Some(effort)
+                }
+                Some(other) => panic!("unexpected reasoningEffort in request: {other}"),
+            };
+            let reasoning_effort = if target { requested } else { None };
             let summary = SettingsState::Ok {
                 base_url,
                 model,
                 has_key,
                 stream_enabled,
+                reasoning_effort,
             };
             fake.summary = summary.clone();
             Ok(summary)
@@ -806,11 +887,29 @@ mod tests {
     }
 
     fn ok_settings_with_stream(base_url: &str, model: &str, stream_enabled: bool) -> SettingsState {
+        ok_settings_with_stream_and_effort(base_url, model, stream_enabled, None)
+    }
+
+    fn ok_settings_with_effort(
+        base_url: &str,
+        model: &str,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> SettingsState {
+        ok_settings_with_stream_and_effort(base_url, model, true, reasoning_effort)
+    }
+
+    fn ok_settings_with_stream_and_effort(
+        base_url: &str,
+        model: &str,
+        stream_enabled: bool,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> SettingsState {
         SettingsState::Ok {
             base_url: base_url.to_string(),
             model: model.to_string(),
             has_key: true,
             stream_enabled,
+            reasoning_effort,
         }
     }
 
@@ -1867,6 +1966,7 @@ mod tests {
             model: "m".to_string(),
             has_key: false,
             stream_enabled: true,
+            reasoning_effort: None,
         })
         .load();
         assert_eq!(
@@ -1884,6 +1984,7 @@ mod tests {
             model: "m".to_string(),
             has_key: true,
             stream_enabled: true,
+            reasoning_effort: None,
         })
         .load();
         let calls = invalid.summary_calls();
@@ -2723,5 +2824,900 @@ mod tests {
         assert_eq!(transport.0.lock().unwrap().sends.len(), 1);
         restarted.on_result(2, &success_result("ok"));
         assert_eq!(restarted.snapshot().phase(), ChatPhase::Ready);
+    }
+
+    #[test]
+    fn target_reasoning_effort_request_matrix_and_non_target_omits() {
+        // stream:true/false × 目标配置低/高/最高档：顶层 reasoning_effort 正确且 stream 保持。
+        for (effort, wire) in [
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Max, "max"),
+        ] {
+            for stream in [false, true] {
+                let mut harness = Harness::new(ok_settings_with_stream_and_effort(
+                    "https://api.deepseek.com",
+                    "deepseek-flash",
+                    stream,
+                    Some(effort),
+                ))
+                .load();
+                assert_eq!(
+                    harness.controller.snapshot().settings.reasoning_effort(),
+                    Some(effort)
+                );
+                assert_eq!(
+                    harness.controller.snapshot().settings.stream_enabled(),
+                    stream
+                );
+                assert_eq!(
+                    harness.controller.send_message("hi"),
+                    SendOutcome::Accepted { attempt_id: 1 }
+                );
+                let send = harness.last_send();
+                let value: Value = serde_json::from_str(&send.request_body).unwrap();
+                assert_eq!(value["reasoning_effort"], wire);
+                assert_eq!(value["stream"], stream);
+                let object = value.as_object().unwrap();
+                assert_eq!(object.len(), 4);
+                for forbidden in [
+                    "system",
+                    "thinking",
+                    "temperature",
+                    "top_p",
+                    "reasoning_content",
+                    "stream_options",
+                    "tools",
+                ] {
+                    assert!(
+                        !object.contains_key(forbidden),
+                        "unexpected field {forbidden}"
+                    );
+                }
+                harness.controller.on_result(1, &success_result("ok"));
+                assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+            }
+        }
+
+        // 非规范化目标在请求前按现有规则规范化，档位保持生效。
+        let mut normalized = Harness::new(ok_settings_with_effort(
+            "https://API.DeepSeek.COM:443/",
+            "  deepseek-flash  ",
+            Some(ReasoningEffort::Max),
+        ))
+        .load();
+        assert_eq!(
+            normalized.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let send = normalized.last_send();
+        assert_eq!(
+            send.endpoint_url,
+            "https://api.deepseek.com/chat/completions"
+        );
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["model"], "deepseek-flash");
+        assert_eq!(value["reasoning_effort"], "max");
+        assert_eq!(value["stream"], true);
+
+        // 目标配置默认档位：省略 reasoning_effort，stream 保持。
+        for stream in [false, true] {
+            let mut default = Harness::new(ok_settings_with_stream_and_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                stream,
+                None,
+            ))
+            .load();
+            default.controller.send_message("hi");
+            let value: Value = serde_json::from_str(&default.last_send().request_body).unwrap();
+            assert_eq!(value.as_object().unwrap().len(), 3);
+            assert!(!value.as_object().unwrap().contains_key("reasoning_effort"));
+            assert!(!value.as_object().unwrap().contains_key("system"));
+            assert_eq!(value["stream"], stream);
+        }
+
+        // 非目标配置（含旧名/其他主机/路径）即使摘要带档位也不发送。
+        for (base, model) in [
+            ("https://api.deepseek.com/v1", "deepseek-flash"),
+            ("https://api.deepseek.com", "deepseek-v4-flash"),
+            ("https://api.deepseek.com", "deepseek-v4-pro"),
+            ("https://proxy.example/v1", "deepseek-flash"),
+        ] {
+            for stream in [false, true] {
+                let mut harness = Harness::new(ok_settings_with_stream_and_effort(
+                    base,
+                    model,
+                    stream,
+                    Some(ReasoningEffort::Max),
+                ))
+                .load();
+                assert_eq!(
+                    harness.controller.snapshot().settings.reasoning_effort(),
+                    None
+                );
+                assert_eq!(
+                    harness.controller.send_message("hi"),
+                    SendOutcome::Accepted { attempt_id: 1 }
+                );
+                let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+                let object = value.as_object().unwrap();
+                assert_eq!(object.len(), 3, "{base} / {model}");
+                assert!(!object.contains_key("reasoning_effort"), "{base} / {model}");
+                assert!(!object.contains_key("system"));
+                assert_eq!(value["stream"], stream);
+                assert_eq!(harness.sends().len(), 1);
+                harness.controller.on_result(1, &success_result("ok"));
+                assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+            }
+        }
+    }
+
+    #[test]
+    fn save_settings_with_effort_sets_preserves_clears_and_controls_next_requests() {
+        let mut harness = Harness::new(default_settings()).load();
+        let max_settings = ok_settings_with_effort(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            Some(ReasoningEffort::Max),
+        );
+        assert_eq!(
+            harness.controller.save_settings_with_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "sk-effort-1",
+                ReasoningEffortUpdate::Value(ReasoningEffort::Max),
+            ),
+            SaveSettingsOutcome::Saved(max_settings.clone())
+        );
+        assert_eq!(harness.save_calls(), 1);
+        assert_eq!(harness.sends().len(), 0);
+        let request: Value = serde_json::from_str(&harness.save_requests()[0]).unwrap();
+        assert_eq!(request["reasoningEffort"], "max");
+        assert_eq!(request["apiKey"], "sk-effort-1");
+        assert_eq!(harness.controller.snapshot().settings, max_settings);
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Empty);
+
+        assert_eq!(
+            harness.controller.send_message("q1"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["reasoning_effort"], "max");
+        assert_eq!(value["stream"], true);
+        harness.controller.on_result(1, &success_result("a1"));
+
+        // 旧保存入口省略 reasoningEffort：目标/目标缺省保留旧档位，且不发送、不改历史。
+        let bytes_before_save = harness.on_disk_bytes().unwrap();
+        let messages_before_save = harness.controller.snapshot().messages().len();
+        assert_eq!(
+            harness
+                .controller
+                .save_settings("https://api.deepseek.com", "deepseek-flash", ""),
+            SaveSettingsOutcome::Saved(max_settings.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert!(request.get("reasoningEffort").is_none());
+        assert!(request.get("apiKey").is_none());
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_save);
+        assert_eq!(
+            harness.controller.snapshot().messages().len(),
+            messages_before_save
+        );
+        assert_eq!(
+            harness.controller.snapshot().settings.reasoning_effort(),
+            Some(ReasoningEffort::Max)
+        );
+
+        assert_eq!(
+            harness.controller.send_message("q2"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["reasoning_effort"], "max");
+        harness.controller.on_result(2, &success_result("a2"));
+
+        // 显式清空写 null；摘要与下一次请求回到默认。
+        let cleared = ok_settings_with_effort("https://api.deepseek.com", "deepseek-flash", None);
+        let bytes_before_save = harness.on_disk_bytes().unwrap();
+        assert_eq!(
+            harness.controller.save_settings_with_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "",
+                ReasoningEffortUpdate::explicit(None),
+            ),
+            SaveSettingsOutcome::Saved(cleared.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert!(request.get("reasoningEffort").is_some_and(|v| v.is_null()));
+        assert!(request.get("apiKey").is_none());
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_save);
+        assert_eq!(harness.controller.snapshot().settings, cleared);
+
+        assert_eq!(
+            harness.controller.send_message("q3"),
+            SendOutcome::Accepted { attempt_id: 3 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 3);
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(value["stream"], true);
+        harness.controller.on_result(3, &success_result("a3"));
+
+        // 显式设置低/高：只影响之后的发送，不触发请求或修改历史。
+        let mut attempt = 4;
+        let mut send_count = 3;
+        for (effort, wire) in [
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::High, "high"),
+        ] {
+            let expected =
+                ok_settings_with_effort("https://api.deepseek.com", "deepseek-flash", Some(effort));
+            let bytes_before_save = harness.on_disk_bytes().unwrap();
+            let messages_before_save = harness.controller.snapshot().messages().len();
+            assert_eq!(
+                harness.controller.save_settings_with_effort(
+                    "https://api.deepseek.com",
+                    "deepseek-flash",
+                    "",
+                    ReasoningEffortUpdate::explicit(Some(effort)),
+                ),
+                SaveSettingsOutcome::Saved(expected.clone())
+            );
+            let request: Value =
+                serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+            assert_eq!(request["reasoningEffort"], wire);
+            assert_eq!(harness.sends().len(), send_count);
+            assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_save);
+            assert_eq!(
+                harness.controller.snapshot().messages().len(),
+                messages_before_save
+            );
+            assert_eq!(harness.controller.snapshot().settings, expected);
+
+            assert_eq!(
+                harness.controller.send_message("next"),
+                SendOutcome::Accepted {
+                    attempt_id: attempt
+                }
+            );
+            let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+            assert_eq!(value["reasoning_effort"], wire);
+            harness
+                .controller
+                .on_result(attempt, &success_result("next answer"));
+            attempt += 1;
+            send_count += 1;
+        }
+    }
+
+    #[test]
+    fn failure_and_failed_save_do_not_auto_retry_or_change_effort_and_retry_uses_current_settings()
+    {
+        let max_settings = ok_settings_with_effort(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            Some(ReasoningEffort::Max),
+        );
+        let mut harness = Harness::new(max_settings.clone()).load();
+        assert_eq!(
+            harness.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["reasoning_effort"], "max");
+        assert_eq!(value["stream"], true);
+        harness.controller.on_result(1, &error_result("rejected"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Rejected)
+        );
+        assert_eq!(
+            snapshot.failure_message(),
+            Some("请求被模型服务拒绝，请检查模型名或上下文长度")
+        );
+        assert_eq!(snapshot.settings, max_settings);
+        assert_eq!(
+            snapshot.settings.reasoning_effort(),
+            Some(ReasoningEffort::Max)
+        );
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.save_calls(), 0);
+
+        // 保存失败保留旧档位与失败轮次，不触发请求。
+        let bytes_before_save = harness.on_disk_bytes().unwrap();
+        harness.set_save_override(Some(Err(SaveSettingsError::Storage)));
+        assert_eq!(
+            harness.controller.save_settings_with_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "",
+                ReasoningEffortUpdate::Clear,
+            ),
+            SaveSettingsOutcome::Storage
+        );
+        assert_eq!(harness.controller.snapshot().settings, max_settings);
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Failed);
+        assert_eq!(harness.controller.snapshot().messages().len(), 1);
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_save);
+        assert_eq!(harness.sends().len(), 1);
+        harness.set_save_override(None);
+
+        // 手动保存清空成功；失败轮次与历史不变，不触发请求。
+        let cleared = ok_settings_with_effort("https://api.deepseek.com", "deepseek-flash", None);
+        assert_eq!(
+            harness.controller.save_settings_with_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "",
+                ReasoningEffortUpdate::Clear,
+            ),
+            SaveSettingsOutcome::Saved(cleared.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert!(request["reasoningEffort"].is_null());
+        assert_eq!(harness.controller.snapshot().settings, cleared);
+        assert_eq!(harness.controller.snapshot().messages().len(), 1);
+        assert_eq!(
+            harness.controller.snapshot().failed_turn().unwrap().error,
+            Some(ErrorCode::Rejected)
+        );
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_save);
+
+        // 手动重试使用当前已保存配置（无档位），复用同一用户消息。
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(value["stream"], true);
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![("user".to_string(), "hi".to_string())]
+        );
+        assert_eq!(harness.sends().len(), 2);
+        let disk = harness.on_disk().unwrap();
+        assert_eq!(disk.messages.len(), 1);
+        assert_eq!(disk.turn.as_ref().unwrap().attempt_id, 2);
+        harness.controller.on_result(2, &success_result("ok"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+
+        // 再次失败后保存高档位，手动重试立即使用当前档位；不自动重发。
+        assert_eq!(
+            harness.controller.send_message("second"),
+            SendOutcome::Accepted { attempt_id: 3 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+        harness.controller.on_result(3, &error_result("rejected"));
+        assert_eq!(harness.sends().len(), 3);
+        let high_settings = ok_settings_with_effort(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            Some(ReasoningEffort::High),
+        );
+        assert_eq!(
+            harness.controller.save_settings_with_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "",
+                ReasoningEffortUpdate::Value(ReasoningEffort::High),
+            ),
+            SaveSettingsOutcome::Saved(high_settings.clone())
+        );
+        assert_eq!(harness.sends().len(), 3);
+        assert_eq!(harness.controller.snapshot().messages().len(), 3);
+        assert_eq!(
+            harness.controller.snapshot().failed_turn().unwrap().error,
+            Some(ErrorCode::Rejected)
+        );
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 4 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["reasoning_effort"], "high");
+        assert_eq!(value["stream"], true);
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![
+                ("user".to_string(), "hi".to_string()),
+                ("assistant".to_string(), "ok".to_string()),
+                ("user".to_string(), "second".to_string()),
+            ]
+        );
+        assert_eq!(harness.sends().len(), 4);
+        harness.controller.on_result(4, &success_result("done"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+        assert_eq!(harness.controller.snapshot().messages().len(), 4);
+    }
+
+    #[test]
+    fn combined_save_and_rejected_single_request_use_current_stream_and_effort() {
+        let mut harness = Harness::new(default_settings()).load();
+        let disabled_high = ok_settings_with_stream_and_effort(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            false,
+            Some(ReasoningEffort::High),
+        );
+        assert_eq!(
+            harness.controller.save_settings_with_stream_and_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "sk-combined",
+                Some(false),
+                ReasoningEffortUpdate::Value(ReasoningEffort::High),
+            ),
+            SaveSettingsOutcome::Saved(disabled_high.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert_eq!(request["apiKey"], "sk-combined");
+        assert_eq!(request["streamEnabled"], false);
+        assert_eq!(request["reasoningEffort"], "high");
+        assert_eq!(harness.controller.snapshot().settings, disabled_high);
+        assert_eq!(harness.sends().len(), 0);
+
+        // 传输层将 HTTP 400/422 等映射为 rejected；Rust 控制器只做单次失败，不自动降级或重试。
+        assert_eq!(
+            harness.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert_eq!(value["reasoning_effort"], "high");
+        harness.controller.on_result(1, &error_result("rejected"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Rejected)
+        );
+        assert_eq!(snapshot.settings, disabled_high);
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.save_calls(), 1);
+
+        // 手动重试仍使用当前配置，不自动降级档位或流式开关。
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert_eq!(value["reasoning_effort"], "high");
+        assert_eq!(harness.sends().len(), 2);
+        harness.controller.on_result(2, &error_result("rejected"));
+        assert_eq!(harness.sends().len(), 2);
+
+        // 改回默认档位并开启流式：手动重试使用当前配置，不带 reasoning_effort。
+        let default_stream = ok_settings_with_stream_and_effort(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            true,
+            None,
+        );
+        assert_eq!(
+            harness.controller.save_settings_with_stream_and_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "",
+                Some(true),
+                ReasoningEffortUpdate::Clear,
+            ),
+            SaveSettingsOutcome::Saved(default_stream.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert_eq!(request["streamEnabled"], true);
+        assert!(request["reasoningEffort"].is_null());
+        assert_eq!(harness.controller.snapshot().settings, default_stream);
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 3 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["stream"], true);
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(harness.sends().len(), 3);
+        harness.controller.on_result(3, &success_result("ok"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+    }
+
+    #[test]
+    fn max_effort_stream_uses_existing_content_limit_and_expiry_layers() {
+        let max_settings = ok_settings_with_effort(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            Some(ReasoningEffort::Max),
+        );
+        let mut harness = Harness::new(max_settings.clone()).load();
+        assert_eq!(
+            harness.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["stream"], true);
+        assert_eq!(value["reasoning_effort"], "max");
+
+        // 内容限额复用既有流式累计器：每帧 50k/35k 远低于传输单帧 64 KiB 上限，
+        // 无需等待即可触发 TooLarge，并保留溢出前已累计的残文。
+        for size in [50_000, 50_000, 50_000, 50_000, 35_000, 35_000] {
+            harness
+                .controller
+                .on_stream_data(1, &stream_content(&"a".repeat(size)));
+        }
+        harness.controller.on_result(1, &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::TooLarge)
+        );
+        assert_eq!(snapshot.messages().len(), 1);
+        let stream = snapshot.stream().unwrap();
+        assert_eq!(stream.attempt_id, 1);
+        assert_eq!(stream.state, StreamProjectionState::FailedPartial);
+        assert_eq!(stream.text.len(), 235_000);
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.controller.snapshot().settings, max_settings);
+
+        // 超时继续复用既有控制器到期/过滤分层，不重复传输层长等待。
+        assert_eq!(
+            harness.controller.send_message("second"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        harness
+            .controller
+            .on_stream_data(2, &stream_content("slow"));
+        assert!(harness.controller.expire_attempt(2));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Timeout)
+        );
+        assert_eq!(snapshot.failure_message(), Some("等待模型回复超时"));
+        assert_eq!(
+            snapshot.stream(),
+            Some(&StreamProjection {
+                attempt_id: 2,
+                text: "slow".to_string(),
+                state: StreamProjectionState::FailedPartial,
+            })
+        );
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(harness.controller.snapshot().settings, max_settings);
+    }
+
+    #[test]
+    fn non_target_effort_settings_are_invalid_or_clear_and_switching_clears() {
+        let mut missing = Harness::new(SettingsState::Missing).load();
+        assert_eq!(
+            missing.controller.save_settings_with_effort(
+                "https://api.deepseek.com/v1",
+                "deepseek-flash",
+                "k",
+                ReasoningEffortUpdate::Value(ReasoningEffort::Low),
+            ),
+            SaveSettingsOutcome::Invalid
+        );
+        assert_eq!(
+            missing.controller.save_settings_with_effort(
+                "https://api.deepseek.com",
+                "deepseek-v4-flash",
+                "",
+                ReasoningEffortUpdate::Value(ReasoningEffort::Low),
+            ),
+            SaveSettingsOutcome::Invalid
+        );
+        assert_eq!(missing.save_calls(), 0);
+        assert_eq!(
+            missing.controller.save_settings_with_effort(
+                "https://api.deepseek.com/v1",
+                "deepseek-flash",
+                "",
+                ReasoningEffortUpdate::Clear,
+            ),
+            SaveSettingsOutcome::KeyRequired
+        );
+        assert_eq!(missing.save_calls(), 0);
+        let non_target = ok_settings("https://api.deepseek.com/v1", "deepseek-flash");
+        assert_eq!(
+            missing.controller.save_settings_with_effort(
+                "https://api.deepseek.com/v1",
+                "deepseek-flash",
+                "k",
+                ReasoningEffortUpdate::Clear,
+            ),
+            SaveSettingsOutcome::Saved(non_target.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&missing.save_requests().last().unwrap()).unwrap();
+        assert!(request["reasoningEffort"].is_null());
+        assert_eq!(request["apiKey"], "k");
+        assert_eq!(missing.controller.snapshot().settings, non_target);
+        assert_eq!(missing.sends().len(), 0);
+        assert_eq!(
+            missing.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let value: Value = serde_json::from_str(&missing.last_send().request_body).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 3);
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(value["stream"], true);
+        missing.controller.on_result(1, &success_result("ok"));
+
+        let target_max = ok_settings_with_effort(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            Some(ReasoningEffort::Max),
+        );
+        let mut harness = Harness::new(target_max.clone()).load();
+        assert_eq!(
+            harness.controller.send_message("q1"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["reasoning_effort"], "max");
+        harness.controller.on_result(1, &success_result("a1"));
+        let bytes_before = harness.on_disk_bytes().unwrap();
+        let messages_before = harness.controller.snapshot().messages().len();
+
+        // 换模型到非目标：缺省保存由 Kotlin 清除档位；Rust 请求省略字段，不发送。
+        let non_target_model = ok_settings("https://api.deepseek.com", "deepseek-v4-flash");
+        assert_eq!(
+            harness
+                .controller
+                .save_settings("https://api.deepseek.com", "deepseek-v4-flash", "",),
+            SaveSettingsOutcome::Saved(non_target_model.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert!(request.get("reasoningEffort").is_none());
+        assert!(request.get("apiKey").is_none());
+        assert_eq!(harness.controller.snapshot().settings, non_target_model);
+        assert_eq!(
+            harness.controller.snapshot().settings.reasoning_effort(),
+            None
+        );
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
+        assert_eq!(
+            harness.controller.snapshot().messages().len(),
+            messages_before
+        );
+
+        assert_eq!(
+            harness.controller.send_message("q2"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+        harness.controller.on_result(2, &success_result("a2"));
+
+        // 切回目标且缺省保存：已清除的档位不会恢复。
+        let target_default = ok_settings("https://api.deepseek.com", "deepseek-flash");
+        assert_eq!(
+            harness
+                .controller
+                .save_settings("https://api.deepseek.com", "deepseek-flash", ""),
+            SaveSettingsOutcome::Saved(target_default.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert!(request.get("reasoningEffort").is_none());
+        assert_eq!(harness.controller.snapshot().settings, target_default);
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(
+            harness.controller.send_message("q3"),
+            SendOutcome::Accepted { attempt_id: 3 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+        harness.controller.on_result(3, &success_result("a3"));
+
+        // 目标设高档后换源到非目标：新密钥规则不变，缺省保存清除档位。
+        let target_high = ok_settings_with_effort(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            Some(ReasoningEffort::High),
+        );
+        assert_eq!(
+            harness.controller.save_settings_with_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "",
+                ReasoningEffortUpdate::Value(ReasoningEffort::High),
+            ),
+            SaveSettingsOutcome::Saved(target_high.clone())
+        );
+        let other = ok_settings("https://api.example.com/v1", "deepseek-flash");
+        assert_eq!(
+            harness.controller.save_settings(
+                "https://api.example.com/v1",
+                "deepseek-flash",
+                "key-x",
+            ),
+            SaveSettingsOutcome::Saved(other.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert_eq!(request["apiKey"], "key-x");
+        assert!(request.get("reasoningEffort").is_none());
+        assert_eq!(harness.controller.snapshot().settings, other);
+        assert_eq!(
+            harness.controller.snapshot().settings.reasoning_effort(),
+            None
+        );
+        assert_eq!(harness.sends().len(), 3);
+        assert_eq!(harness.controller.snapshot().messages().len(), 6);
+        assert_eq!(
+            harness.controller.send_message("q4"),
+            SendOutcome::Accepted { attempt_id: 4 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+        harness.controller.on_result(4, &success_result("a4"));
+    }
+
+    #[test]
+    fn reasoning_content_is_not_requested_or_stored() {
+        let mut harness = Harness::new(ok_settings_with_effort(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            Some(ReasoningEffort::High),
+        ))
+        .load();
+        assert_eq!(
+            harness.controller.send_message("question"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let send = harness.last_send();
+        assert!(!send.request_body.contains("thinking"));
+        assert!(!send.request_body.contains("reasoning_content"));
+        let response_body = r#"{"choices":[{"message":{"role":"assistant","content":"answer","reasoning_content":"private chain"}}]}"#;
+        harness.controller.on_result(
+            1,
+            &serde_json::json!({"ok": true, "body": response_body}).to_string(),
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Ready);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(snapshot.messages()[1].text, "answer");
+        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
+        assert!(!disk.contains("private chain"));
+        assert!(!disk.contains("reasoning_content"));
+    }
+
+    #[test]
+    fn retry_after_switching_model_or_source_uses_current_config_without_effort() {
+        let mut harness = Harness::new(ok_settings_with_effort(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            Some(ReasoningEffort::Max),
+        ))
+        .load();
+        assert_eq!(
+            harness.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["reasoning_effort"], "max");
+        harness.controller.on_result(1, &error_result("rejected"));
+        let bytes_before = harness.on_disk_bytes().unwrap();
+
+        // 换模型到非目标并缺省保存：档位清空，历史/失败轮次不变，不触发请求。
+        let non_target = ok_settings("https://api.deepseek.com", "deepseek-v4-flash");
+        assert_eq!(
+            harness
+                .controller
+                .save_settings("https://api.deepseek.com", "deepseek-v4-flash", "",),
+            SaveSettingsOutcome::Saved(non_target.clone())
+        );
+        assert_eq!(harness.controller.snapshot().settings, non_target);
+        assert_eq!(
+            harness.controller.snapshot().settings.reasoning_effort(),
+            None
+        );
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
+
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(value["model"], "deepseek-v4-flash");
+        assert_eq!(value["stream"], true);
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![("user".to_string(), "hi".to_string())]
+        );
+        assert_eq!(harness.sends().len(), 2);
+        let disk = harness.on_disk().unwrap();
+        assert_eq!(disk.messages.len(), 1);
+        assert_eq!(disk.turn.as_ref().unwrap().attempt_id, 2);
+        harness.controller.on_result(2, &success_result("ok"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+
+        // 目标高档位失败后换源到非目标并缺省保存：重试使用新源且不带档位。
+        assert_eq!(
+            harness.controller.save_settings_with_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "",
+                ReasoningEffortUpdate::Value(ReasoningEffort::High),
+            ),
+            SaveSettingsOutcome::Saved(ok_settings_with_effort(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                Some(ReasoningEffort::High),
+            ))
+        );
+        assert_eq!(
+            harness.controller.send_message("second"),
+            SendOutcome::Accepted { attempt_id: 3 }
+        );
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["reasoning_effort"], "high");
+        harness.controller.on_result(3, &error_result("rejected"));
+        let other = ok_settings("https://api.example.com/v1", "deepseek-flash");
+        assert_eq!(
+            harness.controller.save_settings(
+                "https://api.example.com/v1",
+                "deepseek-flash",
+                "key-switch",
+            ),
+            SaveSettingsOutcome::Saved(other.clone())
+        );
+        let request: Value =
+            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
+        assert!(request.get("reasoningEffort").is_none());
+        assert_eq!(request["apiKey"], "key-switch");
+        assert_eq!(harness.controller.snapshot().settings, other);
+        assert_eq!(harness.sends().len(), 3);
+
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 4 }
+        );
+        let send = harness.last_send();
+        assert_eq!(
+            send.endpoint_url,
+            "https://api.example.com/v1/chat/completions"
+        );
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![
+                ("user".to_string(), "hi".to_string()),
+                ("assistant".to_string(), "ok".to_string()),
+                ("user".to_string(), "second".to_string()),
+            ]
+        );
+        assert_eq!(harness.sends().len(), 4);
+        harness.controller.on_result(4, &success_result("done"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+        assert_eq!(harness.controller.snapshot().messages().len(), 4);
     }
 }

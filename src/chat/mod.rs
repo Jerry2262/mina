@@ -32,6 +32,8 @@ use self::controller::{
     ChatController, RetryOutcome, RetryRejection, SaveSettingsOutcome, SendOutcome, SendRejection,
 };
 #[cfg(target_os = "android")]
+use self::protocol::ReasoningEffortUpdate;
+#[cfg(target_os = "android")]
 use self::store::Store;
 
 #[cfg(target_os = "android")]
@@ -48,6 +50,7 @@ enum Command {
         model: String,
         api_key: String,
         stream_enabled: Option<bool>,
+        reasoning_effort: ReasoningEffortUpdate,
         reply: oneshot::Sender<SaveSettingsOutcome>,
     },
     StreamData {
@@ -147,13 +150,15 @@ fn worker_loop(
                 model,
                 api_key,
                 stream_enabled,
+                reasoning_effort,
                 reply,
             } => {
-                let outcome = controller.save_settings_with_stream(
+                let outcome = controller.save_settings_with_stream_and_effort(
                     &base_url,
                     &model,
                     &api_key,
                     stream_enabled,
+                    reasoning_effort,
                 );
                 publish_snapshot(&ui_tx, &mut last_sent, &controller);
                 let _ = reply.send(outcome);
@@ -276,20 +281,57 @@ pub fn request_retry() -> oneshot::Receiver<RetryOutcome> {
 }
 
 #[cfg(target_os = "android")]
+/// 旧界面保存入口：省略 reasoningEffort。
 pub fn request_save_settings(
     base_url: String,
     model: String,
     api_key: String,
 ) -> oneshot::Receiver<SaveSettingsOutcome> {
-    request_save_settings_with_stream(base_url, model, api_key, None)
+    request_save_settings_with_stream_and_effort(
+        base_url,
+        model,
+        api_key,
+        None,
+        ReasoningEffortUpdate::Omitted,
+    )
 }
 
 #[cfg(target_os = "android")]
+/// 界面显式提交流式开关；`None` 时请求省略 `streamEnabled`。
 pub fn request_save_settings_with_stream(
     base_url: String,
     model: String,
     api_key: String,
     stream_enabled: Option<bool>,
+) -> oneshot::Receiver<SaveSettingsOutcome> {
+    request_save_settings_with_stream_and_effort(
+        base_url,
+        model,
+        api_key,
+        stream_enabled,
+        ReasoningEffortUpdate::Omitted,
+    )
+}
+
+#[cfg(target_os = "android")]
+/// 界面显式提交思考强度更新（值或 Clear）；旧调用保持缺省语义。
+pub fn request_save_settings_with_effort(
+    base_url: String,
+    model: String,
+    api_key: String,
+    reasoning_effort: ReasoningEffortUpdate,
+) -> oneshot::Receiver<SaveSettingsOutcome> {
+    request_save_settings_with_stream_and_effort(base_url, model, api_key, None, reasoning_effort)
+}
+
+#[cfg(target_os = "android")]
+/// 组合保存：流式开关与思考强度一次提交，供设置页使用。
+pub fn request_save_settings_with_stream_and_effort(
+    base_url: String,
+    model: String,
+    api_key: String,
+    stream_enabled: Option<bool>,
+    reasoning_effort: ReasoningEffortUpdate,
 ) -> oneshot::Receiver<SaveSettingsOutcome> {
     let (reply, rx) = oneshot::channel();
     match RUNTIME.get() {
@@ -299,6 +341,7 @@ pub fn request_save_settings_with_stream(
                 model,
                 api_key,
                 stream_enabled,
+                reasoning_effort,
                 reply,
             });
         }

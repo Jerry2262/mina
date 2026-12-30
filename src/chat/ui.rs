@@ -8,8 +8,11 @@ use super::controller::{
     ChatPhase, ChatSnapshot, ConversationView, RetryOutcome, RetryRejection, SaveSettingsOutcome,
     SendOutcome, SendRejection, StreamProjectionState,
 };
-use super::conversation::{Role, Turn};
-use super::protocol::{SettingsState, DEFAULT_BASE_URL, DEFAULT_MODEL};
+use super::conversation::{ErrorCode, Role, Turn};
+use super::protocol::{
+    is_reasoning_effort_target, ReasoningEffort, ReasoningEffortUpdate, SettingsState,
+    DEFAULT_BASE_URL, DEFAULT_MODEL,
+};
 use super::store::UnavailableReason;
 
 const STYLE_CSS: &str = include_str!("style.css");
@@ -172,6 +175,64 @@ fn field_invalid(error: Option<&SettingsError>, field: ErrorField) -> bool {
     match error {
         Some(error) => error.field == ErrorField::All || error.field == field,
         None => false,
+    }
+}
+
+fn effort_option_class(selected: bool, disabled: bool) -> &'static str {
+    match (selected, disabled) {
+        (true, true) => {
+            "settings-radio-option settings-radio-option-selected settings-radio-option-disabled"
+        }
+        (true, false) => "settings-radio-option settings-radio-option-selected",
+        (false, true) => "settings-radio-option settings-radio-option-disabled",
+        (false, false) => "settings-radio-option",
+    }
+}
+
+/// 思考强度四档选项：DOM id、提交 value、显示标签、对应档位（None 为默认省略）。
+const EFFORT_OPTIONS: [(&str, &str, &str, Option<ReasoningEffort>); 4] = [
+    ("settings-effort-default", "default", "默认", None),
+    (
+        "settings-effort-low",
+        "low",
+        "低",
+        Some(ReasoningEffort::Low),
+    ),
+    (
+        "settings-effort-high",
+        "high",
+        "高",
+        Some(ReasoningEffort::High),
+    ),
+    (
+        "settings-effort-max",
+        "max",
+        "最高",
+        Some(ReasoningEffort::Max),
+    ),
+];
+
+fn select_effort(
+    mut reasoning_effort: Signal<Option<ReasoningEffort>>,
+    mut effort_changed: Signal<bool>,
+    enabled: bool,
+    option: Option<ReasoningEffort>,
+) {
+    if enabled {
+        reasoning_effort.set(option);
+        effort_changed.set(false);
+    }
+}
+
+fn note_effort_target_change(
+    old_target: bool,
+    new_target: bool,
+    mut reasoning_effort: Signal<Option<ReasoningEffort>>,
+    mut effort_changed: Signal<bool>,
+) {
+    if old_target != new_target {
+        reasoning_effort.set(None);
+        effort_changed.set(true);
     }
 }
 
@@ -645,6 +706,7 @@ pub fn ChatPage(
 
 /// 设置页：打开时读取当前摘要预填；API Key 只显示本次新输入（单行可见文本，
 /// 关闭自动填充、拼写、自动纠正与自动大写，不自动读取剪贴板），已保存密钥不回显；
+/// 思考强度按当前表单的目标配置实时判定，换源/换模型回到默认并显式提交档位或清空；
 /// 保存期间禁用输入和返回；顶栏返回语义为“返回对话”。
 #[component]
 pub fn SettingsPage(
@@ -655,6 +717,7 @@ pub fn SettingsPage(
 ) -> Element {
     let initial = snapshot.peek().settings.clone();
     let initial_stream_enabled = initial.stream_enabled();
+    let initial_reasoning_effort = initial.reasoning_effort();
     let (initial_base_url, initial_model) = match initial {
         SettingsState::Ok {
             base_url, model, ..
@@ -665,6 +728,8 @@ pub fn SettingsPage(
     let mut model = use_signal(|| initial_model);
     let mut api_key = use_signal(String::new);
     let mut stream_enabled = use_signal(|| initial_stream_enabled);
+    let reasoning_effort = use_signal(|| initial_reasoning_effort);
+    let effort_changed = use_signal(|| false);
     let mut saving = use_signal(|| false);
     let mut error = use_signal(|| Option::<SettingsError>::None);
 
@@ -699,6 +764,27 @@ pub fn SettingsPage(
         }
     });
     let saving_value = saving();
+    let effort_value = reasoning_effort();
+    let effort_changed_value = effort_changed();
+    let effort_target = is_reasoning_effort_target(&base_value, &model_value);
+    let effort_disabled = saving_value || !effort_target;
+    let effort_group_disabled_attr = if effort_disabled { "true" } else { "false" };
+    let rejected_failure =
+        snap.failed_turn().and_then(|turn| turn.error) == Some(ErrorCode::Rejected);
+    let show_rejection_guidance = effort_target && effort_value.is_some() && rejected_failure;
+    let mut effort_described_by = Vec::new();
+    if effort_target {
+        effort_described_by.push("settings-effort-helper");
+        if effort_changed_value {
+            effort_described_by.push("settings-effort-changed");
+        }
+    } else {
+        effort_described_by.push("settings-effort-unavailable");
+    }
+    if show_rejection_guidance {
+        effort_described_by.push("settings-effort-guidance");
+    }
+    let effort_describedby = effort_described_by.join(" ");
     let save_label = if saving_value {
         "正在保存…"
     } else {
@@ -709,6 +795,32 @@ pub fn SettingsPage(
     } else {
         "请输入 API Key"
     };
+    let effort_options = EFFORT_OPTIONS.into_iter().map(|(id, value, label, option)| {
+        let selected = effort_value == option;
+        rsx! {
+            label {
+                key: "{id}",
+                class: effort_option_class(selected, effort_disabled),
+                input {
+                    id: "{id}",
+                    class: "sr-only settings-radio-input",
+                    r#type: "radio",
+                    name: "settings-effort",
+                    value: "{value}",
+                    checked: selected,
+                    disabled: effort_disabled,
+                    onchange: move |_| {
+                        select_effort(reasoning_effort, effort_changed, !effort_disabled, option);
+                    },
+                    onclick: move |_| {
+                        select_effort(reasoning_effort, effort_changed, !effort_disabled, option);
+                    },
+                }
+                span { class: "settings-radio-mark", aria_hidden: "true" }
+                span { class: "settings-radio-text", "{label}" }
+            }
+        }
+    });
 
     rsx! {
         div {
@@ -746,7 +858,20 @@ pub fn SettingsPage(
                         aria_invalid: "{base_invalid_attr}",
                         value: "{base_value}",
                         disabled: saving_value,
-                        oninput: move |event| base_url.set(event.value()),
+                        oninput: move |event| {
+                            let next = event.value();
+                            let old_target =
+                                is_reasoning_effort_target(&base_url(), &model());
+                            let new_target =
+                                is_reasoning_effort_target(&next, &model());
+                            base_url.set(next);
+                            note_effort_target_change(
+                                old_target,
+                                new_target,
+                                reasoning_effort,
+                                effort_changed,
+                            );
+                        },
                     }
                     div {
                         class: "settings-hint",
@@ -768,7 +893,20 @@ pub fn SettingsPage(
                         aria_invalid: "{model_invalid_attr}",
                         value: "{model_value}",
                         disabled: saving_value,
-                        oninput: move |event| model.set(event.value()),
+                        oninput: move |event| {
+                            let next = event.value();
+                            let old_target =
+                                is_reasoning_effort_target(&base_url(), &model());
+                            let new_target =
+                                is_reasoning_effort_target(&base_url(), &next);
+                            model.set(next);
+                            note_effort_target_change(
+                                old_target,
+                                new_target,
+                                reasoning_effort,
+                                effort_changed,
+                            );
+                        },
                     }
                 }
                 div {
@@ -798,6 +936,56 @@ pub fn SettingsPage(
                         value: "{key_value}",
                         disabled: saving_value,
                         oninput: move |event| api_key.set(event.value()),
+                    }
+                }
+                div {
+                    class: "settings-field settings-effort-field",
+                    div {
+                        id: "settings-effort-label",
+                        class: "settings-label",
+                        "思考强度"
+                    }
+                    div {
+                        class: "settings-radio-options",
+                        role: "radiogroup",
+                        aria_labelledby: "settings-effort-label",
+                        aria_describedby: "{effort_describedby}",
+                        aria_disabled: "{effort_group_disabled_attr}",
+                        {effort_options}
+                    }
+                    if effort_target {
+                        div {
+                            id: "settings-effort-helper",
+                            class: "settings-hint",
+                            "模型默认档位为高。"
+                        }
+                        if effort_changed_value {
+                            div {
+                                id: "settings-effort-changed",
+                                class: "settings-effort-notice",
+                                role: "status",
+                                aria_live: "polite",
+                                "基础地址或模型名已变化：思考强度已回到默认。"
+                            }
+                        }
+                    } else {
+                        div {
+                            id: "settings-effort-unavailable",
+                            class: "settings-effort-notice",
+                            role: "status",
+                            aria_live: "polite",
+                            if effort_changed_value {
+                                div { "基础地址或模型名已变化：思考强度已回到默认。" }
+                            }
+                            div { "仅 DeepSeek 官方 Flash 支持此设置。" }
+                        }
+                    }
+                    if show_rejection_guidance {
+                        div {
+                            id: "settings-effort-guidance",
+                            class: "settings-hint",
+                            "如果请求被拒绝，可将思考强度改回默认后手动重试。"
+                        }
                     }
                 }
                 div {
@@ -850,11 +1038,12 @@ pub fn SettingsPage(
                         saving.set(true);
                         error.set(None);
                         on_saving_change.call(true);
-                        let rx = super::request_save_settings_with_stream(
+                        let rx = super::request_save_settings_with_stream_and_effort(
                             base_url(),
                             model(),
                             api_key(),
                             Some(stream_enabled()),
+                            ReasoningEffortUpdate::explicit(reasoning_effort()),
                         );
                         spawn(async move {
                             let outcome = rx.await;

@@ -388,6 +388,110 @@
   border-color: var(--error);
 }
 
+.settings-radio-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.settings-radio-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--tap);
+  padding: 10px 12px;
+  box-sizing: border-box;
+  border: 1px solid var(--outline-strong);
+  border-radius: var(--radius-m);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.settings-radio-option:focus-within {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.settings-radio-input:focus-visible {
+  outline: none;
+}
+
+.settings-radio-mark {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  box-sizing: border-box;
+  border: 2px solid var(--outline-strong);
+  border-radius: 50%;
+  background-color: var(--surface);
+}
+
+.settings-radio-mark::after {
+  content: "";
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background-color: var(--primary);
+  transform: scale(0);
+}
+
+.settings-radio-option-selected {
+  background-color: var(--primary-container);
+}
+
+.settings-radio-option-selected .settings-radio-mark {
+  border-color: var(--primary);
+}
+
+.settings-radio-option-selected .settings-radio-mark::after {
+  transform: scale(1);
+}
+
+.settings-radio-option-disabled {
+  border-color: var(--outline);
+  background-color: var(--disabled-bg);
+  color: var(--disabled-fg);
+  cursor: default;
+}
+
+.settings-radio-option-disabled .settings-radio-mark {
+  border-color: var(--outline);
+  background-color: var(--disabled-bg);
+}
+
+.settings-radio-option-disabled .settings-radio-mark::after {
+  background-color: var(--disabled-fg);
+}
+
+.settings-radio-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-effort-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 12px 16px;
+  box-sizing: border-box;
+  border-radius: var(--radius-m);
+  background-color: var(--warning-container);
+  color: var(--warning);
+  font-size: 0.8125rem;
+  line-height: 1.538;
+  overflow-wrap: anywhere;
+}
+
 .settings-hint {
   color: var(--muted);
   font-size: 0.8125rem;
@@ -484,4 +588,10 @@
 
 .settings-switch:disabled .settings-switch-knob {
   background-color: var(--surface);
+}
+
+@media (max-width: 359px) {
+  .settings-radio-options {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

@@ -885,6 +885,115 @@ class ChatTransportTest {
         assertOkWithoutBody(recorder.awaitOne().json)
         assertEquals(listOf("[DONE]x", "after"), recorder.dataAll().map { it.data })
     }
+
+    @Test
+    fun streamTrueWithTargetEffortCombinationForwardsBodiesUnchanged() {
+        val targetSettings = ChatSettings(
+            baseUrl = "https://api.deepseek.com",
+            model = "deepseek-flash",
+            apiKey = "sk-test-secret-123",
+            source = "https://api.deepseek.com",
+        )
+        val targetEndpoint = "https://api.deepseek.com/chat/completions"
+        val baseBody = "{\"model\":\"deepseek-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true"
+        val bodies = listOf(
+            "$baseBody}",
+            "$baseBody,\"reasoning_effort\":\"high\"}",
+            "$baseBody,\"reasoning_effort\":\"low\"}",
+            "$baseBody,\"reasoning_effort\":\"max\"}",
+        )
+        val connections = bodies.map {
+            FakeConnection(
+                URL(targetEndpoint),
+                body = "data: [DONE]\n\n".toByteArray(),
+                contentType = "text/event-stream",
+            )
+        }
+        var opened = 0
+        val t = newTransport(
+            snapshot = { targetSettings },
+            opener = { connections[opened++] },
+        )
+
+        for ((index, body) in bodies.withIndex()) {
+            val recorder = Recorder()
+            t.send((index + 1).toLong(), targetEndpoint, body, recorder::onStreamData, recorder::callback)
+            assertOkWithoutBody(recorder.awaitOne().json)
+            assertEquals(body, connections[index].outputBytes.toString(Charsets.UTF_8))
+            assertEquals("text/event-stream, application/json", connections[index].header("Accept"))
+            assertEquals(listOf("[DONE]"), recorder.dataAll().map { it.data })
+        }
+    }
+
+    @Test
+    fun rejectedStreamingEffortRequestsAreNotRetriedOrStrippedAndManualRetryUsesCurrentBody() {
+        val targetSettings = ChatSettings(
+            baseUrl = "https://api.deepseek.com",
+            model = "deepseek-flash",
+            apiKey = "sk-test-secret-123",
+            source = "https://api.deepseek.com",
+        )
+        val targetEndpoint = "https://api.deepseek.com/chat/completions"
+        val baseBody = "{\"model\":\"deepseek-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true"
+        val rejectedBodies = listOf(
+            "$baseBody,\"reasoning_effort\":\"max\"}",
+            "$baseBody,\"reasoning_effort\":\"high\"}",
+        )
+        val currentBody = "$baseBody}"
+        val connections = listOf(
+            FakeConnection(
+                URL(targetEndpoint),
+                status = 400,
+                body = "SECRET-SERVER-DETAIL".toByteArray(),
+            ),
+            FakeConnection(
+                URL(targetEndpoint),
+                status = 422,
+                body = "SECRET-SERVER-DETAIL".toByteArray(),
+            ),
+            FakeConnection(
+                URL(targetEndpoint),
+                body = "data: [DONE]\n\n".toByteArray(),
+                contentType = "text/event-stream",
+            ),
+        )
+        val iterator = connections.iterator()
+        val opens = AtomicInteger()
+        val t = newTransport(
+            snapshot = { targetSettings },
+            opener = {
+                opens.incrementAndGet()
+                iterator.next()
+            },
+        )
+
+        for ((index, body) in rejectedBodies.withIndex()) {
+            val recorder = Recorder()
+            t.send((index + 1).toLong(), targetEndpoint, body, recorder::onStreamData, recorder::callback)
+            val terminal = recorder.awaitOne()
+            assertEquals((index + 1).toLong(), terminal.id)
+            assertError(terminal.json, "rejected")
+            assertFalse(terminal.json.contains("SECRET-SERVER-DETAIL"))
+            assertEquals(0, recorder.dataCount())
+            assertEquals(1, recorder.count())
+            assertEquals(1, connections[index].responseCodeCalls.get())
+            assertEquals(0, connections[index].inputStreamCalls.get())
+            assertEquals(body, connections[index].outputBytes.toString(Charsets.UTF_8))
+            assertEquals("text/event-stream, application/json", connections[index].header("Accept"))
+        }
+        Thread.sleep(100)
+        assertEquals(2, opens.get())
+
+        // 手动重试由调用方按当前配置提供新的请求体，传输层不自动去参/降档/重试。
+        val retry = Recorder()
+        t.send(3, targetEndpoint, currentBody, retry::onStreamData, retry::callback)
+        assertOkWithoutBody(retry.awaitOne().json)
+        assertEquals(3, opens.get())
+        assertEquals(currentBody, connections[2].outputBytes.toString(Charsets.UTF_8))
+        assertFalse(connections[2].outputBytes.toString(Charsets.UTF_8).contains("reasoning_effort"))
+        assertEquals("text/event-stream, application/json", connections[2].header("Accept"))
+        assertEquals(listOf("[DONE]"), retry.dataAll().map { it.data })
+    }
 }
 
 private data class Callback(val id: Long, val json: String, val thread: String)
