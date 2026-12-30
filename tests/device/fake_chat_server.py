@@ -13,6 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ENDPOINT_SUFFIX = '/chat/completions'
+_UNSET = object()
 
 
 class RecordedRequest:
@@ -50,13 +51,20 @@ class RecordedRequest:
         if isinstance(self.json, dict):
             model = self.json.get('model') if isinstance(self.json.get('model'), str) else None
             stream = self.json.get('stream') if isinstance(self.json.get('stream'), bool) else None
+            reasoning_present = 'reasoning_effort' in self.json
+            reasoning = (self.json.get('reasoning_effort')
+                         if isinstance(self.json.get('reasoning_effort'), str) else None)
         else:
             model = stream = None
+            reasoning_present = False
+            reasoning = None
         return {
             'method': self.method,
             'pathMatched': 'path != expected endpoint' not in self.violations,
             'model': model,
             'stream': stream,
+            'reasoningEffortPresent': reasoning_present,
+            'reasoningEffort': reasoning,
             'roles': self.roles(),
             'authorizationPresent': self.authorization is not None,
             'accept': self.headers.get('Accept'),
@@ -86,6 +94,7 @@ class FakeChatServer:
         self._sse_content_type = 'text/event-stream; charset=utf-8'
         self._sse_abort = False
         self._expected_stream = False
+        self._expected_reasoning_effort = None
         self._hold_enabled = False
         self._hold_event = None
         self._server = None
@@ -156,7 +165,8 @@ class FakeChatServer:
         self.close()
 
     # ---- 场景配置 ---------------------------------------------------------
-    def expect(self, *, key=None, model=None, stream=None):
+    def expect(self, *, key=None, model=None, stream=None,
+               reasoning_effort=_UNSET):
         with self._cond:
             if key is not None:
                 self._expected_key = key
@@ -164,6 +174,8 @@ class FakeChatServer:
                 self._expected_model = model
             if stream is not None:
                 self._expected_stream = bool(stream)
+            if reasoning_effort is not _UNSET:
+                self._expected_reasoning_effort = reasoning_effort
 
     def respond_ok(self, content):
         with self._cond:
@@ -328,10 +340,11 @@ class FakeChatServer:
             sse_content_type = self._sse_content_type
             sse_abort = self._sse_abort
             expected_stream = self._expected_stream
+            expected_reasoning = self._expected_reasoning_effort
             extra_headers = dict(self._headers)
         violations = self._validate(method, handler.path, handler.headers, body,
                                     parsed, expected_key, expected_model,
-                                    expected_stream)
+                                    expected_stream, expected_reasoning)
         request = RecordedRequest(method, handler.path, handler.headers, body,
                                   parsed, violations)
         with self._cond:
@@ -416,7 +429,7 @@ class FakeChatServer:
             handler.wfile.write(payload)
 
     def _validate(self, method, path, headers, body, parsed, expected_key,
-                  expected_model, expected_stream):
+                  expected_model, expected_stream, expected_reasoning_effort):
         violations = []
         if method != 'POST':
             violations.append('method != POST')
@@ -445,13 +458,23 @@ class FakeChatServer:
         if not isinstance(parsed, dict):
             violations.append('body is not a JSON object')
             return violations
-        if set(parsed) != {'model', 'messages', 'stream'}:
+        allowed = {'model', 'messages', 'stream', 'reasoning_effort'}
+        required = {'model', 'messages', 'stream'}
+        if (set(parsed) - allowed) or not required.issubset(parsed):
             violations.append(f'body fields {sorted(parsed)}')
         if parsed.get('model') != expected_model:
             violations.append('model mismatch')
         if parsed.get('stream') is not expected_stream:
             violations.append(
                 f'stream is not {"true" if expected_stream else "false"}')
+        if 'reasoning_effort' in parsed and parsed.get('reasoning_effort') not in (
+                'low', 'high', 'max'):
+            violations.append('reasoning_effort invalid')
+        if expected_reasoning_effort is None:
+            if 'reasoning_effort' in parsed:
+                violations.append('unexpected reasoning_effort')
+        elif parsed.get('reasoning_effort') != expected_reasoning_effort:
+            violations.append('reasoning_effort mismatch')
         messages = parsed.get('messages')
         if not isinstance(messages, list) or not messages:
             violations.append('messages missing or empty')
