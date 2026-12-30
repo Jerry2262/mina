@@ -189,6 +189,29 @@ fn effort_option_class(selected: bool, disabled: bool) -> &'static str {
     }
 }
 
+/// 思考强度四档选项：DOM id、提交 value、显示标签、对应档位（None 为默认省略）。
+const EFFORT_OPTIONS: [(&str, &str, &str, Option<ReasoningEffort>); 4] = [
+    ("settings-effort-default", "default", "默认", None),
+    (
+        "settings-effort-low",
+        "low",
+        "低",
+        Some(ReasoningEffort::Low),
+    ),
+    (
+        "settings-effort-high",
+        "high",
+        "高",
+        Some(ReasoningEffort::High),
+    ),
+    (
+        "settings-effort-max",
+        "max",
+        "最高",
+        Some(ReasoningEffort::Max),
+    ),
+];
+
 fn select_effort(
     mut reasoning_effort: Signal<Option<ReasoningEffort>>,
     mut effort_changed: Signal<bool>,
@@ -746,10 +769,6 @@ pub fn SettingsPage(
     let effort_target = is_reasoning_effort_target(&base_value, &model_value);
     let effort_disabled = saving_value || !effort_target;
     let effort_group_disabled_attr = if effort_disabled { "true" } else { "false" };
-    let default_selected = effort_value.is_none();
-    let low_selected = effort_value == Some(ReasoningEffort::Low);
-    let high_selected = effort_value == Some(ReasoningEffort::High);
-    let max_selected = effort_value == Some(ReasoningEffort::Max);
     let rejected_failure =
         snap.failed_turn().and_then(|turn| turn.error) == Some(ErrorCode::Rejected);
     let show_rejection_guidance = effort_target && effort_value.is_some() && rejected_failure;
@@ -776,6 +795,32 @@ pub fn SettingsPage(
     } else {
         "请输入 API Key"
     };
+    let effort_options = EFFORT_OPTIONS.into_iter().map(|(id, value, label, option)| {
+        let selected = effort_value == option;
+        rsx! {
+            label {
+                key: "{id}",
+                class: effort_option_class(selected, effort_disabled),
+                input {
+                    id: "{id}",
+                    class: "sr-only settings-radio-input",
+                    r#type: "radio",
+                    name: "settings-effort",
+                    value: "{value}",
+                    checked: selected,
+                    disabled: effort_disabled,
+                    onchange: move |_| {
+                        select_effort(reasoning_effort, effort_changed, !effort_disabled, option);
+                    },
+                    onclick: move |_| {
+                        select_effort(reasoning_effort, effort_changed, !effort_disabled, option);
+                    },
+                }
+                span { class: "settings-radio-mark", aria_hidden: "true" }
+                span { class: "settings-radio-text", "{label}" }
+            }
+        }
+    });
 
     rsx! {
         div {
@@ -906,138 +951,7 @@ pub fn SettingsPage(
                         aria_labelledby: "settings-effort-label",
                         aria_describedby: "{effort_describedby}",
                         aria_disabled: "{effort_group_disabled_attr}",
-                        label {
-                            class: effort_option_class(default_selected, effort_disabled),
-                            input {
-                                id: "settings-effort-default",
-                                class: "sr-only settings-radio-input",
-                                r#type: "radio",
-                                name: "settings-effort",
-                                value: "default",
-                                checked: default_selected,
-                                disabled: effort_disabled,
-                                onchange: move |_| {
-                                    select_effort(
-                                        reasoning_effort,
-                                        effort_changed,
-                                        !effort_disabled,
-                                        None,
-                                    );
-                                },
-                                onclick: move |_| {
-                                    select_effort(
-                                        reasoning_effort,
-                                        effort_changed,
-                                        !effort_disabled,
-                                        None,
-                                    );
-                                },
-                            }
-                            span {
-                                class: "settings-radio-mark",
-                                aria_hidden: "true"
-                            }
-                            span { class: "settings-radio-text", "默认" }
-                        }
-                        label {
-                            class: effort_option_class(low_selected, effort_disabled),
-                            input {
-                                id: "settings-effort-low",
-                                class: "sr-only settings-radio-input",
-                                r#type: "radio",
-                                name: "settings-effort",
-                                value: "low",
-                                checked: low_selected,
-                                disabled: effort_disabled,
-                                onchange: move |_| {
-                                    select_effort(
-                                        reasoning_effort,
-                                        effort_changed,
-                                        !effort_disabled,
-                                        Some(ReasoningEffort::Low),
-                                    );
-                                },
-                                onclick: move |_| {
-                                    select_effort(
-                                        reasoning_effort,
-                                        effort_changed,
-                                        !effort_disabled,
-                                        Some(ReasoningEffort::Low),
-                                    );
-                                },
-                            }
-                            span {
-                                class: "settings-radio-mark",
-                                aria_hidden: "true"
-                            }
-                            span { class: "settings-radio-text", "低" }
-                        }
-                        label {
-                            class: effort_option_class(high_selected, effort_disabled),
-                            input {
-                                id: "settings-effort-high",
-                                class: "sr-only settings-radio-input",
-                                r#type: "radio",
-                                name: "settings-effort",
-                                value: "high",
-                                checked: high_selected,
-                                disabled: effort_disabled,
-                                onchange: move |_| {
-                                    select_effort(
-                                        reasoning_effort,
-                                        effort_changed,
-                                        !effort_disabled,
-                                        Some(ReasoningEffort::High),
-                                    );
-                                },
-                                onclick: move |_| {
-                                    select_effort(
-                                        reasoning_effort,
-                                        effort_changed,
-                                        !effort_disabled,
-                                        Some(ReasoningEffort::High),
-                                    );
-                                },
-                            }
-                            span {
-                                class: "settings-radio-mark",
-                                aria_hidden: "true"
-                            }
-                            span { class: "settings-radio-text", "高" }
-                        }
-                        label {
-                            class: effort_option_class(max_selected, effort_disabled),
-                            input {
-                                id: "settings-effort-max",
-                                class: "sr-only settings-radio-input",
-                                r#type: "radio",
-                                name: "settings-effort",
-                                value: "max",
-                                checked: max_selected,
-                                disabled: effort_disabled,
-                                onchange: move |_| {
-                                    select_effort(
-                                        reasoning_effort,
-                                        effort_changed,
-                                        !effort_disabled,
-                                        Some(ReasoningEffort::Max),
-                                    );
-                                },
-                                onclick: move |_| {
-                                    select_effort(
-                                        reasoning_effort,
-                                        effort_changed,
-                                        !effort_disabled,
-                                        Some(ReasoningEffort::Max),
-                                    );
-                                },
-                            }
-                            span {
-                                class: "settings-radio-mark",
-                                aria_hidden: "true"
-                            }
-                            span { class: "settings-radio-text", "最高" }
-                        }
+                        {effort_options}
                     }
                     if effort_target {
                         div {
