@@ -1,9 +1,9 @@
 ---
 issue: 26
-status: approved
-design_pr: "#34"
-approved_by: [maintainer, user]
-approved_at: "2026-12-30T18:53:05+08:00"
+status: changed
+design_pr: ""
+approved_by: []
+approved_at: ""
 ---
 
 # 最近请求：这一轮发给了模型什么？
@@ -188,3 +188,5 @@ flowchart TD
 2026-12-30 · 按复核修正终态错误码分类与迟到证据规则：响应后的 invalid_response、truncated、filtered、storage 可佐证「收到响应」但不能补写「已写出」；auth/not_found/rate_limited/rejected/server/redirect 为明确 HTTP 响应；busy/config（含原生写前检查）/not_configured 为写前负确认；too_large 可能写前或响应后，与 network/timeout/internal/interrupted 等均无法判定、不推断；有效迟到、乱序阶段证据（含写前负确认、写完、收到响应）按请求标识归并补记，未知/已失效事件丢弃。
 
 2026-12-30 · 批准记录：用户已确认最终视觉与交互，主负责人（`maintainer`）批准；独立复核无阻断项；设计 PR #34 记录批准结论，front matter 更新为 `approved`、`design_pr: "#34"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-30T18:53:05+08:00"`；本 PR 合并后生效。
+
+2026-12-31 · [#27 清除本机历史](issue-27-clear-history.md) §3–5 拟增补 §3：「更多」末尾分隔新增「清除本机历史…」。等待或流式期间仍可查看最近请求；清除中及未完成时暂停回看，菜单仅「更新与诊断」可用。清除成功后回看为空，沿用 §5.3 的失效边界。设计 PR 待建，待用户确认与主负责人批准，合并前沿用 #34。
