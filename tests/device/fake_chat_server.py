@@ -66,6 +66,8 @@ class RecordedRequest:
             'reasoningEffortPresent': reasoning_present,
             'reasoningEffort': reasoning,
             'roles': self.roles(),
+            'systemPresent': 'system' in self.roles(),
+            'systemFirst': bool(self.roles()) and self.roles()[0] == 'system',
             'authorizationPresent': self.authorization is not None,
             'accept': self.headers.get('Accept'),
             'bodyBytes': len(self.body),
@@ -95,6 +97,7 @@ class FakeChatServer:
         self._sse_abort = False
         self._expected_stream = False
         self._expected_reasoning_effort = None
+        self._expected_role_prompt = None
         self._hold_enabled = False
         self._hold_event = None
         self._server = None
@@ -166,7 +169,7 @@ class FakeChatServer:
 
     # ---- 场景配置 ---------------------------------------------------------
     def expect(self, *, key=None, model=None, stream=None,
-               reasoning_effort=_UNSET):
+               reasoning_effort=_UNSET, role_prompt=_UNSET):
         with self._cond:
             if key is not None:
                 self._expected_key = key
@@ -176,6 +179,10 @@ class FakeChatServer:
                 self._expected_stream = bool(stream)
             if reasoning_effort is not _UNSET:
                 self._expected_reasoning_effort = reasoning_effort
+            if role_prompt is not _UNSET:
+                # 空/全空白角色按省略 system 处理；有效角色要求请求中的内容已裁剪。
+                normalized = role_prompt.strip() if isinstance(role_prompt, str) else None
+                self._expected_role_prompt = normalized or None
 
     def respond_ok(self, content):
         with self._cond:
@@ -341,10 +348,12 @@ class FakeChatServer:
             sse_abort = self._sse_abort
             expected_stream = self._expected_stream
             expected_reasoning = self._expected_reasoning_effort
+            expected_role = self._expected_role_prompt
             extra_headers = dict(self._headers)
         violations = self._validate(method, handler.path, handler.headers, body,
                                     parsed, expected_key, expected_model,
-                                    expected_stream, expected_reasoning)
+                                    expected_stream, expected_reasoning,
+                                    expected_role)
         request = RecordedRequest(method, handler.path, handler.headers, body,
                                   parsed, violations)
         with self._cond:
@@ -429,7 +438,8 @@ class FakeChatServer:
             handler.wfile.write(payload)
 
     def _validate(self, method, path, headers, body, parsed, expected_key,
-                  expected_model, expected_stream, expected_reasoning_effort):
+                  expected_model, expected_stream, expected_reasoning_effort,
+                  expected_role_prompt):
         violations = []
         if method != 'POST':
             violations.append('method != POST')
@@ -479,15 +489,30 @@ class FakeChatServer:
         if not isinstance(messages, list) or not messages:
             violations.append('messages missing or empty')
             return violations
+        system_indices = []
         for index, message in enumerate(messages):
             if not isinstance(message, dict):
                 violations.append(f'message {index} is not an object')
                 continue
             if set(message) != {'role', 'content'}:
                 violations.append(f'message {index} fields {sorted(message)}')
-            if message.get('role') not in ('user', 'assistant'):
+            role = message.get('role')
+            if role == 'system':
+                system_indices.append(index)
+                if index != 0:
+                    violations.append('system message not first')
+                if expected_role_prompt is None:
+                    violations.append('unexpected system message')
+                elif message.get('content') != expected_role_prompt:
+                    violations.append('system content mismatch')
+            elif role not in ('user', 'assistant'):
                 violations.append(f'message {index} role invalid')
             content = message.get('content')
             if not isinstance(content, str) or not content:
                 violations.append(f'message {index} content invalid')
+        if expected_role_prompt is not None:
+            if not system_indices:
+                violations.append('system message missing')
+            elif len(system_indices) > 1:
+                violations.append('multiple system messages')
         return violations
