@@ -2,7 +2,7 @@
 
 mina 是作者个人自用、长期使用的 Android 生活伴侣 AI Agent，独立于严肃工作。
 
-当前源码已实现首版单对话与对话主界面：启动后直接进入对话；顶栏“更多”菜单提供“设置”和“更新与诊断”入口，在设置页填写模型 API Key 后即可与 OpenAI 兼容服务对话。设置页默认预填 DeepSeek 官方 Flash 的基础地址 `https://api.deepseek.com` 和模型名 `deepseek-flash`，API Key 由用户填写，三项均可修改并指向其他 OpenAI 兼容服务。对话历史与模型配置只保存在应用私有存储、不进系统备份，设置中的 API Key 由 Android Keystore 内的密钥加密保存。正式发布与下载以 [GitHub 最新正式 Release](https://github.com/Jerry2262/mina/releases/latest) 为准；源码中的能力与修复在通过发布流程后随正式版本提供。
+当前源码已实现首版单对话与对话主界面：启动后直接进入对话；顶栏“更多”菜单提供“设置”和“更新与诊断”入口，在设置页填写模型 API Key 后即可与 OpenAI 兼容服务对话。设置页默认预填 DeepSeek 官方 Flash 的基础地址 `https://api.deepseek.com` 和模型名 `deepseek-flash`，API Key 由用户填写，三项均可修改并指向其他 OpenAI 兼容服务。设置页还提供“流式输出”开关（默认开启；关闭后等待完整回复再显示）、“思考强度”（仅官方 DeepSeek Flash 可用，默认/低/高/最高）和“角色设定”（留空使用默认；随当前请求作为 system 设定发送，不写入对话历史）。对话历史与模型配置只保存在应用私有存储、不进系统备份，设置中的 API Key 由 Android Keystore 内的密钥加密保存。正式发布与下载以 [GitHub 最新正式 Release](https://github.com/Jerry2262/mina/releases/latest) 为准；源码中的能力与修复在通过发布流程后随正式版本提供。
 
 ## 入口
 
