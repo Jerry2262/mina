@@ -23,6 +23,10 @@ flowchart LR
 
 ## 分层与入口
 
+单独跑专项时，在已配置环境的工作树依次执行 `source scripts/env.sh`、`bash scripts/emulator.sh start`，确认自动化 AVD 身份与 ABI。`adb devices` 超时不足以判定设备不可用，启动脚本已有服务探测超时的回退路径。`check.sh chat` 和 `check.sh device` 会自行启动或复用模拟器。
+
+交互测试按可操作控件定位，样例可让消息包含按钮同名文字。一次操作后核对结果和副作用次数；超时先查点击命中、应用是否受理、服务是否收到，避免重复点击掩盖误触或重发。基线中途失败时标出停止位置，后续场景按未运行处理，单列专项结果。
+
 - **主机 Rust**：`bash scripts/check.sh fast` 运行 `cargo test --locked`，覆盖对话规则、上下文选择、协议、存档与控制器等纯逻辑。
 - **JVM 单元测试**：release 构建（`apk`/`device`/`run`）执行 `testReleaseUnitTest`，调试构建（`chat`）执行 `testDebugUnitTest`；覆盖 Kotlin 侧 URL/源规则、设置加密封装与传输辅助逻辑，不替代真实 Android Keystore 与 TLS 的设备验收。
 - **调试包 + 本地 HTTPS 假服务**：`bash scripts/check.sh chat` 构建调试包（`testDebugUnitTest assembleDebug`），在专用自动化 AVD 上运行 `tests/device/chat.py`。本机两个 HTTPS 假服务经 `adb reverse` 暴露到设备 `127.0.0.1`，覆盖冷启动直达对话主界面与顶栏“更多”菜单（设置/更新与诊断）、未配置引导、设置与维护“返回对话”、默认预填与保存、发送、离开与返回、失败重试、密钥替换、服务切换与切回、重启中断、隐私断言及旧 2048 存档不变；API Key 新输入为非密码掩码的可见文本，通过真实 Android 系统剪贴板粘贴较长的测试密钥并核对整串内容，设备阶段复核保存的测试密钥可见截图，保存成功后清空且不回显，设置保存失败时保留新输入。不使用真实 API Key，不冻结发布候选。
