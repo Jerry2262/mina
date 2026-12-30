@@ -13,6 +13,8 @@ internal data class ChatSettings(
     val model: String,
     val apiKey: String,
     val source: String,
+    val reasoningEffort: String? = null,
+    val streamEnabled: Boolean = true,
     val rolePrompt: String = "",
 )
 
@@ -54,6 +56,21 @@ internal class ChatSettingsStore(
                 current == null || sourceChanged -> return failure("key_required")
                 else -> current.apiKey
             }
+            val preservedEffort = if (
+                current != null &&
+                ChatRules.isReasoningEffortTarget(request.baseUrl.canonical, request.model) &&
+                ChatRules.isReasoningEffortTarget(current.baseUrl, current.model)
+            ) {
+                current.reasoningEffort
+            } else {
+                null
+            }
+            val reasoningEffort = when (val update = request.reasoningEffort) {
+                ReasoningEffortUpdate.Omitted -> preservedEffort
+                ReasoningEffortUpdate.Clear -> null
+                is ReasoningEffortUpdate.Value -> update.value
+            }
+            val streamEnabled = request.streamEnabled ?: current?.streamEnabled ?: true
             val rolePrompt = when (val update = request.rolePrompt) {
                 RolePromptUpdate.Omitted -> current?.rolePrompt ?: ""
                 RolePromptUpdate.Clear -> ""
@@ -65,11 +82,13 @@ internal class ChatSettingsStore(
                 }
             }
             val settings = ChatSettings(
-                request.baseUrl.canonical,
-                request.model,
-                key,
-                request.baseUrl.source,
-                rolePrompt,
+                baseUrl = request.baseUrl.canonical,
+                model = request.model,
+                apiKey = key,
+                source = request.baseUrl.source,
+                reasoningEffort = reasoningEffort,
+                streamEnabled = streamEnabled,
+                rolePrompt = rolePrompt,
             )
             val plaintext = encodeSettings(settings)
             writer(file, seal(plaintext, requireExistingKey = current != null))
@@ -116,14 +135,17 @@ internal class ChatSettingsStore(
         return cipher.decrypt(sealed, AAD)
     }
 
-    private fun encodeSettings(settings: ChatSettings): ByteArray = JSONObject()
-        .put("version", SETTINGS_VERSION)
-        .put("base_url", settings.baseUrl)
-        .put("model", settings.model)
-        .put("api_key", settings.apiKey)
-        .put("role_prompt", settings.rolePrompt)
-        .toString()
-        .toByteArray(Charsets.UTF_8)
+    private fun encodeSettings(settings: ChatSettings): ByteArray {
+        val json = JSONObject()
+            .put("version", SETTINGS_VERSION)
+            .put("base_url", settings.baseUrl)
+            .put("model", settings.model)
+            .put("api_key", settings.apiKey)
+        effectiveReasoningEffort(settings)?.let { json.put("reasoning_effort", it) }
+        json.put("stream_enabled", settings.streamEnabled)
+        json.put("role_prompt", settings.rolePrompt)
+        return json.toString().toByteArray(Charsets.UTF_8)
+    }
 
     private fun decodeSettings(plaintext: ByteArray): ChatSettings? {
         return try {
@@ -133,24 +155,48 @@ internal class ChatSettingsStore(
             val base = ChatRules.parseBaseUrl(json.opt("base_url") as? String ?: return null) ?: return null
             val model = ChatRules.normalizeModel(json.opt("model") as? String ?: return null) ?: return null
             val apiKey = ChatRules.normalizeApiKey(json.opt("api_key") as? String ?: return null) ?: return null
+            val reasoningEffort = (json.opt("reasoning_effort") as? String)?.takeIf {
+                ChatRules.isValidReasoningEffort(it) &&
+                    ChatRules.isReasoningEffortTarget(base.canonical, model)
+            }
+            val streamEnabled = (json.opt("stream_enabled") as? Boolean) ?: true
             val rolePrompt = (json.opt("role_prompt") as? String)?.let {
                 when (val normalized = ChatRules.normalizeRolePrompt(it)) {
                     is ChatRules.RolePromptResult.Valid -> normalized.value
                     else -> ""
                 }
             } ?: ""
-            ChatSettings(base.canonical, model, apiKey, base.source, rolePrompt)
+            ChatSettings(
+                baseUrl = base.canonical,
+                model = model,
+                apiKey = apiKey,
+                source = base.source,
+                reasoningEffort = reasoningEffort,
+                streamEnabled = streamEnabled,
+                rolePrompt = rolePrompt,
+            )
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun summaryJson(settings: ChatSettings): JSONObject = JSONObject()
-        .put("state", "ok")
-        .put("baseUrl", settings.baseUrl)
-        .put("model", settings.model)
-        .put("hasKey", settings.apiKey.isNotEmpty())
-        .put("rolePrompt", settings.rolePrompt)
+    private fun summaryJson(settings: ChatSettings): JSONObject {
+        val json = JSONObject()
+            .put("state", "ok")
+            .put("baseUrl", settings.baseUrl)
+            .put("model", settings.model)
+            .put("hasKey", settings.apiKey.isNotEmpty())
+        effectiveReasoningEffort(settings)?.let { json.put("reasoningEffort", it) }
+        json.put("streamEnabled", settings.streamEnabled)
+        json.put("rolePrompt", settings.rolePrompt)
+        return json
+    }
+
+    private fun effectiveReasoningEffort(settings: ChatSettings): String? {
+        val effort = settings.reasoningEffort ?: return null
+        if (!ChatRules.isValidReasoningEffort(effort)) return null
+        return effort.takeIf { ChatRules.isReasoningEffortTarget(settings.baseUrl, settings.model) }
+    }
 
     private fun parseSaveRequest(requestJson: String): SaveRequest? {
         return try {
@@ -162,11 +208,26 @@ internal class ChatSettingsStore(
                 else -> json.opt("apiKey") as? String ?: return null
             }
             val apiKey = if (rawKey == null || rawKey.isBlank()) null else ChatRules.normalizeApiKey(rawKey) ?: return null
+            val target = ChatRules.isReasoningEffortTarget(base.canonical, model)
+            val reasoningEffort = parseReasoningEffortUpdate(json, target) ?: return null
+            val streamEnabled = when {
+                !json.has("streamEnabled") -> null
+                else -> json.opt("streamEnabled") as? Boolean ?: return null
+            }
             val rolePrompt = parseRolePromptUpdate(json)
-            SaveRequest(base, model, apiKey, rolePrompt)
+            SaveRequest(base, model, apiKey, reasoningEffort, streamEnabled, rolePrompt)
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun parseReasoningEffortUpdate(json: JSONObject, target: Boolean): ReasoningEffortUpdate? {
+        if (!json.has("reasoningEffort")) return ReasoningEffortUpdate.Omitted
+        if (json.isNull("reasoningEffort")) return ReasoningEffortUpdate.Clear
+        val value = json.opt("reasoningEffort") as? String ?: return null
+        if (value.isEmpty()) return ReasoningEffortUpdate.Clear
+        if (!target || !ChatRules.isValidReasoningEffort(value)) return null
+        return ReasoningEffortUpdate.Value(value)
     }
 
     private fun parseRolePromptUpdate(json: JSONObject): RolePromptUpdate {
@@ -177,6 +238,12 @@ internal class ChatSettingsStore(
     }
 
     private fun failure(code: String): String = "{\"ok\":false,\"error\":\"$code\"}"
+
+    private sealed interface ReasoningEffortUpdate {
+        data object Omitted : ReasoningEffortUpdate
+        data object Clear : ReasoningEffortUpdate
+        data class Value(val value: String) : ReasoningEffortUpdate
+    }
 
     private sealed interface RolePromptUpdate {
         data object Omitted : RolePromptUpdate
@@ -189,6 +256,8 @@ internal class ChatSettingsStore(
         val baseUrl: ChatRules.BaseUrl,
         val model: String,
         val apiKey: String?,
+        val reasoningEffort: ReasoningEffortUpdate,
+        val streamEnabled: Boolean?,
         val rolePrompt: RolePromptUpdate,
     )
 

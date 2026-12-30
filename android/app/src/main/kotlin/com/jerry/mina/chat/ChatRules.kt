@@ -14,6 +14,9 @@ internal object ChatRules {
     const val MAX_API_KEY_LENGTH = 4096
     const val MAX_ROLE_CHARS = 2000
     const val ENDPOINT_SUFFIX = "/chat/completions"
+    const val REASONING_EFFORT_BASE_URL = "https://api.deepseek.com"
+    const val REASONING_EFFORT_MODEL = "deepseek-flash"
+    private val REASONING_EFFORTS = setOf("low", "high", "max")
 
     data class BaseUrl(val canonical: String, val source: String)
 
@@ -85,6 +88,15 @@ internal object ChatRules {
             c == '\u202F' ||
             c == '\u205F' ||
             c == '\u3000'
+
+    /** 只有官方 DeepSeek Flash 配置才接受思考强度；按现有规范化规则精确匹配。 */
+    fun isReasoningEffortTarget(baseUrl: String, model: String): Boolean {
+        val parsed = parseBaseUrl(baseUrl) ?: return false
+        val normalizedModel = normalizeModel(model) ?: return false
+        return parsed.canonical == REASONING_EFFORT_BASE_URL && normalizedModel == REASONING_EFFORT_MODEL
+    }
+
+    fun isValidReasoningEffort(value: String): Boolean = value in REASONING_EFFORTS
 
     private data class ParsedHttps(val canonical: String, val source: String, val path: String)
 

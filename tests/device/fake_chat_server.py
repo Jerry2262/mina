@@ -9,9 +9,11 @@ import json
 import socket
 import ssl
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ENDPOINT_SUFFIX = '/chat/completions'
+_UNSET = object()
 
 
 class RecordedRequest:
@@ -49,15 +51,24 @@ class RecordedRequest:
         if isinstance(self.json, dict):
             model = self.json.get('model') if isinstance(self.json.get('model'), str) else None
             stream = self.json.get('stream') if isinstance(self.json.get('stream'), bool) else None
+            reasoning_present = 'reasoning_effort' in self.json
+            reasoning = (self.json.get('reasoning_effort')
+                         if isinstance(self.json.get('reasoning_effort'), str) else None)
         else:
             model = stream = None
+            reasoning_present = False
+            reasoning = None
         return {
             'method': self.method,
             'pathMatched': 'path != expected endpoint' not in self.violations,
             'model': model,
             'stream': stream,
+            'reasoningEffortPresent': reasoning_present,
+            'reasoningEffort': reasoning,
             'roles': self.roles(),
             'authorizationPresent': self.authorization is not None,
+            'accept': self.headers.get('Accept'),
+            'bodyBytes': len(self.body),
             'violations': list(self.violations),
         }
 
@@ -76,6 +87,14 @@ class FakeChatServer:
         self._response_body = b''
         self._response_content = ''
         self._headers = {}
+        self._mode = 'json_ok'
+        self._json_delay = 0.0
+        self._raw_content_type = 'application/json; charset=utf-8'
+        self._sse_steps = []
+        self._sse_content_type = 'text/event-stream; charset=utf-8'
+        self._sse_abort = False
+        self._expected_stream = False
+        self._expected_reasoning_effort = None
         self._hold_enabled = False
         self._hold_event = None
         self._server = None
@@ -146,25 +165,92 @@ class FakeChatServer:
         self.close()
 
     # ---- 场景配置 ---------------------------------------------------------
-    def expect(self, *, key=None, model=None):
+    def expect(self, *, key=None, model=None, stream=None,
+               reasoning_effort=_UNSET):
         with self._cond:
             if key is not None:
                 self._expected_key = key
             if model is not None:
                 self._expected_model = model
+            if stream is not None:
+                self._expected_stream = bool(stream)
+            if reasoning_effort is not _UNSET:
+                self._expected_reasoning_effort = reasoning_effort
 
     def respond_ok(self, content):
         with self._cond:
+            self._mode = 'json_ok'
             self._status = 200
             self._response_content = content
             self._response_body = b''
             self._headers = {}
+            self._json_delay = 0.0
 
-    def respond_status(self, code, body='', headers=None):
+    def respond_json(self, payload, *, status=200, headers=None, delay=0.0,
+                     content_type='application/json; charset=utf-8'):
+        """返回完整 JSON（或原始字节）；用于 200 JSON 兼容、畸形 JSON 与 256 KiB 边界。"""
+        if isinstance(payload, (dict, list)):
+            payload = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        elif isinstance(payload, str):
+            payload = payload.encode('utf-8')
+        else:
+            payload = bytes(payload)
         with self._cond:
-            self._status = code
-            self._response_body = body.encode('utf-8')
+            self._mode = 'raw'
+            self._status = status
+            self._response_body = payload
+            self._response_content = ''
             self._headers = dict(headers or {})
+            self._json_delay = max(0.0, float(delay))
+            self._raw_content_type = content_type
+
+    def respond_status(self, code, body='', headers=None, *,
+                       content_type='application/json; charset=utf-8', delay=0.0):
+        with self._cond:
+            self._mode = 'raw'
+            self._status = code
+            self._response_body = body.encode('utf-8') if isinstance(body, str) else bytes(body)
+            self._response_content = ''
+            self._headers = dict(headers or {})
+            self._json_delay = max(0.0, float(delay))
+            self._raw_content_type = content_type
+
+    def respond_sse(self, chunks, *, delay=0.0, status=200, headers=None,
+                    content_type='text/event-stream; charset=utf-8', abort=False):
+        """按顺序发送 SSE 字节块；每块之前等待 delay 秒。
+
+        `chunks` 可直接包含跨 UTF-8 字节、裸注释、多行 data 与不完整帧；
+        构造辅助见 tests/device/streaming_cases.py。响应不设 Content-Length，
+        以 Connection: close 的干净 EOF 结束；`abort=True` 时写完块后强制断开 TLS
+        连接，用于“中途断连”而非正常 EOF 的场景。
+        """
+        self.respond_sse_script([(delay, chunk) for chunk in chunks],
+                                status=status, headers=headers,
+                                content_type=content_type, abort=abort)
+
+    def respond_sse_script(self, steps, *, status=200, headers=None,
+                           content_type='text/event-stream; charset=utf-8',
+                           abort=False):
+        """steps 为 (发送前延迟秒, bytes|str) 序列；延迟可很慢/很长以覆盖 90s idle 与 300s 总时限。"""
+        if callable(steps):
+            steps = steps()
+        normalized = []
+        for item in steps:
+            if (isinstance(item, tuple) and len(item) == 2
+                    and isinstance(item[0], (int, float))):
+                wait, chunk = item
+            else:
+                wait, chunk = 0.0, item
+            if isinstance(chunk, str):
+                chunk = chunk.encode('utf-8')
+            normalized.append((max(0.0, float(wait)), bytes(chunk)))
+        with self._cond:
+            self._mode = 'sse'
+            self._status = status
+            self._headers = dict(headers or {})
+            self._sse_steps = normalized
+            self._sse_content_type = content_type
+            self._sse_abort = bool(abort)
 
     def hold_next(self):
         with self._cond:
@@ -247,9 +333,18 @@ class FakeChatServer:
             status = self._status
             response_body = self._response_body
             response_content = self._response_content
+            mode = self._mode
+            json_delay = self._json_delay
+            raw_content_type = self._raw_content_type
+            sse_steps = list(self._sse_steps)
+            sse_content_type = self._sse_content_type
+            sse_abort = self._sse_abort
+            expected_stream = self._expected_stream
+            expected_reasoning = self._expected_reasoning_effort
             extra_headers = dict(self._headers)
         violations = self._validate(method, handler.path, handler.headers, body,
-                                    parsed, expected_key, expected_model)
+                                    parsed, expected_key, expected_model,
+                                    expected_stream, expected_reasoning)
         request = RecordedRequest(method, handler.path, handler.headers, body,
                                   parsed, violations)
         with self._cond:
@@ -260,7 +355,10 @@ class FakeChatServer:
             if hold_event is not None:
                 hold_event.wait(timeout=120)
             try:
-                if status == 200:
+                if mode == 'sse':
+                    self._write_sse(handler, method, status, extra_headers,
+                                    sse_content_type, sse_steps, sse_abort)
+                elif mode == 'json_ok':
                     payload = json.dumps({
                         'id': 'chatcmpl-mina-test',
                         'object': 'chat.completion',
@@ -271,9 +369,14 @@ class FakeChatServer:
                             'finish_reason': 'stop',
                         }],
                     }, ensure_ascii=False).encode('utf-8')
+                    if json_delay:
+                        time.sleep(json_delay)
                     self._reply(handler, 200, payload, method, extra_headers)
                 else:
-                    self._reply(handler, status, response_body, method, extra_headers)
+                    if json_delay:
+                        time.sleep(json_delay)
+                    self._reply(handler, status, response_body, method,
+                                extra_headers, raw_content_type)
             except (ssl.SSLError, OSError):
                 # 设备端进程被杀或超时断开时属预期；不记录请求/响应内容。
                 pass
@@ -283,9 +386,40 @@ class FakeChatServer:
                 self._cond.notify_all()
 
     @staticmethod
-    def _reply(handler, status, payload, method, extra_headers):
+    def _write_sse(handler, method, status, extra_headers, content_type,
+                   steps, abort):
+        handler.close_connection = True
         handler.send_response(status)
-        handler.send_header('Content-Type', 'application/json; charset=utf-8')
+        handler.send_header('Content-Type', content_type)
+        handler.send_header('Cache-Control', 'no-cache')
+        handler.send_header('Connection', 'close')
+        for name, value in extra_headers.items():
+            handler.send_header(name, value)
+        handler.end_headers()
+        if method == 'HEAD':
+            return
+        for wait, chunk in steps:
+            if wait:
+                time.sleep(wait)
+            if chunk:
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
+        if abort:
+            # 已写出头部和部分 SSE；立即断开底层连接模拟网络中断。
+            try:
+                handler.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                handler.connection.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _reply(handler, status, payload, method, extra_headers,
+               content_type='application/json; charset=utf-8'):
+        handler.send_response(status)
+        handler.send_header('Content-Type', content_type)
         handler.send_header('Content-Length', str(len(payload)))
         handler.send_header('Connection', 'close')
         for name, value in extra_headers.items():
@@ -295,7 +429,7 @@ class FakeChatServer:
             handler.wfile.write(payload)
 
     def _validate(self, method, path, headers, body, parsed, expected_key,
-                  expected_model):
+                  expected_model, expected_stream, expected_reasoning_effort):
         violations = []
         if method != 'POST':
             violations.append('method != POST')
@@ -309,8 +443,13 @@ class FakeChatServer:
             violations.append('Authorization mismatch')
         if 'application/json' not in (headers.get('Content-Type') or '').casefold():
             violations.append('Content-Type not application/json')
-        if 'application/json' not in (headers.get('Accept') or '').casefold():
-            violations.append('Accept not application/json')
+        accept_tokens = [token.strip().casefold()
+                         for token in (headers.get('Accept') or '').split(',')
+                         if token.strip()]
+        expected_accept = (['text/event-stream', 'application/json']
+                           if expected_stream else ['application/json'])
+        if accept_tokens != expected_accept:
+            violations.append('Accept mismatch')
         if headers.get('Cookie'):
             violations.append('Cookie header present')
         text = body.decode('utf-8', errors='replace')
@@ -319,12 +458,23 @@ class FakeChatServer:
         if not isinstance(parsed, dict):
             violations.append('body is not a JSON object')
             return violations
-        if set(parsed) != {'model', 'messages', 'stream'}:
+        allowed = {'model', 'messages', 'stream', 'reasoning_effort'}
+        required = {'model', 'messages', 'stream'}
+        if (set(parsed) - allowed) or not required.issubset(parsed):
             violations.append(f'body fields {sorted(parsed)}')
         if parsed.get('model') != expected_model:
             violations.append('model mismatch')
-        if parsed.get('stream') is not False:
-            violations.append('stream is not false')
+        if parsed.get('stream') is not expected_stream:
+            violations.append(
+                f'stream is not {"true" if expected_stream else "false"}')
+        if 'reasoning_effort' in parsed and parsed.get('reasoning_effort') not in (
+                'low', 'high', 'max'):
+            violations.append('reasoning_effort invalid')
+        if expected_reasoning_effort is None:
+            if 'reasoning_effort' in parsed:
+                violations.append('unexpected reasoning_effort')
+        elif parsed.get('reasoning_effort') != expected_reasoning_effort:
+            violations.append('reasoning_effort mismatch')
         messages = parsed.get('messages')
         if not isinstance(messages, list) or not messages:
             violations.append('messages missing or empty')

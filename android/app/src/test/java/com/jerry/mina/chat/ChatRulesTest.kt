@@ -241,4 +241,62 @@ class ChatRulesTest {
             ChatRules.normalizeRolePrompt("\u001Cabc"),
         )
     }
+
+    @Test
+    fun onlyOfficialDeepSeekFlashIsAReasoningEffortTarget() {
+        val targets = listOf(
+            "https://api.deepseek.com" to "deepseek-flash",
+            "https://api.deepseek.com/" to "deepseek-flash",
+            "  https://API.DeepSeek.COM:443/  " to "  deepseek-flash  ",
+            "https://api.deepseek.com:443" to "deepseek-flash",
+        )
+        for ((base, model) in targets) {
+            assertTrue("$base / $model", ChatRules.isReasoningEffortTarget(base, model))
+        }
+
+        val others = listOf(
+            "https://api.deepseek.com/v1" to "deepseek-flash",
+            "https://api.deepseek.com/openai" to "deepseek-flash",
+            "https://api.deepseek.com:8443" to "deepseek-flash",
+            "https://api.deepseek.com" to "deepseek-v4-flash",
+            "https://api.deepseek.com" to "deepseek-v4-pro",
+            "https://api.deepseek.com" to "DeepSeek-Flash",
+            "https://api.deepseek.com" to "deepseek-flash-v2",
+            "https://api.deepseek.com" to "deepseek\nflash",
+            "https://api.example.com" to "deepseek-flash",
+            "https://proxy.example/v1" to "deepseek-flash",
+            "http://api.deepseek.com" to "deepseek-flash",
+            "https://api.deepseek.com./" to "deepseek-flash",
+            "https://api.deepseek.com/chat/completions" to "deepseek-flash",
+            "not a url" to "deepseek-flash",
+            "" to "deepseek-flash",
+        )
+        for ((base, model) in others) {
+            assertFalse("$base / $model", ChatRules.isReasoningEffortTarget(base, model))
+        }
+    }
+
+    @Test
+    fun reasoningEffortValuesAreStrict() {
+        for (value in listOf("low", "high", "max")) {
+            assertTrue(value, ChatRules.isValidReasoningEffort(value))
+        }
+        for (value in listOf(
+            "",
+            "none",
+            "medium",
+            "minimal",
+            "xhigh",
+            "default",
+            "LOW",
+            "High",
+            "Max",
+            " low",
+            "high ",
+            "max\n",
+            "null",
+        )) {
+            assertFalse(value, ChatRules.isValidReasoningEffort(value))
+        }
+    }
 }

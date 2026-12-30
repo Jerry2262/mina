@@ -26,8 +26,9 @@ import time
 import traceback
 
 from fake_chat_server import FakeChatServer
-from harness import (PKG, Session, assert_home_entries, pkg_nodes, require,
-                     sha256, until)
+from harness import (PKG, Session, assert_chat_root, close_more_menu,
+                     assert_touch_target, find_text_node, node_center,
+                     open_more_menu, pkg_nodes, require, sha256, until)
 import chat_ui as ui
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -219,21 +220,72 @@ class ChatRun:
             raise RuntimeError(f'对话文件未进入预期轮次状态：{detail}') from None
 
     # ---- 场景 -------------------------------------------------------------
-    def scenario_home(self):
-        self.session.launch()
-        assert_home_entries(self.session.device)
-        self.require_no_requests(0, 0, '首页加载')
-        self.pass_scenario('首页有对话和维护入口、无 2048/演示，且未发起网络请求')
+    def scenario_chat_root(self):
+        session = self.session
+        device = session.device
+        session.launch()
+        assert_chat_root(device)
+        require(session.device.app_current().get('package') == PKG,
+                '冷启动未停留在应用对话主界面')
+        self.require_no_requests(0, 0, '冷启动对话主界面')
+        settings, maintenance = open_more_menu(device)
+        require(settings.get('enabled') != 'false',
+                '未配置状态“设置”菜单项应可用')
+        require(node_center(settings)[1] < node_center(maintenance)[1],
+                '“更多”菜单项顺序错误')
+        close_more_menu(device)
+        self.require_no_requests(0, 0, '打开并关闭更多菜单')
+        self.pass_scenario('冷启动直达对话主界面；顶栏 mina+更多菜单含设置/更新与诊断，'
+                           '返回只关闭菜单，无旧首页/演示且不联网')
 
     def scenario_unconfigured(self):
-        ui.enter_chat(self.session)
+        session = self.session
         ui.wait_unconfigured(self.session)
-        require(not ui.editable_nodes(self.session.device),
+        require(not ui.editable_nodes(session.device),
                 '未配置状态不应显示消息输入框')
-        require(ui.has_text(self.session.device, ui.SETTINGS_ENTRY_TEXTS),
+        require(ui.has_text(session.device, ui.UNCONFIGURED_HELP_HINTS, exact=False),
+                '未配置引导缺少辅助说明“填写基础地址、模型名和 API Key 后即可开始对话”')
+        require(ui.has_text(session.device, ('去设置',)),
                 '未配置提示处缺少进入设置的入口')
-        self.require_no_requests(0, 0, '未配置状态进入对话页')
-        self.pass_scenario('未配置时显示“尚未连接模型”，无输入框且不联网')
+        self.require_no_requests(0, 0, '未配置状态')
+        ui.open_settings_from_guide(session)
+        require(ui.field_texts(session)[0] == ui.DEFAULT_BASE_URL,
+                '从去设置进入设置页失败')
+        ui.leave_settings(session)
+        self.pass_scenario('冷启动未配置：主界面显示“尚未连接模型”+辅助说明+去设置，'
+                           '无输入框、不联网，可进入设置并返回对话')
+
+    def scenario_navigation_and_return(self):
+        session = self.session
+        device = session.device
+        # 维护页经“更多”进入；返回层级与返回对话语义；无“返回首页”。
+        ui.open_maintenance(session)
+        require(ui.has_text(device, ('返回对话',)),
+                '维护页缺少“返回对话”')
+        require(not ui.has_text(device, ('返回首页',)),
+                '维护页仍出现旧“返回首页”')
+        require(any((node.get('content-desc') or '').strip() == '返回对话'
+                    for node in pkg_nodes(device)),
+                '维护页顶栏返回图标内容描述应为“返回对话”')
+        back = find_text_node(device, ('返回对话',))
+        assert_touch_target(device, back, '返回对话')
+        device.press('back')
+        ui.wait_chat_page(session)
+        assert_chat_root(device)
+        # 设置页经“更多”进入；顶栏“返回对话”可返回主界面。
+        ui.open_settings(session)
+        require(ui.has_text(device, ('返回对话',)),
+                '设置页返回缺少“返回对话”语义')
+        back = find_text_node(device, ('返回对话',))
+        require((back.get('content-desc') or back.get('text') or '').strip()
+                == '返回对话',
+                '设置页返回图标可读标签应为“返回对话”')
+        assert_touch_target(device, back, '返回对话')
+        device.click(*node_center(back))
+        ui.wait_chat_page(session)
+        assert_chat_root(device)
+        self.pass_scenario('更多→更新与诊断/设置可达；维护页与设置页“返回对话”返回主界面，'
+                           '无旧“返回首页”且返回触控目标≥48dp')
 
     def scenario_defaults_and_save(self):
         session = self.session
@@ -261,6 +313,7 @@ class ChatRun:
         # 设备验收阶段直接核对截图中的测试密钥可见性（不增加 OCR 等复杂度）。
         session.device.screenshot(str(self.out / 'key-visible.png'))
         ui.save_settings(session)
+        ui.wait_empty(session)
         ui.chat_input_node(session)
         self.require_no_requests(0, 0, '保存设置')
         ui.open_settings(session)
@@ -319,14 +372,26 @@ class ChatRun:
                             user_text=self.user[2],
                             forbidden_keys=self.other_keys('a1'))
         ui.wait_hint(session, ui.WAITING_HINTS, '等待回复时未显示“正在等待回复”')
+        settings, maintenance = open_more_menu(session.device)
+        require(settings.get('enabled') == 'false',
+                '等待回复时“设置”菜单项应暴露禁用状态')
+        require(maintenance.get('enabled') != 'false',
+                '等待回复时“更新与诊断”菜单项应始终可用')
+        session.device.click(*node_center(settings))
+        time.sleep(0.5)
+        require(ui.wait_hint(session, ui.WAITING_HINTS, '等待回复状态意外丢失') is not None
+                and not ui.has_text(session.device, ui.SAVE_TEXTS),
+                '等待回复时“设置”菜单项不应被激活')
+        if ui.has_text(session.device, ('更新与诊断',)):
+            close_more_menu(session.device)
         pending = self.wait_turn(self.completed + [('user', self.user[2])], 'pending',
                                  user_text=self.user[2])
         attempt_id = pending['turn'].get('attempt_id')
         require(isinstance(attempt_id, int), '等待中的 turn 缺少 attempt_id')
 
-        ui.leave_to_home(session)
+        ui.leave_to_background(session)
         self.server_a.release()
-        ui.enter_chat(session)
+        ui.return_from_background(session)
         ui.wait_contains(session, self.reply[2], timeout=20,
                          reason='返回对话页后未看到继续请求的回复')
         self.completed += [('user', self.user[2]), ('assistant', self.reply[2])]
@@ -496,9 +561,8 @@ class ChatRun:
         self.require_no_requests(mark_a + 1, mark_b, '杀进程后')
 
         session.launch()
-        assert_home_entries(session.device)
-        self.require_no_requests(mark_a + 1, mark_b, '重启回到首页')
-        ui.enter_chat(session)
+        assert_chat_root(session.device)
+        self.require_no_requests(mark_a + 1, mark_b, '重启回到对话主界面')
         ui.wait_interrupted(session)
         ui.wait_contains(session, self.user[7],
                          reason='重启后未显示已保存的用户消息')
@@ -594,9 +658,8 @@ class ChatRun:
         session.private_write(SETTINGS_PATH, b'mina-test-corrupt-settings-v1')
         mark_a, mark_b = self.marks()
         session.launch()
-        assert_home_entries(session.device)
+        assert_chat_root(session.device)
         self.require_no_requests(mark_a, mark_b, '配置不可读重启首页')
-        ui.enter_chat(session)
         ui.wait_config_unreadable(session)
         ui.wait_contains(session, self.user[9],
                          reason='配置不可读时未显示历史中的最后一条用户消息')
@@ -646,9 +709,8 @@ class ChatRun:
         mark_a, mark_b = self.marks()
         session.private_remove(SETTINGS_PATH)
         session.launch()
-        assert_home_entries(session.device)
+        assert_chat_root(session.device)
         self.require_no_requests(mark_a, mark_b, '配置缺失重启首页')
-        ui.enter_chat(session)
         ui.wait_unconfigured(session)
         ui.wait_contains(session, self.reply[9],
                          reason='配置缺失时未显示已保存的历史')
@@ -969,8 +1031,9 @@ class ChatRun:
                            '旧 2048 存档哈希不变')
 
     def run(self):
-        self.scenario_home()
+        self.scenario_chat_root()
         self.scenario_unconfigured()
+        self.scenario_navigation_and_return()
         self.scenario_defaults_and_save()
         self.scenario_first_send()
         self.scenario_leave_return()

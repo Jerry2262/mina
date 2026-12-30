@@ -47,6 +47,11 @@ class ChatTransportTest {
         totalTimeoutMs: Long = CHAT_TOTAL_TIMEOUT_MS,
         maxRequestBytes: Int = CHAT_MAX_REQUEST_BYTES,
         maxResponseBytes: Int = CHAT_MAX_RESPONSE_BYTES,
+        streamTotalTimeoutMs: Long = CHAT_STREAM_TOTAL_TIMEOUT_MS,
+        idleTimeoutMs: Long = CHAT_IDLE_TIMEOUT_MS,
+        maxSseFrameBytes: Int = CHAT_MAX_SSE_FRAME_BYTES,
+        maxSseEvents: Int = CHAT_MAX_SSE_EVENTS,
+        maxSseBytes: Int = CHAT_MAX_SSE_BYTES,
     ): ChatTransport = ChatTransport(
         settingsSnapshot = snapshot,
         connectionOpener = opener,
@@ -54,6 +59,11 @@ class ChatTransportTest {
         totalTimeoutMs = totalTimeoutMs,
         maxRequestBytes = maxRequestBytes,
         maxResponseBytes = maxResponseBytes,
+        streamTotalTimeoutMs = streamTotalTimeoutMs,
+        idleTimeoutMs = idleTimeoutMs,
+        maxSseFrameBytes = maxSseFrameBytes,
+        maxSseEvents = maxSseEvents,
+        maxSseBytes = maxSseBytes,
     ).also { transport = it }
 
     private fun okBody(json: String): String {
@@ -68,6 +78,12 @@ class ChatTransportTest {
         assertFalse("expected error: $json", obj.getBoolean("ok"))
         assertEquals(code, obj.getString("error"))
         assertEquals(setOf("ok", "error"), obj.keySet())
+    }
+
+    private fun assertOkWithoutBody(json: String) {
+        val obj = JSONObject(json)
+        assertTrue("expected ok: $json", obj.getBoolean("ok"))
+        assertEquals(setOf("ok"), obj.keySet())
     }
 
     @Test
@@ -461,6 +477,11 @@ class ChatTransportTest {
         val connections = listOf(
             FakeConnection(URL(endpoint), body = "{\"content\":\"$responseMarker\"}".toByteArray()),
             FakeConnection(URL(endpoint), status = 500, body = responseMarker.toByteArray()),
+            FakeConnection(
+                URL(endpoint),
+                body = "data: $responseMarker\n\ndata: [DONE]\n\n".toByteArray(),
+                contentType = "text/event-stream",
+            ),
         ).iterator()
         val t = newTransport(snapshot = { localSettings }, opener = { connections.next() })
         val recorder = Recorder()
@@ -471,6 +492,16 @@ class ChatTransportTest {
             assertTrue(JSONObject(recorder.awaitOne().json).getBoolean("ok"))
             t.send(2, endpoint, requestMarker, recorder::callback)
             assertError(recorder.awaitOne().json, "server")
+            val streamRecorder = Recorder()
+            t.send(
+                3,
+                endpoint,
+                "{\"model\":\"$requestMarker\",\"stream\":true}",
+                streamRecorder::onStreamData,
+                streamRecorder::callback,
+            )
+            assertOkWithoutBody(streamRecorder.awaitOne().json)
+            assertEquals(listOf(responseMarker, "[DONE]"), streamRecorder.dataAll().map { it.data })
         } finally {
             System.setOut(originalOut)
             System.setErr(originalErr)
@@ -480,18 +511,538 @@ class ChatTransportTest {
         assertFalse(logged.contains(requestMarker))
         assertFalse(logged.contains(responseMarker))
     }
+
+    @Test
+    fun streamingLimitsMatchDesign() {
+        assertEquals(10_000, CHAT_CONNECT_TIMEOUT_MS)
+        assertEquals(90_000L, CHAT_TOTAL_TIMEOUT_MS)
+        assertEquals(300_000L, CHAT_STREAM_TOTAL_TIMEOUT_MS)
+        assertEquals(90_000L, CHAT_IDLE_TIMEOUT_MS)
+        assertEquals(64 * 1024, CHAT_MAX_REQUEST_BYTES)
+        assertEquals(256 * 1024, CHAT_MAX_RESPONSE_BYTES)
+        assertEquals(64 * 1024, CHAT_MAX_SSE_FRAME_BYTES)
+        assertEquals(65_600, CHAT_MAX_SSE_EVENTS)
+        assertEquals(20 * 1024 * 1024, CHAT_MAX_SSE_BYTES)
+    }
+
+    @Test
+    fun streamsSseEventsInOrderAndStopsAtDone() {
+        val body = (
+            ": keep-alive\r\n\r\n" +
+                "event: message\r\nid: 1\r\nretry: 1000\r\n" +
+                "data: {\"n\":1}\r\n" +
+                "data: second line\r\n\r\n" +
+                "data:\r\n\r\n" +
+                "data: 你好\r\n\r\n" +
+                "data: [DONE]\r\n\r\n" +
+                "data: after-done\r\n\r\n"
+            ).toByteArray(Charsets.UTF_8)
+        val connection = FakeConnection(
+            URL(endpoint),
+            body = body,
+            contentType = "text/event-stream",
+        )
+        val t = newTransport(opener = { connection })
+        val recorder = Recorder()
+        t.send(
+            1,
+            endpoint,
+            "{\"model\":\"m\",\"stream\":true}",
+            recorder::onStreamData,
+            recorder::callback,
+        )
+
+        val terminal = recorder.awaitOne()
+        assertEquals(1L, terminal.id)
+        assertOkWithoutBody(terminal.json)
+        assertEquals(
+            listOf("{\"n\":1}\nsecond line", "你好", "[DONE]"),
+            recorder.dataAll().map { it.data },
+        )
+        assertEquals("result:1", recorder.order().last())
+        assertTrue(connection.bytesRead.get() < body.size)
+        assertEquals("text/event-stream, application/json", connection.header("Accept"))
+        assertEquals(CHAT_IDLE_TIMEOUT_MS.toInt(), connection.readTimeoutSeen)
+        assertTrue(connection.disconnectCount.get() >= 1)
+        Thread.sleep(100)
+        assertEquals(1, recorder.count())
+    }
+
+    @Test
+    fun sseCleanEofDispatchesOnlyCompleteEvents() {
+        val connections = listOf(
+            FakeConnection(
+                URL(endpoint),
+                body = "data: one\n\ndata: two\n\n".toByteArray(),
+                contentType = "text/event-stream",
+            ),
+            FakeConnection(
+                URL(endpoint),
+                body = "data: complete\n\ndata: partial\n".toByteArray(),
+                contentType = "text/event-stream",
+            ),
+        ).iterator()
+        val t = newTransport(opener = { connections.next() })
+
+        val first = Recorder()
+        t.send(1, endpoint, "{\"stream\":true}", first::onStreamData, first::callback)
+        assertOkWithoutBody(first.awaitOne().json)
+        assertEquals(listOf("one", "two"), first.dataAll().map { it.data })
+
+        val second = Recorder()
+        t.send(2, endpoint, "{\"stream\":true}", second::onStreamData, second::callback)
+        assertOkWithoutBody(second.awaitOne().json)
+        assertEquals(listOf("complete"), second.dataAll().map { it.data })
+    }
+
+    @Test
+    fun detectsJsonAndSseAndRejectsSseWhenStreamingDisabled() {
+        val connections = listOf(
+            FakeConnection(
+                URL(endpoint),
+                body = "data: x\r\n\r\n".toByteArray(),
+                contentType = "text/event-stream",
+            ),
+            FakeConnection(URL(endpoint), body = "data: x\r\n\r\n".toByteArray()),
+            FakeConnection(URL(endpoint), body = "data: y\r\n\r\n".toByteArray()),
+            FakeConnection(
+                URL(endpoint),
+                body = "{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}".toByteArray(),
+            ),
+        )
+        val iterator = connections.iterator()
+        val t = newTransport(opener = { iterator.next() })
+        val recorder = Recorder()
+
+        t.send(1, endpoint, "{\"stream\":false}", recorder::onStreamData, recorder::callback)
+        assertError(recorder.awaitOne().json, "invalid_response")
+        assertEquals(0, connections[0].inputStreamCalls.get())
+
+        t.send(2, endpoint, "{\"stream\":false}", recorder::onStreamData, recorder::callback)
+        assertError(recorder.awaitOne().json, "invalid_response")
+
+        t.send(3, endpoint, "{\"stream\":true}", recorder::onStreamData, recorder::callback)
+        assertOkWithoutBody(recorder.awaitOne().json)
+
+        t.send(4, endpoint, "{\"stream\":true}", recorder::onStreamData, recorder::callback)
+        assertEquals(
+            "{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}",
+            okBody(recorder.awaitOne().json),
+        )
+        assertEquals(listOf("y"), recorder.dataAll().map { it.data })
+    }
+
+    @Test
+    fun streamingJsonFallbackUsesJsonPathAndLimit() {
+        val jsonBody = "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"
+        val okConnection = FakeConnection(
+            URL(endpoint),
+            body = jsonBody.toByteArray(),
+            contentType = "application/json; charset=utf-8",
+        )
+        val tooLarge = FakeConnection(
+            URL(endpoint),
+            body = "{\"a\":1}".toByteArray(),
+            declaredLength = CHAT_MAX_RESPONSE_BYTES + 1L,
+            contentType = "application/json",
+        )
+        val connections = listOf(okConnection, tooLarge).iterator()
+        val t = newTransport(opener = { connections.next() })
+        val recorder = Recorder()
+
+        t.send(1, endpoint, "{\"stream\":true}", recorder::onStreamData, recorder::callback)
+        assertEquals(jsonBody, okBody(recorder.awaitOne().json))
+        assertEquals("text/event-stream, application/json", okConnection.header("Accept"))
+        assertEquals(CHAT_IDLE_TIMEOUT_MS.toInt(), okConnection.readTimeoutSeen)
+        assertEquals(0, recorder.dataCount())
+
+        t.send(2, endpoint, "{\"stream\":true}", recorder::onStreamData, recorder::callback)
+        assertError(recorder.awaitOne().json, "too_large")
+        assertEquals(0, tooLarge.inputStreamCalls.get())
+        assertEquals(0, recorder.dataCount())
+    }
+
+    @Test
+    fun streamingJsonFallbackUsesNonStreamDeadlineFromRequestStart() {
+        val gate = CountDownLatch(1)
+        val blocked = FakeConnection(
+            URL(endpoint),
+            body = "{\"a\":1}".toByteArray(),
+            contentType = "application/json",
+            responseGate = gate,
+            releaseGateOnDisconnect = true,
+            readFailsAfterGate = true,
+        )
+        val delayed = FakeConnection(
+            URL(endpoint),
+            body = "{\"a\":1}".toByteArray(),
+            contentType = "application/json",
+            responseDelayMs = 250,
+        )
+        val connections = listOf(blocked, delayed).iterator()
+        val t = newTransport(
+            opener = { connections.next() },
+            totalTimeoutMs = 150,
+            streamTotalTimeoutMs = 5_000,
+            idleTimeoutMs = 5_000,
+        )
+
+        val first = Recorder()
+        val started = System.nanoTime()
+        t.send(1, endpoint, "{\"stream\":true}", first::onStreamData, first::callback)
+        val terminal = first.awaitOne(2_000)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertError(terminal.json, "timeout")
+        assertTrue("JSON fallback used stream deadline: $elapsedMs ms", elapsedMs < 1_500)
+        assertEquals(0, first.dataCount())
+        Thread.sleep(200)
+        assertEquals(1, first.count())
+
+        val second = Recorder()
+        t.send(2, endpoint, "{\"stream\":true}", second::onStreamData, second::callback)
+        assertError(second.awaitOne(2_000).json, "timeout")
+        assertEquals(0, second.dataCount())
+    }
+
+    @Test
+    fun sseUsesStreamDeadlineAndSuppressesDataAfterTimeout() {
+        val gate = CountDownLatch(1)
+        val connection = FakeConnection(
+            URL(endpoint),
+            body = "data: x\n\n".toByteArray(),
+            contentType = "text/event-stream",
+            responseGate = gate,
+            releaseGateOnDisconnect = true,
+            readFailsAfterGate = false,
+        )
+        val t = newTransport(
+            opener = { connection },
+            totalTimeoutMs = 150,
+            streamTotalTimeoutMs = 500,
+            idleTimeoutMs = 5_000,
+        )
+        val recorder = Recorder()
+        val started = System.nanoTime()
+        t.send(1, endpoint, "{\"stream\":true}", recorder::onStreamData, recorder::callback)
+
+        val terminal = recorder.awaitOne(2_000)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertError(terminal.json, "timeout")
+        assertTrue("SSE used non-stream deadline: $elapsedMs ms", elapsedMs >= 300)
+        assertEquals(5_000, connection.readTimeoutSeen)
+        assertEquals(0, recorder.dataCount())
+        assertTrue(connection.disconnectCount.get() >= 1)
+        Thread.sleep(200)
+        assertEquals(1, recorder.count())
+    }
+
+    @Test
+    fun sseReadTimeoutMapsToTimeout() {
+        val connection = FakeConnection(
+            URL(endpoint),
+            body = "data: x\n\n".toByteArray(),
+            contentType = "text/event-stream",
+            inputError = SocketTimeoutException("idle timeout"),
+        )
+        val t = newTransport(
+            opener = { connection },
+            idleTimeoutMs = 1_234,
+            streamTotalTimeoutMs = 5_000,
+        )
+        val recorder = Recorder()
+        t.send(1, endpoint, "{\"stream\":true}", recorder::onStreamData, recorder::callback)
+
+        assertError(recorder.awaitOne().json, "timeout")
+        assertEquals(1_234, connection.readTimeoutSeen)
+        assertEquals(0, recorder.dataCount())
+        Thread.sleep(100)
+        assertEquals(1, recorder.count())
+    }
+
+    @Test
+    fun enforcesSseFrameAndEventLimits() {
+        val connections = listOf(
+            FakeConnection(
+                URL(endpoint),
+                body = "data: 12345678901234567890\n\n".toByteArray(),
+                contentType = "text/event-stream",
+            ),
+            FakeConnection(
+                URL(endpoint),
+                body = "data: abcdefghij\ndata: klmnopqrst\n\n".toByteArray(),
+                contentType = "text/event-stream",
+            ),
+        ).iterator()
+        val t = newTransport(opener = { connections.next() }, maxSseFrameBytes = 20)
+
+        val first = Recorder()
+        t.send(1, endpoint, "{\"stream\":true}", first::onStreamData, first::callback)
+        assertError(first.awaitOne().json, "too_large")
+        assertEquals(0, first.dataCount())
+
+        val second = Recorder()
+        t.send(2, endpoint, "{\"stream\":true}", second::onStreamData, second::callback)
+        assertError(second.awaitOne().json, "too_large")
+        assertEquals(0, second.dataCount())
+    }
+
+    @Test
+    fun enforcesSseEventCountLimit() {
+        val connections = listOf(
+            FakeConnection(
+                URL(endpoint),
+                body = "data: a\n\ndata: b\n\n".toByteArray(),
+                contentType = "text/event-stream",
+            ),
+            FakeConnection(
+                URL(endpoint),
+                body = "data: a\n\ndata: b\n\ndata: c\n\n".toByteArray(),
+                contentType = "text/event-stream",
+            ),
+        ).iterator()
+        val t = newTransport(opener = { connections.next() }, maxSseEvents = 2)
+
+        val first = Recorder()
+        t.send(1, endpoint, "{\"stream\":true}", first::onStreamData, first::callback)
+        assertOkWithoutBody(first.awaitOne().json)
+        assertEquals(listOf("a", "b"), first.dataAll().map { it.data })
+
+        val second = Recorder()
+        t.send(2, endpoint, "{\"stream\":true}", second::onStreamData, second::callback)
+        assertError(second.awaitOne().json, "too_large")
+        assertEquals(listOf("a", "b"), second.dataAll().map { it.data })
+    }
+
+    @Test
+    fun enforcesSseRawByteLimitIncludingComments() {
+        val connection = FakeConnection(
+            URL(endpoint),
+            body = ": 12345678901234567890\r\n\r\n".toByteArray(),
+            declaredLength = -1L,
+            contentType = "text/event-stream",
+        )
+        val t = newTransport(opener = { connection }, maxSseBytes = 20)
+        val recorder = Recorder()
+        t.send(1, endpoint, "{\"stream\":true}", recorder::onStreamData, recorder::callback)
+        assertError(recorder.awaitOne().json, "too_large")
+        assertEquals(0, recorder.dataCount())
+    }
+
+    @Test
+    fun sseResponseIsNotLimitedByJsonResponseSize() {
+        val connection = FakeConnection(
+            URL(endpoint),
+            body = "data: 1234567890\n\n".toByteArray(),
+            contentType = "text/event-stream",
+        )
+        val t = newTransport(opener = { connection }, maxResponseBytes = 8)
+        val recorder = Recorder()
+        t.send(1, endpoint, "{\"stream\":true}", recorder::onStreamData, recorder::callback)
+        assertOkWithoutBody(recorder.awaitOne().json)
+        assertEquals(listOf("1234567890"), recorder.dataAll().map { it.data })
+    }
+
+    @Test
+    fun recognizesDoneWithTrailingSpacesAndStopsBeforeFurtherRead() {
+        assertDoneWithTrailingWhitespace("[DONE]  ")
+    }
+
+    @Test
+    fun recognizesDoneWithTrailingTabAndStopsBeforeFurtherRead() {
+        assertDoneWithTrailingWhitespace("[DONE]\t")
+    }
+
+    private fun assertDoneWithTrailingWhitespace(payload: String) {
+        val frame = "data: $payload\n\n".toByteArray()
+        val connection = FakeConnection(
+            URL(endpoint),
+            body = frame,
+            contentType = "text/event-stream",
+            failAfterBytes = frame.size,
+        )
+        val t = newTransport(opener = { connection })
+        val recorder = Recorder()
+        t.send(1, endpoint, "{\"stream\":true}", recorder::onStreamData, recorder::callback)
+
+        val terminal = recorder.awaitOne()
+        assertOkWithoutBody(terminal.json)
+        assertEquals(listOf(payload), recorder.dataAll().map { it.data })
+        assertEquals(frame.size, connection.bytesRead.get())
+        assertEquals("result:1", recorder.order().last())
+    }
+
+    @Test
+    fun sseContentContainingDonePrefixButNotDoneIsNotTerminal() {
+        val connection = FakeConnection(
+            URL(endpoint),
+            body = "data: [DONE]x\n\ndata: after\n\n".toByteArray(),
+            contentType = "text/event-stream",
+        )
+        val t = newTransport(opener = { connection })
+        val recorder = Recorder()
+        t.send(1, endpoint, "{\"stream\":true}", recorder::onStreamData, recorder::callback)
+
+        assertOkWithoutBody(recorder.awaitOne().json)
+        assertEquals(listOf("[DONE]x", "after"), recorder.dataAll().map { it.data })
+    }
+
+    @Test
+    fun streamTrueWithTargetEffortCombinationForwardsBodiesUnchanged() {
+        val targetSettings = ChatSettings(
+            baseUrl = "https://api.deepseek.com",
+            model = "deepseek-flash",
+            apiKey = "sk-test-secret-123",
+            source = "https://api.deepseek.com",
+        )
+        val targetEndpoint = "https://api.deepseek.com/chat/completions"
+        val baseBody = "{\"model\":\"deepseek-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true"
+        val bodies = listOf(
+            "$baseBody}",
+            "$baseBody,\"reasoning_effort\":\"high\"}",
+            "$baseBody,\"reasoning_effort\":\"low\"}",
+            "$baseBody,\"reasoning_effort\":\"max\"}",
+        )
+        val connections = bodies.map {
+            FakeConnection(
+                URL(targetEndpoint),
+                body = "data: [DONE]\n\n".toByteArray(),
+                contentType = "text/event-stream",
+            )
+        }
+        var opened = 0
+        val t = newTransport(
+            snapshot = { targetSettings },
+            opener = { connections[opened++] },
+        )
+
+        for ((index, body) in bodies.withIndex()) {
+            val recorder = Recorder()
+            t.send((index + 1).toLong(), targetEndpoint, body, recorder::onStreamData, recorder::callback)
+            assertOkWithoutBody(recorder.awaitOne().json)
+            assertEquals(body, connections[index].outputBytes.toString(Charsets.UTF_8))
+            assertEquals("text/event-stream, application/json", connections[index].header("Accept"))
+            assertEquals(listOf("[DONE]"), recorder.dataAll().map { it.data })
+        }
+    }
+
+    @Test
+    fun rejectedStreamingEffortRequestsAreNotRetriedOrStrippedAndManualRetryUsesCurrentBody() {
+        val targetSettings = ChatSettings(
+            baseUrl = "https://api.deepseek.com",
+            model = "deepseek-flash",
+            apiKey = "sk-test-secret-123",
+            source = "https://api.deepseek.com",
+        )
+        val targetEndpoint = "https://api.deepseek.com/chat/completions"
+        val baseBody = "{\"model\":\"deepseek-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true"
+        val rejectedBodies = listOf(
+            "$baseBody,\"reasoning_effort\":\"max\"}",
+            "$baseBody,\"reasoning_effort\":\"high\"}",
+        )
+        val currentBody = "$baseBody}"
+        val connections = listOf(
+            FakeConnection(
+                URL(targetEndpoint),
+                status = 400,
+                body = "SECRET-SERVER-DETAIL".toByteArray(),
+            ),
+            FakeConnection(
+                URL(targetEndpoint),
+                status = 422,
+                body = "SECRET-SERVER-DETAIL".toByteArray(),
+            ),
+            FakeConnection(
+                URL(targetEndpoint),
+                body = "data: [DONE]\n\n".toByteArray(),
+                contentType = "text/event-stream",
+            ),
+        )
+        val iterator = connections.iterator()
+        val opens = AtomicInteger()
+        val t = newTransport(
+            snapshot = { targetSettings },
+            opener = {
+                opens.incrementAndGet()
+                iterator.next()
+            },
+        )
+
+        for ((index, body) in rejectedBodies.withIndex()) {
+            val recorder = Recorder()
+            t.send((index + 1).toLong(), targetEndpoint, body, recorder::onStreamData, recorder::callback)
+            val terminal = recorder.awaitOne()
+            assertEquals((index + 1).toLong(), terminal.id)
+            assertError(terminal.json, "rejected")
+            assertFalse(terminal.json.contains("SECRET-SERVER-DETAIL"))
+            assertEquals(0, recorder.dataCount())
+            assertEquals(1, recorder.count())
+            assertEquals(1, connections[index].responseCodeCalls.get())
+            assertEquals(0, connections[index].inputStreamCalls.get())
+            assertEquals(body, connections[index].outputBytes.toString(Charsets.UTF_8))
+            assertEquals("text/event-stream, application/json", connections[index].header("Accept"))
+        }
+        Thread.sleep(100)
+        assertEquals(2, opens.get())
+
+        // 手动重试由调用方按当前配置提供新的请求体，传输层不自动去参/降档/重试。
+        val retry = Recorder()
+        t.send(3, targetEndpoint, currentBody, retry::onStreamData, retry::callback)
+        assertOkWithoutBody(retry.awaitOne().json)
+        assertEquals(3, opens.get())
+        assertEquals(currentBody, connections[2].outputBytes.toString(Charsets.UTF_8))
+        assertFalse(connections[2].outputBytes.toString(Charsets.UTF_8).contains("reasoning_effort"))
+        assertEquals("text/event-stream, application/json", connections[2].header("Accept"))
+        assertEquals(listOf("[DONE]"), retry.dataAll().map { it.data })
+    }
+
+    @Test
+    fun streamTrueWithEffortAndRoleBodyIsForwardedUnchanged() {
+        val targetSettings = ChatSettings(
+            baseUrl = "https://api.deepseek.com",
+            model = "deepseek-flash",
+            apiKey = "sk-test-secret-123",
+            source = "https://api.deepseek.com",
+        )
+        val targetEndpoint = "https://api.deepseek.com/chat/completions"
+        val body = "{\"model\":\"deepseek-flash\"," +
+            "\"messages\":[{\"role\":\"system\",\"content\":\"温和\"},{\"role\":\"user\",\"content\":\"hi\"}]," +
+            "\"stream\":true,\"reasoning_effort\":\"max\"}"
+        val connection = FakeConnection(
+            URL(targetEndpoint),
+            body = "data: [DONE]\n\n".toByteArray(),
+            contentType = "text/event-stream",
+        )
+        val t = newTransport(snapshot = { targetSettings }, opener = { connection })
+        val recorder = Recorder()
+        t.send(1, targetEndpoint, body, recorder::onStreamData, recorder::callback)
+
+        assertOkWithoutBody(recorder.awaitOne().json)
+        assertEquals(body, connection.outputBytes.toString(Charsets.UTF_8))
+        assertEquals("text/event-stream, application/json", connection.header("Accept"))
+        assertEquals(listOf("[DONE]"), recorder.dataAll().map { it.data })
+    }
 }
 
 private data class Callback(val id: Long, val json: String, val thread: String)
 
+private data class StreamData(val id: Long, val data: String, val thread: String)
+
 private class Recorder {
     private val queue = LinkedBlockingQueue<Callback>()
     private val all = CopyOnWriteArrayList<Callback>()
+    private val streamData = CopyOnWriteArrayList<StreamData>()
+    private val order = CopyOnWriteArrayList<String>()
 
     fun callback(id: Long, json: String) {
         val item = Callback(id, json, Thread.currentThread().name)
+        order += "result:$id"
         all += item
         queue += item
+    }
+
+    fun onStreamData(id: Long, data: String) {
+        streamData += StreamData(id, data, Thread.currentThread().name)
+        order += "data:$id:${data.length}"
     }
 
     fun awaitOne(timeoutMs: Long = 5_000): Callback {
@@ -503,6 +1054,12 @@ private class Recorder {
     fun count(): Int = all.size
 
     fun all(): List<Callback> = all.toList()
+
+    fun dataCount(): Int = streamData.size
+
+    fun dataAll(): List<StreamData> = streamData.toList()
+
+    fun order(): List<String> = order.toList()
 }
 
 private class FakeConnection(
@@ -515,6 +1072,10 @@ private class FakeConnection(
     private val releaseGateOnDisconnect: Boolean = false,
     private val readFailsAfterGate: Boolean = false,
     private val inputEntered: CountDownLatch? = null,
+    private val contentType: String? = null,
+    private val responseDelayMs: Long = 0,
+    private val inputError: Throwable? = null,
+    private val failAfterBytes: Int? = null,
 ) : HttpsURLConnection(url) {
     private val headers = mutableMapOf<String, String>()
     private val output = ByteArrayOutputStream()
@@ -522,6 +1083,7 @@ private class FakeConnection(
     val disconnectCount = AtomicInteger()
     val inputStreamCalls = AtomicInteger()
     val responseCodeCalls = AtomicInteger()
+    val bytesRead = AtomicInteger()
     val outputBytes: ByteArray get() = synchronized(output) { output.toByteArray() }
 
     @Volatile
@@ -602,10 +1164,13 @@ private class FakeConnection(
         connectTimeoutSeen = connectTimeout
         readTimeoutSeen = readTimeout
         responseError?.let { throw it }
+        if (responseDelayMs > 0) Thread.sleep(responseDelayMs)
         return status
     }
 
     override fun getContentLengthLong(): Long = declaredLength
+
+    override fun getContentType(): String? = contentType
 
     override fun getInputStream(): InputStream {
         inputStreamCalls.incrementAndGet()
@@ -624,18 +1189,28 @@ private class FakeConnection(
             }
 
             override fun read(): Int {
+                inputError?.let { throw it }
                 waitGate()
+                if (failAfterBytes != null && position >= failAfterBytes) {
+                    throw IOException("read after terminal")
+                }
                 if (position >= body.size) return -1
+                bytesRead.incrementAndGet()
                 return body[position++].toInt() and 0xFF
             }
 
             override fun read(b: ByteArray, off: Int, len: Int): Int {
                 if (len == 0) return 0
+                inputError?.let { throw it }
                 waitGate()
+                if (failAfterBytes != null && position >= failAfterBytes) {
+                    throw IOException("read after terminal")
+                }
                 if (position >= body.size) return -1
                 val count = minOf(len, body.size - position)
                 System.arraycopy(body, position, b, off, count)
                 position += count
+                bytesRead.addAndGet(count)
                 return count
             }
         }
