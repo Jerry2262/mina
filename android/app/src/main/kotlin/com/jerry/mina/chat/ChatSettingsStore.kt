@@ -15,6 +15,7 @@ internal data class ChatSettings(
     val source: String,
     val reasoningEffort: String? = null,
     val streamEnabled: Boolean = true,
+    val rolePrompt: String = "",
 )
 
 /**
@@ -70,6 +71,16 @@ internal class ChatSettingsStore(
                 is ReasoningEffortUpdate.Value -> update.value
             }
             val streamEnabled = request.streamEnabled ?: current?.streamEnabled ?: true
+            val rolePrompt = when (val update = request.rolePrompt) {
+                RolePromptUpdate.Omitted -> current?.rolePrompt ?: ""
+                RolePromptUpdate.Clear -> ""
+                RolePromptUpdate.Invalid -> return failure("invalid")
+                is RolePromptUpdate.Value -> when (val normalized = ChatRules.normalizeRolePrompt(update.value)) {
+                    is ChatRules.RolePromptResult.Valid -> normalized.value
+                    ChatRules.RolePromptResult.TooLong -> return failure("role_too_long")
+                    ChatRules.RolePromptResult.Invalid -> return failure("role_invalid")
+                }
+            }
             val settings = ChatSettings(
                 baseUrl = request.baseUrl.canonical,
                 model = request.model,
@@ -77,6 +88,7 @@ internal class ChatSettingsStore(
                 source = request.baseUrl.source,
                 reasoningEffort = reasoningEffort,
                 streamEnabled = streamEnabled,
+                rolePrompt = rolePrompt,
             )
             val plaintext = encodeSettings(settings)
             writer(file, seal(plaintext, requireExistingKey = current != null))
@@ -131,6 +143,7 @@ internal class ChatSettingsStore(
             .put("api_key", settings.apiKey)
         effectiveReasoningEffort(settings)?.let { json.put("reasoning_effort", it) }
         json.put("stream_enabled", settings.streamEnabled)
+        json.put("role_prompt", settings.rolePrompt)
         return json.toString().toByteArray(Charsets.UTF_8)
     }
 
@@ -147,6 +160,12 @@ internal class ChatSettingsStore(
                     ChatRules.isReasoningEffortTarget(base.canonical, model)
             }
             val streamEnabled = (json.opt("stream_enabled") as? Boolean) ?: true
+            val rolePrompt = (json.opt("role_prompt") as? String)?.let {
+                when (val normalized = ChatRules.normalizeRolePrompt(it)) {
+                    is ChatRules.RolePromptResult.Valid -> normalized.value
+                    else -> ""
+                }
+            } ?: ""
             ChatSettings(
                 baseUrl = base.canonical,
                 model = model,
@@ -154,6 +173,7 @@ internal class ChatSettingsStore(
                 source = base.source,
                 reasoningEffort = reasoningEffort,
                 streamEnabled = streamEnabled,
+                rolePrompt = rolePrompt,
             )
         } catch (_: Exception) {
             null
@@ -168,6 +188,7 @@ internal class ChatSettingsStore(
             .put("hasKey", settings.apiKey.isNotEmpty())
         effectiveReasoningEffort(settings)?.let { json.put("reasoningEffort", it) }
         json.put("streamEnabled", settings.streamEnabled)
+        json.put("rolePrompt", settings.rolePrompt)
         return json
     }
 
@@ -193,7 +214,8 @@ internal class ChatSettingsStore(
                 !json.has("streamEnabled") -> null
                 else -> json.opt("streamEnabled") as? Boolean ?: return null
             }
-            SaveRequest(base, model, apiKey, reasoningEffort, streamEnabled)
+            val rolePrompt = parseRolePromptUpdate(json)
+            SaveRequest(base, model, apiKey, reasoningEffort, streamEnabled, rolePrompt)
         } catch (_: Exception) {
             null
         }
@@ -208,6 +230,13 @@ internal class ChatSettingsStore(
         return ReasoningEffortUpdate.Value(value)
     }
 
+    private fun parseRolePromptUpdate(json: JSONObject): RolePromptUpdate {
+        if (!json.has("rolePrompt")) return RolePromptUpdate.Omitted
+        if (json.isNull("rolePrompt")) return RolePromptUpdate.Clear
+        val value = json.opt("rolePrompt") as? String ?: return RolePromptUpdate.Invalid
+        return if (value.isEmpty()) RolePromptUpdate.Clear else RolePromptUpdate.Value(value)
+    }
+
     private fun failure(code: String): String = "{\"ok\":false,\"error\":\"$code\"}"
 
     private sealed interface ReasoningEffortUpdate {
@@ -216,12 +245,20 @@ internal class ChatSettingsStore(
         data class Value(val value: String) : ReasoningEffortUpdate
     }
 
+    private sealed interface RolePromptUpdate {
+        data object Omitted : RolePromptUpdate
+        data object Clear : RolePromptUpdate
+        data object Invalid : RolePromptUpdate
+        data class Value(val value: String) : RolePromptUpdate
+    }
+
     private data class SaveRequest(
         val baseUrl: ChatRules.BaseUrl,
         val model: String,
         val apiKey: String?,
         val reasoningEffort: ReasoningEffortUpdate,
         val streamEnabled: Boolean?,
+        val rolePrompt: RolePromptUpdate,
     )
 
     private sealed interface State {

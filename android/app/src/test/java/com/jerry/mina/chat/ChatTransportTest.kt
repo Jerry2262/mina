@@ -994,6 +994,33 @@ class ChatTransportTest {
         assertEquals("text/event-stream, application/json", connections[2].header("Accept"))
         assertEquals(listOf("[DONE]"), retry.dataAll().map { it.data })
     }
+
+    @Test
+    fun streamTrueWithEffortAndRoleBodyIsForwardedUnchanged() {
+        val targetSettings = ChatSettings(
+            baseUrl = "https://api.deepseek.com",
+            model = "deepseek-flash",
+            apiKey = "sk-test-secret-123",
+            source = "https://api.deepseek.com",
+        )
+        val targetEndpoint = "https://api.deepseek.com/chat/completions"
+        val body = "{\"model\":\"deepseek-flash\"," +
+            "\"messages\":[{\"role\":\"system\",\"content\":\"温和\"},{\"role\":\"user\",\"content\":\"hi\"}]," +
+            "\"stream\":true,\"reasoning_effort\":\"max\"}"
+        val connection = FakeConnection(
+            URL(targetEndpoint),
+            body = "data: [DONE]\n\n".toByteArray(),
+            contentType = "text/event-stream",
+        )
+        val t = newTransport(snapshot = { targetSettings }, opener = { connection })
+        val recorder = Recorder()
+        t.send(1, targetEndpoint, body, recorder::onStreamData, recorder::callback)
+
+        assertOkWithoutBody(recorder.awaitOne().json)
+        assertEquals(body, connection.outputBytes.toString(Charsets.UTF_8))
+        assertEquals("text/event-stream, application/json", connection.header("Accept"))
+        assertEquals(listOf("[DONE]"), recorder.dataAll().map { it.data })
+    }
 }
 
 private data class Callback(val id: Long, val json: String, val thread: String)

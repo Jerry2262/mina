@@ -64,6 +64,20 @@ class ChatSettingsStoreTest {
         return json.toString()
     }
 
+    private fun roleRequest(
+        baseUrl: String,
+        model: String,
+        rolePrompt: Any?,
+        apiKey: String? = null,
+    ): String {
+        val json = JSONObject()
+            .put("baseUrl", baseUrl)
+            .put("model", model)
+            .put("rolePrompt", if (rolePrompt == null) JSONObject.NULL else rolePrompt)
+        if (apiKey != null) json.put("apiKey", apiKey)
+        return json.toString()
+    }
+
     private fun saveError(store: ChatSettingsStore, json: String): String {
         val result = JSONObject(store.save(json))
         assertFalse(result.getBoolean("ok"))
@@ -87,6 +101,7 @@ class ChatSettingsStoreTest {
         apiKey: String? = null,
         reasoningEffort: Any? = omitted,
         streamEnabled: Any? = omitted,
+        rolePrompt: Any? = omitted,
     ): String {
         val json = JSONObject().put("baseUrl", baseUrl).put("model", model)
         if (reasoningEffort !== omitted) {
@@ -94,6 +109,9 @@ class ChatSettingsStoreTest {
         }
         if (streamEnabled !== omitted) {
             json.put("streamEnabled", if (streamEnabled == null) JSONObject.NULL else streamEnabled)
+        }
+        if (rolePrompt !== omitted) {
+            json.put("rolePrompt", if (rolePrompt == null) JSONObject.NULL else rolePrompt)
         }
         if (apiKey != null) json.put("apiKey", apiKey)
         return json.toString()
@@ -106,9 +124,10 @@ class ChatSettingsStoreTest {
         hasKey: Boolean = true,
         reasoningEffort: String? = null,
         streamEnabled: Boolean = true,
+        rolePrompt: String = "",
     ) {
         val summary = JSONObject(store.summary())
-        val expectedKeys = mutableSetOf("state", "baseUrl", "model", "hasKey", "streamEnabled")
+        val expectedKeys = mutableSetOf("state", "baseUrl", "model", "hasKey", "streamEnabled", "rolePrompt")
         if (reasoningEffort != null) expectedKeys += "reasoningEffort"
         assertEquals(expectedKeys, summary.keySet())
         assertEquals("ok", summary.getString("state"))
@@ -116,6 +135,7 @@ class ChatSettingsStoreTest {
         assertEquals(model, summary.getString("model"))
         assertEquals(hasKey, summary.getBoolean("hasKey"))
         assertEquals(streamEnabled, summary.getBoolean("streamEnabled"))
+        assertEquals(rolePrompt, summary.getString("rolePrompt"))
         if (reasoningEffort != null) {
             assertEquals(reasoningEffort, summary.getString("reasoningEffort"))
         } else {
@@ -148,6 +168,7 @@ class ChatSettingsStoreTest {
         assertEquals("m1", summary.getString("model"))
         assertTrue(summary.getBoolean("hasKey"))
         assertTrue(summary.getBoolean("streamEnabled"))
+        assertEquals("", summary.getString("rolePrompt"))
 
         assertSummary(store, "https://api.example.com/v1", "m1")
         val snapshot = store.snapshot()
@@ -174,9 +195,10 @@ class ChatSettingsStoreTest {
         assertFalse(summaryText.contains("apiKey"))
         assertFalse(summaryText.contains("\"key\""))
         val summary = JSONObject(summaryText)
-        assertEquals(setOf("state", "baseUrl", "model", "hasKey", "streamEnabled"), summary.keySet())
+        assertEquals(setOf("state", "baseUrl", "model", "hasKey", "streamEnabled", "rolePrompt"), summary.keySet())
         assertEquals("ok", summary.getString("state"))
         assertTrue(summary.getBoolean("streamEnabled"))
+        assertEquals("", summary.getString("rolePrompt"))
 
         val fileText = String(settingsFile.readBytes(), Charsets.ISO_8859_1)
         assertFalse(fileText.contains(key))
@@ -749,10 +771,11 @@ class ChatSettingsStoreTest {
         assertTrue(first.getBoolean("ok"))
         val firstSummary = first.getJSONObject("summary")
         assertEquals(
-            setOf("state", "baseUrl", "model", "hasKey", "streamEnabled"),
+            setOf("state", "baseUrl", "model", "hasKey", "streamEnabled", "rolePrompt"),
             firstSummary.keySet(),
         )
         assertTrue(firstSummary.getBoolean("streamEnabled"))
+        assertEquals("", firstSummary.getString("rolePrompt"))
         assertSummary(store, "https://api.example.com/v1", "m1")
         assertTrue(store.snapshot()!!.streamEnabled)
         val stored = JSONObject(cipher.plaintexts.last())
@@ -935,11 +958,12 @@ class ChatSettingsStoreTest {
         assertTrue(combined.getBoolean("ok"))
         val combinedSummary = combined.getJSONObject("summary")
         assertEquals(
-            setOf("state", "baseUrl", "model", "hasKey", "reasoningEffort", "streamEnabled"),
+            setOf("state", "baseUrl", "model", "hasKey", "reasoningEffort", "streamEnabled", "rolePrompt"),
             combinedSummary.keySet(),
         )
         assertEquals("high", combinedSummary.getString("reasoningEffort"))
         assertFalse(combinedSummary.getBoolean("streamEnabled"))
+        assertEquals("", combinedSummary.getString("rolePrompt"))
         assertSummary(store, targetBase, targetModel, reasoningEffort = "high", streamEnabled = false)
         assertEquals("high", store.snapshot()!!.reasoningEffort)
         assertFalse(store.snapshot()!!.streamEnabled)
@@ -1180,6 +1204,739 @@ class ChatSettingsStoreTest {
         assertSummary(store, base, model, reasoningEffort = "max", streamEnabled = false)
         assertEquals("max", store.snapshot()!!.reasoningEffort)
         assertFalse(store.snapshot()!!.streamEnabled)
+    }
+
+    @Test
+    fun rolePromptRoundTripsTrimsClearsAndSurvivesModelAndSourceChanges() {
+        val store = store()
+        val key = "sk-role-secret-1111"
+        val first = JSONObject(
+            store.save(request("https://api.example.com/v1", "m1", key)),
+        )
+        assertTrue(first.getBoolean("ok"))
+        val firstSummary = first.getJSONObject("summary")
+        assertEquals(
+            setOf("state", "baseUrl", "model", "hasKey", "streamEnabled", "rolePrompt"),
+            firstSummary.keySet(),
+        )
+        assertEquals("", firstSummary.getString("rolePrompt"))
+        assertSummary(store, "https://api.example.com/v1", "m1")
+        assertEquals("", store.snapshot()!!.rolePrompt)
+        val stored = JSONObject(cipher.plaintexts.last())
+        assertEquals(1, stored.getInt("version"))
+        assertEquals("https://api.example.com/v1", stored.getString("base_url"))
+        assertEquals("m1", stored.getString("model"))
+        assertEquals("", stored.getString("role_prompt"))
+        assertEquals(1, cipher.generations)
+
+        assertTrue(
+            JSONObject(
+                store.save(roleRequest("https://api.example.com/v1", "m1", "  第一行\n  第二行  ")),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "第一行\n  第二行")
+        assertEquals("第一行\n  第二行", store.snapshot()!!.rolePrompt)
+        assertEquals("第一行\n  第二行", JSONObject(cipher.plaintexts.last()).getString("role_prompt"))
+        assertEquals(key, store.snapshot()!!.apiKey)
+        assertEquals(1, cipher.generations)
+        assertFalse(store.summary().contains(key))
+        assertFalse(store.summary().contains("apiKey"))
+
+        // 缺省保留；同源换路径/模型不改变角色，密钥沿用。
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v2", "m2"))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v2", "m2", rolePrompt = "第一行\n  第二行")
+        assertEquals("第一行\n  第二行", store.snapshot()!!.rolePrompt)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 显式空串清空。
+        assertTrue(
+            JSONObject(store.save(roleRequest("https://api.example.com/v2", "m2", ""))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v2", "m2")
+        assertEquals("", store.snapshot()!!.rolePrompt)
+        assertEquals("", JSONObject(cipher.plaintexts.last()).getString("role_prompt"))
+
+        // 显式 null 清空。
+        assertTrue(
+            JSONObject(store.save(roleRequest("https://api.example.com/v2", "m2", "保留"))).getBoolean("ok"),
+        )
+        assertTrue(
+            JSONObject(store.save(roleRequest("https://api.example.com/v2", "m2", null))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v2", "m2")
+        assertEquals("", store.snapshot()!!.rolePrompt)
+
+        // 全空白视为清空，不报错。
+        assertTrue(
+            JSONObject(store.save(roleRequest("https://api.example.com/v2", "m2", " \n\t "))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v2", "m2")
+        assertEquals("", store.snapshot()!!.rolePrompt)
+
+        // 换源（新密钥）时缺省仍保留角色。
+        assertTrue(
+            JSONObject(store.save(roleRequest("https://api.example.com/v2", "m2", "保留角色"))).getBoolean("ok"),
+        )
+        val key2 = "sk-role-secret-2222"
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com:8443/v3", "m3", key2))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com:8443/v3", "m3", rolePrompt = "保留角色")
+        assertEquals("保留角色", store.snapshot()!!.rolePrompt)
+        assertEquals(key2, store.snapshot()!!.apiKey)
+    }
+
+    @Test
+    fun rolePromptLengthAndControlValidation() {
+        val store = store()
+        val key = "sk-role-boundary-3333"
+        assertTrue(
+            JSONObject(
+                store.save(roleRequest("https://api.example.com/v1", "m1", "旧角色", key)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "旧角色")
+
+        val exact = "你".repeat(ChatRules.MAX_ROLE_CHARS)
+        assertTrue(
+            JSONObject(
+                store.save(roleRequest("https://api.example.com/v1", "m1", "  $exact  ")),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = exact)
+        assertEquals(exact, store.snapshot()!!.rolePrompt)
+        val beforeTooLong = settingsFile.readBytes()
+
+        assertEquals(
+            "role_too_long",
+            saveError(store, roleRequest("https://api.example.com/v1", "m1", "你".repeat(2001))),
+        )
+        assertTrue(beforeTooLong.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = exact)
+
+        val emoji = "😀".repeat(ChatRules.MAX_ROLE_CHARS)
+        assertTrue(
+            JSONObject(store.save(roleRequest("https://api.example.com/v1", "m1", emoji))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = emoji)
+        assertEquals(emoji, store.snapshot()!!.rolePrompt)
+        val beforeEmojiTooLong = settingsFile.readBytes()
+        assertEquals(
+            "role_too_long",
+            saveError(store, roleRequest("https://api.example.com/v1", "m1", emoji + "😀")),
+        )
+        assertTrue(beforeEmojiTooLong.contentEquals(settingsFile.readBytes()))
+
+        // 全空白 >2000 仍清空，而不是 role_too_long。
+        assertTrue(
+            JSONObject(
+                store.save(roleRequest("https://api.example.com/v1", "m1", " ".repeat(2001))),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1")
+        assertEquals("", store.snapshot()!!.rolePrompt)
+
+        // 恢复已知角色，验证控制字符拒绝且旧文件不变。
+        assertTrue(
+            JSONObject(store.save(roleRequest("https://api.example.com/v1", "m1", "已知角色"))).getBoolean("ok"),
+        )
+        val beforeBad = settingsFile.readBytes()
+        for (bad in listOf(
+            "\u0000",
+            "a\u0000b",
+            "a\u0001b",
+            "a\u0008b",
+            "a\u000Bb",
+            "a\u000Cb",
+            "a\u007Fb",
+            "a\u0085b",
+            "a\u009Fb",
+            "a\u001Cb",
+            "  \u0000  ",
+        )) {
+            assertEquals(
+                "bad role: $bad",
+                "role_invalid",
+                saveError(store, roleRequest("https://api.example.com/v1", "m1", bad)),
+            )
+            assertTrue(beforeBad.contentEquals(settingsFile.readBytes()))
+        }
+        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "已知角色")
+        assertEquals("已知角色", store.snapshot()!!.rolePrompt)
+        assertEquals(
+            "role_too_long",
+            saveError(
+                store,
+                roleRequest("https://api.example.com/v1", "m1", "a".repeat(2000) + "\u0000"),
+            ),
+        )
+        assertEquals(
+            "role_invalid",
+            saveError(
+                store,
+                roleRequest("https://api.example.com/v1", "m1", "a".repeat(1999) + "\u0000"),
+            ),
+        )
+        assertTrue(beforeBad.contentEquals(settingsFile.readBytes()))
+
+        // 合法的换行/CR/制表符保留。
+        assertTrue(
+            JSONObject(
+                store.save(roleRequest("https://api.example.com/v1", "m1", "line1\r\n\tline2")),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "line1\r\n\tline2")
+    }
+
+    @Test
+    fun rolePromptValidationOrderWithFieldsAndKeyRules() {
+        val store = store()
+        val key = "sk-role-order-4444"
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v1", "m1", key))).getBoolean("ok"),
+        )
+        val before = settingsFile.readBytes()
+        val tooLong = "a".repeat(2001)
+        val invalidControl = "bad\u0000role"
+
+        // 基础地址、模型、API Key 格式错误先于角色错误。
+        assertEquals(
+            "invalid",
+            saveError(store, roleRequest("http://api.example.com/v1", "m1", tooLong, key)),
+        )
+        assertEquals(
+            "invalid",
+            saveError(store, roleRequest("https://api.example.com/v1", "", invalidControl, key)),
+        )
+        assertEquals(
+            "invalid",
+            saveError(store, roleRequest("https://api.example.com/v1", "m1", tooLong, "bad\nkey")),
+        )
+
+        // 换源/缺失密钥的 key_required 先于角色错误。
+        assertEquals(
+            "key_required",
+            saveError(store, roleRequest("https://other.example/v1", "m1", tooLong)),
+        )
+        assertEquals(
+            "key_required",
+            saveError(store, roleRequest("https://other.example/v1", "m1", invalidControl)),
+        )
+        val missingStore = ChatSettingsStore(temp.newFolder(), cipher)
+        assertEquals(
+            "key_required",
+            saveError(missingStore, roleRequest("https://api.example.com/v1", "m1", tooLong)),
+        )
+        assertEquals(
+            "key_required",
+            saveError(missingStore, roleRequest("https://api.example.com/v1", "m1", invalidControl)),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+
+        // 密钥规则通过后才返回角色错误码。
+        assertEquals(
+            "role_too_long",
+            saveError(store, roleRequest("https://api.example.com/v1", "m1", tooLong)),
+        )
+        assertEquals(
+            "role_invalid",
+            saveError(store, roleRequest("https://api.example.com/v1", "m1", invalidControl)),
+        )
+        for (value in listOf(1, true, JSONArray(), JSONObject())) {
+            assertEquals(
+                "invalid",
+                saveError(store, roleRequest("https://api.example.com/v1", "m1", value)),
+            )
+        }
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, "https://api.example.com/v1", "m1")
+        assertEquals(key, store.snapshot()!!.apiKey)
+    }
+
+    @Test
+    fun oldAndInvalidStoredRolePromptIsIgnoredAndKeepsKey() {
+        val store = store()
+        val key = "sk-old-role-5555"
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v1", "m1", key))).getBoolean("ok"),
+        )
+        fun writePlaintext(json: JSONObject) {
+            val sealed = cipher.encrypt(
+                json.toString().toByteArray(Charsets.UTF_8),
+                "com.jerry.mina.chat.settings:v1".toByteArray(Charsets.UTF_8),
+                requireExistingKey = true,
+            )
+            settingsFile.writeBytes("MCS1".toByteArray(Charsets.US_ASCII) + byteArrayOf(1) + sealed)
+        }
+        fun baseSettings() = JSONObject()
+            .put("version", 1)
+            .put("base_url", "https://api.example.com/v1")
+            .put("model", "m1")
+            .put("api_key", key)
+
+        writePlaintext(baseSettings())
+        assertSummary(store, "https://api.example.com/v1", "m1")
+        assertEquals("", store.snapshot()!!.rolePrompt)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 合法存量角色按同一规则裁剪后读取。
+        writePlaintext(baseSettings().put("role_prompt", "  旧角色  "))
+        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "旧角色")
+        assertEquals("旧角色", store.snapshot()!!.rolePrompt)
+
+        val invalidStored = listOf(
+            JSONObject.NULL,
+            1,
+            true,
+            JSONArray(),
+            JSONObject(),
+            "a".repeat(2001),
+            "bad\u0000role",
+            " ".repeat(2001),
+        )
+        for (value in invalidStored) {
+            writePlaintext(baseSettings().put("role_prompt", value))
+            assertSummary(store, "https://api.example.com/v1", "m1")
+            assertEquals("", store.snapshot()!!.rolePrompt)
+            assertEquals(key, store.snapshot()!!.apiKey)
+        }
+
+        // 旧/非法存量配置仍可保存并沿用密钥；缺省角色保持为空。
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v1", "m1"))).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1")
+        assertEquals("", store.snapshot()!!.rolePrompt)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 非法存量之后仍可正常设置角色。
+        assertTrue(
+            JSONObject(
+                store.save(roleRequest("https://api.example.com/v1", "m1", "新角色")),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "新角色")
+        assertEquals("新角色", store.snapshot()!!.rolePrompt)
+        assertEquals(key, store.snapshot()!!.apiKey)
+    }
+
+    @Test
+    fun rolePromptWriteFailureKeepsOldFile() {
+        var failWrites = false
+        val store = store { target, bytes ->
+            if (failWrites) throw IOException("disk full")
+            writeSettingsAtomically(target, bytes)
+        }
+        val key = "sk-role-failure-6666"
+        assertTrue(
+            JSONObject(
+                store.save(roleRequest("https://api.example.com/v1", "m1", "旧角色", key)),
+            ).getBoolean("ok"),
+        )
+        val before = settingsFile.readBytes()
+
+        failWrites = true
+        assertEquals(
+            "storage",
+            saveError(store, roleRequest("https://api.example.com/v1", "m1", "新角色")),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "旧角色")
+        assertEquals("旧角色", store.snapshot()!!.rolePrompt)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        failWrites = false
+        cipher.failNextEncrypt = true
+        assertEquals(
+            "storage",
+            saveError(store, roleRequest("https://api.example.com/v1", "m1", "新角色")),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "旧角色")
+
+        assertTrue(
+            JSONObject(
+                store.save(roleRequest("https://api.example.com/v1", "m1", "新角色")),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "新角色")
+        assertEquals("新角色", store.snapshot()!!.rolePrompt)
+    }
+
+    @Test
+    fun threeSettingsRoundTripDefaultsPreserveAndResetOnSourceModelChange() {
+        val store = store()
+        val key = "sk-three-0001"
+        val targetBase = "https://api.deepseek.com"
+        val targetModel = "deepseek-flash"
+
+        // 默认：stream=true、档位未设置、角色为空；摘要不含密钥。
+        assertTrue(JSONObject(store.save(request(targetBase, targetModel, key))).getBoolean("ok"))
+        assertSummary(store, targetBase, targetModel)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals("", store.snapshot()!!.rolePrompt)
+        assertEquals(1, cipher.generations)
+
+        // 角色单独设置，其他缺省字段保持旧值。
+        assertTrue(
+            JSONObject(
+                store.save(
+                    combinedRequest(targetBase, targetModel, rolePrompt = "  温和\n  简洁  "),
+                ),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, targetBase, targetModel, rolePrompt = "温和\n  简洁")
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals("温和\n  简洁", store.snapshot()!!.rolePrompt)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 档位+关闭流式，角色缺省保留。
+        val combined = JSONObject(
+            store.save(
+                combinedRequest(
+                    targetBase,
+                    targetModel,
+                    reasoningEffort = "high",
+                    streamEnabled = false,
+                ),
+            ),
+        )
+        assertTrue(combined.getBoolean("ok"))
+        val summary = combined.getJSONObject("summary")
+        assertEquals(
+            setOf("state", "baseUrl", "model", "hasKey", "reasoningEffort", "streamEnabled", "rolePrompt"),
+            summary.keySet(),
+        )
+        assertEquals("high", summary.getString("reasoningEffort"))
+        assertFalse(summary.getBoolean("streamEnabled"))
+        assertEquals("温和\n  简洁", summary.getString("rolePrompt"))
+        assertSummary(
+            store,
+            targetBase,
+            targetModel,
+            reasoningEffort = "high",
+            streamEnabled = false,
+            rolePrompt = "温和\n  简洁",
+        )
+        val stored = JSONObject(cipher.plaintexts.last())
+        assertEquals("high", stored.getString("reasoning_effort"))
+        assertFalse(stored.getBoolean("stream_enabled"))
+        assertEquals("温和\n  简洁", stored.getString("role_prompt"))
+        assertEquals(key, store.snapshot()!!.apiKey)
+        assertFalse(store.summary().contains(key))
+
+        // 显式清空档位，不影响流式与角色。
+        assertTrue(
+            JSONObject(
+                store.save(
+                    combinedRequest(targetBase, targetModel, reasoningEffort = null),
+                ),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, targetBase, targetModel, streamEnabled = false, rolePrompt = "温和\n  简洁")
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals("温和\n  简洁", store.snapshot()!!.rolePrompt)
+
+        // 显式清空角色，不影响流式；档位保持未设置。
+        assertTrue(
+            JSONObject(
+                store.save(combinedRequest(targetBase, targetModel, rolePrompt = null)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(store, targetBase, targetModel, streamEnabled = false)
+        assertEquals("", store.snapshot()!!.rolePrompt)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertNull(store.snapshot()!!.reasoningEffort)
+
+        // 显式打开流式并设最高档、设置角色。
+        assertTrue(
+            JSONObject(
+                store.save(
+                    combinedRequest(
+                        targetBase,
+                        targetModel,
+                        reasoningEffort = "max",
+                        streamEnabled = true,
+                        rolePrompt = "新角色",
+                    ),
+                ),
+            ).getBoolean("ok"),
+        )
+        assertSummary(
+            store,
+            targetBase,
+            targetModel,
+            reasoningEffort = "max",
+            streamEnabled = true,
+            rolePrompt = "新角色",
+        )
+
+        // 换源到非目标：档位重置、流式与角色保留、新源密钥生效。
+        val key2 = "sk-three-0002"
+        assertTrue(
+            JSONObject(
+                store.save(request("https://api.example.com/v1", "deepseek-flash", key2)),
+            ).getBoolean("ok"),
+        )
+        assertSummary(
+            store,
+            "https://api.example.com/v1",
+            "deepseek-flash",
+            streamEnabled = true,
+            rolePrompt = "新角色",
+        )
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertEquals("新角色", store.snapshot()!!.rolePrompt)
+        assertEquals(key2, store.snapshot()!!.apiKey)
+        assertFalse(store.summary().contains(key2))
+
+        // 回到目标并设置档位/关闭流式/角色，再换模型：档位重置，流式与角色保留。
+        assertTrue(
+            JSONObject(
+                store.save(
+                    combinedRequest(
+                        targetBase,
+                        targetModel,
+                        apiKey = key2,
+                        reasoningEffort = "low",
+                        streamEnabled = false,
+                        rolePrompt = " 保留角色 ",
+                    ),
+                ),
+            ).getBoolean("ok"),
+        )
+        assertSummary(
+            store,
+            targetBase,
+            targetModel,
+            reasoningEffort = "low",
+            streamEnabled = false,
+            rolePrompt = "保留角色",
+        )
+        assertTrue(
+            JSONObject(store.save(request(targetBase, "deepseek-v4-flash"))).getBoolean("ok"),
+        )
+        assertSummary(
+            store,
+            targetBase,
+            "deepseek-v4-flash",
+            streamEnabled = false,
+            rolePrompt = "保留角色",
+        )
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals("保留角色", store.snapshot()!!.rolePrompt)
+        assertEquals(key2, store.snapshot()!!.apiKey)
+    }
+
+    @Test
+    fun threeSettingsLegacyAndInvalidStoredValuesKeepConfigAndKey() {
+        val store = store()
+        val key = "sk-three-old-0003"
+        val base = "https://api.deepseek.com"
+        val model = "deepseek-flash"
+        assertTrue(JSONObject(store.save(request(base, model, key))).getBoolean("ok"))
+        fun baseJson() = JSONObject()
+            .put("version", 1)
+            .put("base_url", base)
+            .put("model", model)
+            .put("api_key", key)
+
+        // 旧文件缺三项可选字段。
+        writePlaintext(baseJson())
+        assertSummary(store, base, model)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals("", store.snapshot()!!.rolePrompt)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 只含旧版流式与角色字段（缺档位）。
+        writePlaintext(baseJson().put("stream_enabled", false).put("role_prompt", "  旧角色  "))
+        assertSummary(store, base, model, streamEnabled = false, rolePrompt = "旧角色")
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals("旧角色", store.snapshot()!!.rolePrompt)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 三项字段都存在但值非法：分别按默认/空读取，保留配置密钥。
+        writePlaintext(
+            baseJson()
+                .put("stream_enabled", "yes")
+                .put("reasoning_effort", "none")
+                .put("role_prompt", "bad\u0000role"),
+        )
+        assertSummary(store, base, model)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertEquals("", store.snapshot()!!.rolePrompt)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 非目标存量：档位不生效，流式与角色照常读取。
+        writePlaintext(
+            JSONObject()
+                .put("version", 1)
+                .put("base_url", "https://api.example.com/v1")
+                .put("model", model)
+                .put("api_key", key)
+                .put("stream_enabled", false)
+                .put("reasoning_effort", "high")
+                .put("role_prompt", "非目标角色"),
+        )
+        assertSummary(
+            store,
+            "https://api.example.com/v1",
+            model,
+            streamEnabled = false,
+            rolePrompt = "非目标角色",
+        )
+        assertNull(store.snapshot()!!.reasoningEffort)
+        assertFalse(store.snapshot()!!.streamEnabled)
+        assertEquals("非目标角色", store.snapshot()!!.rolePrompt)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        // 旧/非法存量后仍可保存并保留读取值与密钥。
+        assertTrue(
+            JSONObject(store.save(request("https://api.example.com/v1", model))).getBoolean("ok"),
+        )
+        assertSummary(
+            store,
+            "https://api.example.com/v1",
+            model,
+            streamEnabled = false,
+            rolePrompt = "非目标角色",
+        )
+        assertTrue(
+            JSONObject(
+                store.save(
+                    combinedRequest(
+                        base,
+                        model,
+                        apiKey = key,
+                        reasoningEffort = "max",
+                        streamEnabled = true,
+                        rolePrompt = "新角色",
+                    ),
+                ),
+            ).getBoolean("ok"),
+        )
+        assertSummary(
+            store,
+            base,
+            model,
+            reasoningEffort = "max",
+            streamEnabled = true,
+            rolePrompt = "新角色",
+        )
+        assertEquals(key, store.snapshot()!!.apiKey)
+    }
+
+    @Test
+    fun threeSettingsWriteFailureKeepsOldFile() {
+        var failWrites = false
+        val store = store { target, bytes ->
+            if (failWrites) throw IOException("disk full")
+            writeSettingsAtomically(target, bytes)
+        }
+        val key = "sk-three-failure-0004"
+        val base = "https://api.deepseek.com"
+        val model = "deepseek-flash"
+        assertTrue(
+            JSONObject(
+                store.save(
+                    combinedRequest(
+                        base,
+                        model,
+                        apiKey = key,
+                        reasoningEffort = "high",
+                        streamEnabled = true,
+                        rolePrompt = "旧角色",
+                    ),
+                ),
+            ).getBoolean("ok"),
+        )
+        val before = settingsFile.readBytes()
+
+        failWrites = true
+        assertEquals(
+            "storage",
+            saveError(
+                store,
+                combinedRequest(
+                    base,
+                    model,
+                    reasoningEffort = "max",
+                    streamEnabled = false,
+                    rolePrompt = "新角色",
+                ),
+            ),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(
+            store,
+            base,
+            model,
+            reasoningEffort = "high",
+            streamEnabled = true,
+            rolePrompt = "旧角色",
+        )
+        assertEquals("high", store.snapshot()!!.reasoningEffort)
+        assertTrue(store.snapshot()!!.streamEnabled)
+        assertEquals("旧角色", store.snapshot()!!.rolePrompt)
+        assertEquals(key, store.snapshot()!!.apiKey)
+
+        failWrites = false
+        cipher.failNextEncrypt = true
+        assertEquals(
+            "storage",
+            saveError(
+                store,
+                combinedRequest(
+                    base,
+                    model,
+                    reasoningEffort = "low",
+                    streamEnabled = false,
+                    rolePrompt = "新角色",
+                ),
+            ),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertSummary(
+            store,
+            base,
+            model,
+            reasoningEffort = "high",
+            streamEnabled = true,
+            rolePrompt = "旧角色",
+        )
+
+        assertTrue(
+            JSONObject(
+                store.save(
+                    combinedRequest(
+                        base,
+                        model,
+                        reasoningEffort = "max",
+                        streamEnabled = false,
+                        rolePrompt = "新角色",
+                    ),
+                ),
+            ).getBoolean("ok"),
+        )
+        assertSummary(
+            store,
+            base,
+            model,
+            reasoningEffort = "max",
+            streamEnabled = false,
+            rolePrompt = "新角色",
+        )
+        assertEquals("新角色", store.snapshot()!!.rolePrompt)
     }
 }
 

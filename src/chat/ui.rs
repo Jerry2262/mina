@@ -10,8 +10,8 @@ use super::controller::{
 };
 use super::conversation::{ErrorCode, Role, Turn};
 use super::protocol::{
-    is_reasoning_effort_target, ReasoningEffort, ReasoningEffortUpdate, SettingsState,
-    DEFAULT_BASE_URL, DEFAULT_MODEL,
+    is_reasoning_effort_target, ReasoningEffort, ReasoningEffortUpdate, RolePromptUpdate,
+    SettingsState, DEFAULT_BASE_URL, DEFAULT_MODEL,
 };
 use super::store::UnavailableReason;
 
@@ -97,6 +97,13 @@ const AUTO_GROW_INPUT_JS: &str = r#"requestAnimationFrame(function () {
   input.style.height = 'auto';
   input.style.height = (input.scrollHeight + 2) + 'px';
 });"#;
+/// 角色文本域从 112px 最小高度随内容增长，达到 200px 上限后由 CSS 内部滚动。
+const AUTO_GROW_ROLE_JS: &str = r#"requestAnimationFrame(function () {
+  var input = document.querySelector('#settings-role');
+  if (!input || !input.offsetParent) { return; }
+  input.style.height = 'auto';
+  input.style.height = Math.min(Math.max(input.scrollHeight + 2, 112), 200) + 'px';
+});"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoticeKind {
@@ -154,6 +161,7 @@ enum ErrorField {
     Base,
     Model,
     Key,
+    Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -707,6 +715,7 @@ pub fn ChatPage(
 /// 设置页：打开时读取当前摘要预填；API Key 只显示本次新输入（单行可见文本，
 /// 关闭自动填充、拼写、自动纠正与自动大写，不自动读取剪贴板），已保存密钥不回显；
 /// 思考强度按当前表单的目标配置实时判定，换源/换模型回到默认并显式提交档位或清空；
+/// 角色设定支持多行回读/修改/清空，保存时按当前输入显式提交；
 /// 保存期间禁用输入和返回；顶栏返回语义为“返回对话”。
 #[component]
 pub fn SettingsPage(
@@ -718,6 +727,7 @@ pub fn SettingsPage(
     let initial = snapshot.peek().settings.clone();
     let initial_stream_enabled = initial.stream_enabled();
     let initial_reasoning_effort = initial.reasoning_effort();
+    let initial_role_prompt = initial.role_prompt().to_string();
     let (initial_base_url, initial_model) = match initial {
         SettingsState::Ok {
             base_url, model, ..
@@ -730,14 +740,21 @@ pub fn SettingsPage(
     let mut stream_enabled = use_signal(|| initial_stream_enabled);
     let reasoning_effort = use_signal(|| initial_reasoning_effort);
     let effort_changed = use_signal(|| false);
+    let mut role_prompt = use_signal(|| initial_role_prompt);
     let mut saving = use_signal(|| false);
     let mut error = use_signal(|| Option::<SettingsError>::None);
+    let role_window = dioxus::mobile::use_window();
+    use_effect(move || {
+        let _ = role_prompt();
+        let _ = role_window.webview.evaluate_script(AUTO_GROW_ROLE_JS);
+    });
 
     let snap = snapshot();
     let has_saved_key = matches!(&snap.settings, SettingsState::Ok { has_key: true, .. });
     let base_value = base_url();
     let model_value = model();
     let key_value = api_key();
+    let role_value = role_prompt();
     let stream_on = stream_enabled();
     let stream_state = if stream_on {
         "开启（默认）"
@@ -754,13 +771,26 @@ pub fn SettingsPage(
     let base_invalid = field_invalid(error_value.as_ref(), ErrorField::Base);
     let model_invalid = field_invalid(error_value.as_ref(), ErrorField::Model);
     let key_invalid = field_invalid(error_value.as_ref(), ErrorField::Key);
+    let role_invalid = field_invalid(error_value.as_ref(), ErrorField::Role);
     let base_invalid_attr = if base_invalid { "true" } else { "false" };
     let model_invalid_attr = if model_invalid { "true" } else { "false" };
     let key_invalid_attr = if key_invalid { "true" } else { "false" };
+    let role_invalid_attr = if role_invalid { "true" } else { "false" };
+    let role_describedby = if role_invalid {
+        "settings-role-hint settings-role-limit settings-error"
+    } else {
+        "settings-role-hint settings-role-limit"
+    };
     let error_node = error_value.map(|error| {
         let text = error.text;
         rsx! {
-            div { class: "settings-error", role: "alert", aria_live: "assertive", "{text}" }
+            div {
+                id: "settings-error",
+                class: "settings-error",
+                role: "alert",
+                aria_live: "assertive",
+                "{text}"
+            }
         }
     });
     let saving_value = saving();
@@ -1027,6 +1057,34 @@ pub fn SettingsPage(
                         "开启后逐步显示回复，关闭后一次显示完整回复。"
                     }
                 }
+                div {
+                    class: "settings-field",
+                    label {
+                        class: "settings-label",
+                        r#for: "settings-role",
+                        "角色设定"
+                    }
+                    textarea {
+                        id: "settings-role",
+                        class: "settings-textarea",
+                        placeholder: "例如：说话温和、简洁的陪伴者。",
+                        aria_invalid: "{role_invalid_attr}",
+                        aria_describedby: "{role_describedby}",
+                        value: "{role_value}",
+                        disabled: saving_value,
+                        oninput: move |event| role_prompt.set(event.value()),
+                    }
+                    div {
+                        id: "settings-role-hint",
+                        class: "settings-hint",
+                        "描述你希望 mina 保持的身份、语气或回答方式；留空则使用默认设置。"
+                    }
+                    div {
+                        id: "settings-role-limit",
+                        class: "settings-hint",
+                        "最多 2000 字"
+                    }
+                }
                 {error_node}
                 button {
                     class: "settings-save primary-button",
@@ -1038,12 +1096,13 @@ pub fn SettingsPage(
                         saving.set(true);
                         error.set(None);
                         on_saving_change.call(true);
-                        let rx = super::request_save_settings_with_stream_and_effort(
+                        let rx = super::request_save_settings_with_stream_and_effort_and_role(
                             base_url(),
                             model(),
                             api_key(),
                             Some(stream_enabled()),
                             ReasoningEffortUpdate::explicit(reasoning_effort()),
+                            RolePromptUpdate::explicit(role_prompt()),
                         );
                         spawn(async move {
                             let outcome = rx.await;
@@ -1064,6 +1123,18 @@ pub fn SettingsPage(
                                     error.set(Some(SettingsError::new(
                                         "更换基础地址后需要重新输入 API Key",
                                         ErrorField::Key,
+                                    )));
+                                }
+                                Ok(SaveSettingsOutcome::RoleTooLong) => {
+                                    error.set(Some(SettingsError::new(
+                                        "角色设定最多 2000 字",
+                                        ErrorField::Role,
+                                    )));
+                                }
+                                Ok(SaveSettingsOutcome::RoleInvalid) => {
+                                    error.set(Some(SettingsError::new(
+                                        "角色设定包含不支持的字符",
+                                        ErrorField::Role,
                                     )));
                                 }
                                 Ok(SaveSettingsOutcome::Busy) => {

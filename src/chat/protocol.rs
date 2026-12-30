@@ -15,6 +15,23 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024;
 /// 流式最终助手内容上限（UTF-8 字节）；与完整响应体上限一致。
 pub const MAX_STREAM_CONTENT_BYTES: usize = 256 * 1024;
+/// 角色设定上限（Unicode 标量值）。
+pub const MAX_ROLE_CHARS: usize = 2000;
+
+/// 保存设置时的角色更新：缺省由 Kotlin 保留旧值，清空写空串，值写合法文本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RolePromptUpdate {
+    Omitted,
+    Clear,
+    Value(String),
+}
+
+impl RolePromptUpdate {
+    /// 界面显式提交角色文本；裁剪、空白清空与校验在保存前完成。
+    pub fn explicit(input: impl Into<String>) -> Self {
+        RolePromptUpdate::Value(input.into())
+    }
+}
 
 /// 思考强度档位；只允许 low/high/max，严格区分大小写且不 trim。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +85,8 @@ pub enum SettingsState {
         base_url: String,
         model: String,
         has_key: bool,
+        /// 已保存并规范化的角色文本；未设置或清空为空串。
+        role_prompt: String,
         /// 仅目标配置且有效档位的已保存值。
         reasoning_effort: Option<ReasoningEffort>,
         stream_enabled: bool,
@@ -79,6 +98,13 @@ pub enum SettingsState {
 impl SettingsState {
     pub fn is_configured(&self) -> bool {
         matches!(self, SettingsState::Ok { has_key: true, .. })
+    }
+
+    pub fn role_prompt(&self) -> &str {
+        match self {
+            SettingsState::Ok { role_prompt, .. } => role_prompt,
+            _ => "",
+        }
     }
 
     /// 仅目标配置且有有效档位时返回档位；非目标或未设置返回 None。
@@ -108,6 +134,10 @@ impl SettingsState {
 pub enum SettingsError {
     Invalid,
     KeyRequired,
+    /// 角色设定超过 2000 字（role_too_long）。
+    RoleTooLong,
+    /// 角色设定包含不支持的字符（role_invalid）。
+    RoleInvalid,
 }
 
 /// `saveSettings` 响应中的错误码。
@@ -115,6 +145,10 @@ pub enum SettingsError {
 pub enum SaveSettingsError {
     Invalid,
     KeyRequired,
+    /// 角色设定超过 2000 字（role_too_long）。
+    RoleTooLong,
+    /// 角色设定包含不支持的字符（role_invalid）。
+    RoleInvalid,
     Storage,
 }
 
@@ -128,6 +162,7 @@ pub struct ValidatedSettings {
     pub reasoning_effort: ReasoningEffortUpdate,
     /// `None` 时请求里省略 `streamEnabled`，由 Kotlin 保留当前值或默认开启。
     pub stream_enabled: Option<bool>,
+    pub role_prompt: RolePromptUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +267,25 @@ pub fn normalize_api_key(input: &str) -> Result<String, SettingsError> {
     Ok(trimmed.to_string())
 }
 
+/// 角色校验与规范化：裁剪首尾空白 → 全空白清空 → 长度（Unicode 标量）→ 控制字符。
+/// 仅允许 LF/CR/制表符作为控制字符；长度错误优先于控制字符错误。
+pub fn normalize_role_prompt(input: &str) -> Result<String, SettingsError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().count() > MAX_ROLE_CHARS {
+        return Err(SettingsError::RoleTooLong);
+    }
+    if trimmed
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+    {
+        return Err(SettingsError::RoleInvalid);
+    }
+    Ok(trimmed.to_string())
+}
+
 /// 目标配置：按现有规则规范化后，基础地址精确为官方地址且模型精确为 deepseek-flash。
 pub fn is_reasoning_effort_target(base_url: &str, model: &str) -> bool {
     let Ok(base_url) = normalize_base_url(base_url) else {
@@ -251,6 +305,7 @@ pub fn validate_settings(
     api_key: &str,
     stream_enabled: Option<bool>,
     reasoning_effort: ReasoningEffortUpdate,
+    role_prompt: RolePromptUpdate,
 ) -> Result<ValidatedSettings, SettingsError> {
     let base_url = normalize_base_url(base_url)?;
     let model = normalize_model(model)?;
@@ -265,15 +320,6 @@ pub fn validate_settings(
     } else {
         Some(normalize_api_key(trimmed_key)?)
     };
-    if api_key.is_some() {
-        return Ok(ValidatedSettings {
-            base_url,
-            model,
-            api_key,
-            stream_enabled,
-            reasoning_effort,
-        });
-    }
     let retain_key = match current {
         SettingsState::Ok {
             base_url: saved_base,
@@ -285,17 +331,30 @@ pub fn validate_settings(
         },
         _ => false,
     };
-    if retain_key {
-        Ok(ValidatedSettings {
-            base_url,
-            model,
-            api_key: None,
-            stream_enabled,
-            reasoning_effort,
-        })
-    } else {
-        Err(SettingsError::KeyRequired)
+    if api_key.is_none() && !retain_key {
+        return Err(SettingsError::KeyRequired);
     }
+    // 角色字段位于基础地址/模型/API Key/思考强度/流式输出之后：密钥规则通过后才校验并规范化角色。
+    let role_prompt = match role_prompt {
+        RolePromptUpdate::Omitted => RolePromptUpdate::Omitted,
+        RolePromptUpdate::Clear => RolePromptUpdate::Clear,
+        RolePromptUpdate::Value(text) => {
+            let normalized = normalize_role_prompt(&text)?;
+            if normalized.is_empty() {
+                RolePromptUpdate::Clear
+            } else {
+                RolePromptUpdate::Value(normalized)
+            }
+        }
+    };
+    Ok(ValidatedSettings {
+        base_url,
+        model,
+        api_key,
+        stream_enabled,
+        reasoning_effort,
+        role_prompt,
+    })
 }
 
 pub fn save_settings_request_json(settings: &ValidatedSettings) -> String {
@@ -310,11 +369,18 @@ pub fn save_settings_request_json(settings: &ValidatedSettings) -> String {
         stream_enabled: Option<bool>,
         #[serde(rename = "reasoningEffort", skip_serializing_if = "Option::is_none")]
         reasoning_effort: Option<Option<&'a str>>,
+        #[serde(rename = "rolePrompt", skip_serializing_if = "Option::is_none")]
+        role_prompt: Option<&'a str>,
     }
     let reasoning_effort = match settings.reasoning_effort {
         ReasoningEffortUpdate::Omitted => None,
         ReasoningEffortUpdate::Clear => Some(None),
         ReasoningEffortUpdate::Value(effort) => Some(Some(effort.as_str())),
+    };
+    let role_prompt = match &settings.role_prompt {
+        RolePromptUpdate::Omitted => None,
+        RolePromptUpdate::Clear => Some(""),
+        RolePromptUpdate::Value(text) => Some(text.as_str()),
     };
     serde_json::to_string(&Request {
         base_url: &settings.base_url,
@@ -322,6 +388,7 @@ pub fn save_settings_request_json(settings: &ValidatedSettings) -> String {
         api_key: settings.api_key.as_deref(),
         stream_enabled: settings.stream_enabled,
         reasoning_effort,
+        role_prompt,
     })
     .expect("settings request contains only strings")
 }
@@ -353,6 +420,8 @@ pub fn parse_save_settings_response(json: &str) -> Result<SettingsState, SaveSet
         Err(match raw.error.as_deref() {
             Some("invalid") => SaveSettingsError::Invalid,
             Some("key_required") => SaveSettingsError::KeyRequired,
+            Some("role_too_long") => SaveSettingsError::RoleTooLong,
+            Some("role_invalid") => SaveSettingsError::RoleInvalid,
             _ => SaveSettingsError::Storage,
         })
     }
@@ -371,6 +440,8 @@ fn summary_from_value(value: serde_json::Value) -> SettingsState {
         stream_enabled: Option<bool>,
         #[serde(rename = "reasoningEffort")]
         reasoning_effort: Option<serde_json::Value>,
+        #[serde(rename = "rolePrompt")]
+        role_prompt: Option<serde_json::Value>,
     }
     let Ok(raw) = serde_json::from_value::<Raw>(value) else {
         return SettingsState::Unreadable;
@@ -378,6 +449,12 @@ fn summary_from_value(value: serde_json::Value) -> SettingsState {
     match raw.state.as_str() {
         "ok" => match (raw.base_url, raw.model, raw.has_key) {
             (Some(base_url), Some(model), Some(has_key)) => {
+                let role_prompt = raw
+                    .role_prompt
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|text| normalize_role_prompt(text).ok())
+                    .unwrap_or_default();
                 let reasoning_effort = if is_reasoning_effort_target(&base_url, &model) {
                     raw.reasoning_effort
                         .as_ref()
@@ -390,6 +467,7 @@ fn summary_from_value(value: serde_json::Value) -> SettingsState {
                     base_url,
                     model,
                     has_key,
+                    role_prompt,
                     stream_enabled: raw.stream_enabled.unwrap_or(true),
                     reasoning_effort,
                 }
@@ -413,14 +491,15 @@ pub fn prepare_request_config(base_url: &str, model: &str) -> Result<RequestConf
     })
 }
 
-/// 构造 chat completions 请求体：model、messages、stream；目标配置且非默认档位时
-/// 追加顶层 reasoning_effort；未启用的档位或其他可选字段（如 #11 system）完全省略。
+/// 构造 chat completions 请求体：model、messages（首位按需 system）、stream；
+/// 目标配置且非默认档位时追加顶层 reasoning_effort；空/全空白角色完全省略。
 pub fn build_request_body(
     base_url: &str,
     model: &str,
     context: &[ContextMessage],
     stream: bool,
     reasoning_effort: Option<ReasoningEffort>,
+    role_prompt: &str,
 ) -> Result<String, ErrorCode> {
     #[derive(Serialize)]
     struct Body<'a> {
@@ -440,15 +519,21 @@ pub fn build_request_body(
     } else {
         None
     };
+    let role_prompt = role_prompt.trim();
+    let mut messages = Vec::with_capacity(context.len() + usize::from(!role_prompt.is_empty()));
+    if !role_prompt.is_empty() {
+        messages.push(BodyMessage {
+            role: "system",
+            content: role_prompt,
+        });
+    }
+    messages.extend(context.iter().map(|message| BodyMessage {
+        role: message.role.as_str(),
+        content: &message.content,
+    }));
     let body = Body {
         model,
-        messages: context
-            .iter()
-            .map(|message| BodyMessage {
-                role: message.role.as_str(),
-                content: &message.content,
-            })
-            .collect(),
+        messages,
         stream,
         reasoning_effort,
     };
@@ -1228,6 +1313,7 @@ mod tests {
             base_url: "https://a.example/v1".to_string(),
             model: "m1".to_string(),
             has_key: true,
+            role_prompt: String::new(),
             stream_enabled: true,
             reasoning_effort: None,
         };
@@ -1241,7 +1327,8 @@ mod tests {
                     "m",
                     "  ",
                     None,
-                    ReasoningEffortUpdate::Omitted
+                    ReasoningEffortUpdate::Omitted,
+                    RolePromptUpdate::Omitted
                 ),
                 Err(SettingsError::KeyRequired)
             );
@@ -1252,6 +1339,7 @@ mod tests {
                 " sk ",
                 None,
                 ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::Omitted,
             )
             .unwrap();
             assert_eq!(validated.base_url, "https://a.example");
@@ -1267,6 +1355,7 @@ mod tests {
             "",
             None,
             ReasoningEffortUpdate::Omitted,
+            RolePromptUpdate::Omitted,
         )
         .unwrap();
         assert_eq!(same.base_url, "https://a.example/v2");
@@ -1278,7 +1367,8 @@ mod tests {
                 "m2",
                 "",
                 None,
-                ReasoningEffortUpdate::Omitted
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::Omitted
             ),
             Err(SettingsError::KeyRequired)
         );
@@ -1289,7 +1379,8 @@ mod tests {
                 "m2",
                 "  ",
                 None,
-                ReasoningEffortUpdate::Omitted
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::Omitted
             ),
             Err(SettingsError::KeyRequired)
         );
@@ -1302,6 +1393,7 @@ mod tests {
             " new ",
             None,
             ReasoningEffortUpdate::Omitted,
+            RolePromptUpdate::Omitted,
         )
         .unwrap();
         assert_eq!(replaced.api_key.as_deref(), Some("new"));
@@ -1312,6 +1404,7 @@ mod tests {
             "new",
             Some(false),
             ReasoningEffortUpdate::Omitted,
+            RolePromptUpdate::Omitted,
         )
         .unwrap();
         assert_eq!(replaced_same.api_key.as_deref(), Some("new"));
@@ -1323,6 +1416,7 @@ mod tests {
             base_url: "https://a.example/v1".to_string(),
             model: "m1".to_string(),
             has_key: false,
+            role_prompt: String::new(),
             stream_enabled: true,
             reasoning_effort: None,
         };
@@ -1333,7 +1427,8 @@ mod tests {
                 "m2",
                 "",
                 None,
-                ReasoningEffortUpdate::Omitted
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::Omitted
             ),
             Err(SettingsError::KeyRequired)
         );
@@ -1346,7 +1441,8 @@ mod tests {
                 "m2",
                 "k",
                 None,
-                ReasoningEffortUpdate::Omitted
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::Omitted
             ),
             Err(SettingsError::Invalid)
         );
@@ -1357,7 +1453,8 @@ mod tests {
                 "",
                 "k",
                 None,
-                ReasoningEffortUpdate::Omitted
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::Omitted
             ),
             Err(SettingsError::Invalid)
         );
@@ -1368,7 +1465,8 @@ mod tests {
                 "m2",
                 "k\nk",
                 None,
-                ReasoningEffortUpdate::Omitted
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::Omitted
             ),
             Err(SettingsError::Invalid)
         );
@@ -1380,6 +1478,7 @@ mod tests {
             base_url: "https://API.DeepSeek.COM:443/".to_string(),
             model: "  deepseek-flash  ".to_string(),
             has_key: true,
+            role_prompt: String::new(),
             stream_enabled: true,
             reasoning_effort: Some(ReasoningEffort::Max),
         };
@@ -1395,6 +1494,7 @@ mod tests {
                 "",
                 None,
                 ReasoningEffortUpdate::Value(effort),
+                RolePromptUpdate::Omitted,
             )
             .unwrap();
             assert_eq!(validated.base_url, "https://api.deepseek.com");
@@ -1412,6 +1512,7 @@ mod tests {
             "",
             None,
             ReasoningEffortUpdate::Omitted,
+            RolePromptUpdate::Omitted,
         )
         .unwrap();
         assert_eq!(omitted.reasoning_effort, ReasoningEffortUpdate::Omitted);
@@ -1422,6 +1523,7 @@ mod tests {
             "",
             None,
             ReasoningEffortUpdate::Clear,
+            RolePromptUpdate::Omitted,
         )
         .unwrap();
         assert_eq!(cleared.reasoning_effort, ReasoningEffortUpdate::Clear);
@@ -1440,7 +1542,8 @@ mod tests {
                     model,
                     "k",
                     None,
-                    ReasoningEffortUpdate::Value(ReasoningEffort::Low)
+                    ReasoningEffortUpdate::Value(ReasoningEffort::Low),
+                    RolePromptUpdate::Omitted
                 ),
                 Err(SettingsError::Invalid),
                 "{base} / {model}"
@@ -1452,7 +1555,8 @@ mod tests {
                     model,
                     "",
                     None,
-                    ReasoningEffortUpdate::Value(ReasoningEffort::Low)
+                    ReasoningEffortUpdate::Value(ReasoningEffort::Low),
+                    RolePromptUpdate::Omitted
                 ),
                 Err(SettingsError::Invalid),
                 "{base} / {model}"
@@ -1464,7 +1568,8 @@ mod tests {
                     model,
                     "",
                     None,
-                    ReasoningEffortUpdate::Value(ReasoningEffort::Low)
+                    ReasoningEffortUpdate::Value(ReasoningEffort::Low),
+                    RolePromptUpdate::Omitted
                 ),
                 Err(SettingsError::Invalid),
                 "{base} / {model}"
@@ -1478,6 +1583,7 @@ mod tests {
             "k",
             None,
             ReasoningEffortUpdate::Clear,
+            RolePromptUpdate::Omitted,
         )
         .unwrap();
         assert_eq!(clear_with_key.api_key.as_deref(), Some("k"));
@@ -1492,6 +1598,7 @@ mod tests {
             "k",
             None,
             ReasoningEffortUpdate::Omitted,
+            RolePromptUpdate::Omitted,
         )
         .unwrap();
         assert_eq!(
@@ -1505,7 +1612,8 @@ mod tests {
                 "deepseek-flash",
                 "",
                 None,
-                ReasoningEffortUpdate::Clear
+                ReasoningEffortUpdate::Clear,
+                RolePromptUpdate::Omitted
             ),
             Err(SettingsError::KeyRequired)
         );
@@ -1516,6 +1624,7 @@ mod tests {
             "",
             None,
             ReasoningEffortUpdate::Clear,
+            RolePromptUpdate::Omitted,
         )
         .unwrap();
         assert_eq!(clear_same_origin.api_key, None);
@@ -1531,7 +1640,8 @@ mod tests {
                 "deepseek-flash",
                 "",
                 None,
-                ReasoningEffortUpdate::Value(ReasoningEffort::High)
+                ReasoningEffortUpdate::Value(ReasoningEffort::High),
+                RolePromptUpdate::Omitted
             ),
             Err(SettingsError::KeyRequired)
         );
@@ -1540,6 +1650,7 @@ mod tests {
             base_url: "https://api.deepseek.com/v1".to_string(),
             model: "deepseek-flash".to_string(),
             has_key: true,
+            role_prompt: String::new(),
             stream_enabled: true,
             reasoning_effort: Some(ReasoningEffort::Max),
         };
@@ -1554,6 +1665,7 @@ mod tests {
             api_key: None,
             stream_enabled: None,
             reasoning_effort: ReasoningEffortUpdate::Omitted,
+            role_prompt: RolePromptUpdate::Omitted,
         };
         assert_eq!(
             save_settings_request_json(&without_key),
@@ -1565,6 +1677,7 @@ mod tests {
             api_key: Some("sk-1".to_string()),
             stream_enabled: None,
             reasoning_effort: ReasoningEffortUpdate::Omitted,
+            role_prompt: RolePromptUpdate::Omitted,
         };
         assert_eq!(
             save_settings_request_json(&with_key),
@@ -1576,6 +1689,7 @@ mod tests {
             api_key: None,
             stream_enabled: None,
             reasoning_effort: ReasoningEffortUpdate::Clear,
+            role_prompt: RolePromptUpdate::Omitted,
         };
         assert_eq!(
             save_settings_request_json(&cleared),
@@ -1587,6 +1701,7 @@ mod tests {
             api_key: Some("sk-1".to_string()),
             stream_enabled: Some(false),
             reasoning_effort: ReasoningEffortUpdate::Value(ReasoningEffort::Max),
+            role_prompt: RolePromptUpdate::Omitted,
         };
         assert_eq!(
             save_settings_request_json(&set_max),
@@ -1606,6 +1721,7 @@ mod tests {
             api_key: Some("sk-1".to_string()),
             stream_enabled: Some(false),
             reasoning_effort: ReasoningEffortUpdate::Omitted,
+            role_prompt: RolePromptUpdate::Omitted,
         };
         assert_eq!(
             save_settings_request_json(&with_stream),
@@ -1617,6 +1733,7 @@ mod tests {
             api_key: None,
             stream_enabled: Some(true),
             reasoning_effort: ReasoningEffortUpdate::Omitted,
+            role_prompt: RolePromptUpdate::Omitted,
         };
         assert_eq!(
             save_settings_request_json(&stream_only),
@@ -1634,6 +1751,7 @@ mod tests {
                 base_url: "https://a.example".to_string(),
                 model: "m".to_string(),
                 has_key: true,
+                role_prompt: String::new(),
                 stream_enabled: true,
                 reasoning_effort: None,
             }
@@ -1646,6 +1764,7 @@ mod tests {
                 base_url: "https://a.example".to_string(),
                 model: "m".to_string(),
                 has_key: true,
+                role_prompt: String::new(),
                 stream_enabled: false,
                 reasoning_effort: None,
             }
@@ -1690,6 +1809,7 @@ mod tests {
                 base_url: "https://api.deepseek.com".to_string(),
                 model: "deepseek-flash".to_string(),
                 has_key: true,
+                role_prompt: String::new(),
                 stream_enabled: true,
                 reasoning_effort: None,
             }
@@ -1710,6 +1830,7 @@ mod tests {
                     base_url: "https://api.deepseek.com".to_string(),
                     model: "deepseek-flash".to_string(),
                     has_key: true,
+                    role_prompt: String::new(),
                     stream_enabled: true,
                     reasoning_effort: Some(effort),
                 }
@@ -1735,6 +1856,7 @@ mod tests {
                     base_url: "https://api.deepseek.com".to_string(),
                     model: "deepseek-flash".to_string(),
                     has_key: true,
+                    role_prompt: String::new(),
                     stream_enabled: true,
                     reasoning_effort: None,
                 },
@@ -1756,6 +1878,7 @@ mod tests {
                     base_url: base.to_string(),
                     model: model.to_string(),
                     has_key: true,
+                    role_prompt: String::new(),
                     stream_enabled: true,
                     reasoning_effort: None,
                 },
@@ -1771,6 +1894,7 @@ mod tests {
                 base_url: "https://API.DeepSeek.COM:443/".to_string(),
                 model: "  deepseek-flash  ".to_string(),
                 has_key: false,
+                role_prompt: String::new(),
                 stream_enabled: true,
                 reasoning_effort: Some(ReasoningEffort::High),
             }
@@ -1789,6 +1913,7 @@ mod tests {
                 base_url: "https://a.example".to_string(),
                 model: "m".to_string(),
                 has_key: true,
+                role_prompt: String::new(),
                 stream_enabled: true,
                 reasoning_effort: None,
             }
@@ -1802,6 +1927,7 @@ mod tests {
                 base_url: "https://a.example".to_string(),
                 model: "m".to_string(),
                 has_key: true,
+                role_prompt: String::new(),
                 stream_enabled: false,
                 reasoning_effort: None,
             }
@@ -1815,6 +1941,7 @@ mod tests {
                 base_url: "https://api.deepseek.com".to_string(),
                 model: "deepseek-flash".to_string(),
                 has_key: true,
+                role_prompt: String::new(),
                 stream_enabled: true,
                 reasoning_effort: Some(ReasoningEffort::Max),
             }
@@ -1864,7 +1991,8 @@ mod tests {
                 content: "again".to_string(),
             },
         ];
-        let body = build_request_body("https://a.example/v1", "m", &context, false, None).unwrap();
+        let body =
+            build_request_body("https://a.example/v1", "m", &context, false, None, "").unwrap();
         assert_eq!(
             body,
             r#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"again"}],"stream":false}"#
@@ -1882,7 +2010,7 @@ mod tests {
         }
         // 流式请求保留 stream:true；非目标默认配置不带档位。
         let streaming =
-            build_request_body("https://a.example/v1", "m", &context, true, None).unwrap();
+            build_request_body("https://a.example/v1", "m", &context, true, None, "").unwrap();
         assert_eq!(
             streaming,
             r#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"again"}],"stream":true}"#
@@ -1907,6 +2035,7 @@ mod tests {
                     &context,
                     stream,
                     Some(effort),
+                    "",
                 )
                 .unwrap();
                 let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1940,6 +2069,7 @@ mod tests {
                 &context,
                 stream,
                 None,
+                "",
             )
             .unwrap();
             let value: serde_json::Value = serde_json::from_str(&default_target).unwrap();
@@ -1956,9 +2086,15 @@ mod tests {
             ("http://api.deepseek.com", "deepseek-flash"),
         ] {
             for stream in [false, true] {
-                let body =
-                    build_request_body(base, model, &context, stream, Some(ReasoningEffort::Max))
-                        .unwrap();
+                let body = build_request_body(
+                    base,
+                    model,
+                    &context,
+                    stream,
+                    Some(ReasoningEffort::Max),
+                    "",
+                )
+                .unwrap();
                 let value: serde_json::Value = serde_json::from_str(&body).unwrap();
                 let object = value.as_object().unwrap();
                 assert_eq!(object.len(), 3, "{base} / {model}");
@@ -1981,6 +2117,7 @@ mod tests {
             }],
             false,
             None,
+            "",
         )
         .unwrap();
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1998,7 +2135,8 @@ mod tests {
                 content: fits
             }],
             true,
-            None
+            None,
+            ""
         )
         .is_ok());
         let too_big = "x".repeat(66_000);
@@ -2011,7 +2149,8 @@ mod tests {
                     content: too_big
                 }],
                 true,
-                None
+                None,
+                ""
             ),
             Err(ErrorCode::TooLarge)
         );
@@ -2585,5 +2724,715 @@ mod tests {
                 "{unknown}"
             );
         }
+    }
+
+    #[test]
+    fn role_prompt_validation_order_and_boundaries() {
+        assert_eq!(normalize_role_prompt(""), Ok(String::new()));
+        assert_eq!(normalize_role_prompt(" \t\r\n "), Ok(String::new()));
+        assert_eq!(normalize_role_prompt("\u{3000}\n"), Ok(String::new()));
+        assert_eq!(
+            normalize_role_prompt("  line1\nline2\tindented  "),
+            Ok("line1\nline2\tindented".to_string())
+        );
+        assert_eq!(
+            normalize_role_prompt("\n  line1\n  line2\n"),
+            Ok("line1\n  line2".to_string())
+        );
+
+        // 2000 个 Unicode 标量允许（即使 UTF-8 字节数超过 2000）；2001 拒绝。
+        let exact = "你".repeat(MAX_ROLE_CHARS);
+        assert_eq!(exact.chars().count(), MAX_ROLE_CHARS);
+        assert_eq!(
+            normalize_role_prompt(&format!("  {exact}  ")),
+            Ok(exact.clone())
+        );
+        assert_eq!(
+            normalize_role_prompt(&"你".repeat(MAX_ROLE_CHARS + 1)),
+            Err(SettingsError::RoleTooLong)
+        );
+        assert_eq!(
+            normalize_role_prompt(&"a".repeat(MAX_ROLE_CHARS + 1)),
+            Err(SettingsError::RoleTooLong)
+        );
+        // 全空白先于长度判定：超长全空白视为清空。
+        assert_eq!(
+            normalize_role_prompt(&" ".repeat(MAX_ROLE_CHARS + 1)),
+            Ok(String::new())
+        );
+        // 首尾裁剪后才计长度。
+        assert_eq!(
+            normalize_role_prompt(&format!(
+                "{}a{}",
+                " ".repeat(10),
+                "b".repeat(MAX_ROLE_CHARS - 1)
+            )),
+            Ok(format!("a{}", "b".repeat(MAX_ROLE_CHARS - 1)))
+        );
+
+        // 允许 LF/CR/制表符；内部其他控制字符拒绝。
+        assert_eq!(
+            normalize_role_prompt("line1\r\n\tline2"),
+            Ok("line1\r\n\tline2".to_string())
+        );
+        for bad in [
+            "\0", "a\0b", "a\u{1}b", "a\u{8}b", "a\u{b}b", "a\u{c}b", "a\u{7f}b", "a\u{85}b",
+            "a\u{9f}b", "  \0  ",
+        ] {
+            assert_eq!(
+                normalize_role_prompt(bad),
+                Err(SettingsError::RoleInvalid),
+                "{bad:?}"
+            );
+        }
+        // 长度错误优先于控制字符错误；恰好 2000 含控制字符报 role_invalid。
+        let over_with_control = format!("{}\0", "a".repeat(MAX_ROLE_CHARS));
+        assert_eq!(over_with_control.chars().count(), MAX_ROLE_CHARS + 1);
+        assert_eq!(
+            normalize_role_prompt(&over_with_control),
+            Err(SettingsError::RoleTooLong)
+        );
+        let exact_with_control = format!("{}\0", "a".repeat(MAX_ROLE_CHARS - 1));
+        assert_eq!(exact_with_control.chars().count(), MAX_ROLE_CHARS);
+        assert_eq!(
+            normalize_role_prompt(&exact_with_control),
+            Err(SettingsError::RoleInvalid)
+        );
+
+        assert_eq!(
+            RolePromptUpdate::explicit("  温和  "),
+            RolePromptUpdate::Value("  温和  ".to_string())
+        );
+        assert_eq!(
+            RolePromptUpdate::explicit(""),
+            RolePromptUpdate::Value(String::new())
+        );
+        assert_ne!(RolePromptUpdate::Clear, RolePromptUpdate::Omitted);
+    }
+
+    #[test]
+    fn role_setting_validation_follows_field_order_and_normalizes_role() {
+        let saved_with_key = SettingsState::Ok {
+            base_url: "https://a.example/v1".to_string(),
+            model: "m".to_string(),
+            has_key: true,
+            role_prompt: "旧角色".to_string(),
+            reasoning_effort: None,
+            stream_enabled: true,
+        };
+        let too_long = "a".repeat(MAX_ROLE_CHARS + 1);
+        let invalid = "bad\0role".to_string();
+
+        // 地址 → 模型 → API Key/换源 → 思考强度 → 流式输出 → 角色；首个错误优先。
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "http://a.example",
+                "m",
+                "",
+                None,
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::explicit(too_long.as_str())
+            ),
+            Err(SettingsError::Invalid)
+        );
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "https://a.example",
+                "",
+                "",
+                None,
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::explicit(invalid.as_str())
+            ),
+            Err(SettingsError::Invalid)
+        );
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "https://a.example/v2",
+                "m",
+                "bad\nkey",
+                None,
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::explicit(too_long.as_str())
+            ),
+            Err(SettingsError::Invalid)
+        );
+        assert_eq!(
+            validate_settings(
+                &SettingsState::Missing,
+                "https://a.example",
+                "m",
+                "",
+                None,
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::explicit(too_long.as_str())
+            ),
+            Err(SettingsError::KeyRequired)
+        );
+        assert_eq!(
+            validate_settings(
+                &SettingsState::Missing,
+                "https://a.example",
+                "m",
+                "",
+                None,
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::explicit(invalid.as_str())
+            ),
+            Err(SettingsError::KeyRequired)
+        );
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "https://b.example/v1",
+                "m",
+                "",
+                None,
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::explicit(invalid.as_str())
+            ),
+            Err(SettingsError::KeyRequired)
+        );
+        // 非目标显式档位 invalid 优先于密钥与角色。
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "https://api.deepseek.com/v1",
+                "deepseek-flash",
+                "",
+                None,
+                ReasoningEffortUpdate::Value(ReasoningEffort::Low),
+                RolePromptUpdate::explicit(too_long.as_str())
+            ),
+            Err(SettingsError::Invalid)
+        );
+
+        // 密钥通过后校验角色；合法角色裁剪首尾空白并保留内部换行/缩进。
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "https://a.example/v2",
+                "m",
+                "",
+                None,
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::explicit(too_long.as_str())
+            ),
+            Err(SettingsError::RoleTooLong)
+        );
+        assert_eq!(
+            validate_settings(
+                &saved_with_key,
+                "https://a.example/v2",
+                "m",
+                "k",
+                None,
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::explicit(invalid.as_str())
+            ),
+            Err(SettingsError::RoleInvalid)
+        );
+        let normalized = validate_settings(
+            &SettingsState::Missing,
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            "k",
+            Some(false),
+            ReasoningEffortUpdate::Value(ReasoningEffort::High),
+            RolePromptUpdate::explicit("  第一行\n  第二行  "),
+        )
+        .unwrap();
+        assert_eq!(
+            normalized.role_prompt,
+            RolePromptUpdate::Value("第一行\n  第二行".to_string())
+        );
+        assert_eq!(normalized.api_key.as_deref(), Some("k"));
+        assert_eq!(normalized.stream_enabled, Some(false));
+        assert_eq!(
+            normalized.reasoning_effort,
+            ReasoningEffortUpdate::Value(ReasoningEffort::High)
+        );
+
+        let whitespace = validate_settings(
+            &saved_with_key,
+            "https://a.example/v2",
+            "m",
+            "",
+            None,
+            ReasoningEffortUpdate::Omitted,
+            RolePromptUpdate::explicit(" \n\t "),
+        )
+        .unwrap();
+        assert_eq!(whitespace.role_prompt, RolePromptUpdate::Clear);
+        let omitted = validate_settings(
+            &saved_with_key,
+            "https://a.example/v2",
+            "m",
+            "",
+            None,
+            ReasoningEffortUpdate::Omitted,
+            RolePromptUpdate::Omitted,
+        )
+        .unwrap();
+        assert_eq!(omitted.role_prompt, RolePromptUpdate::Omitted);
+        let cleared = validate_settings(
+            &saved_with_key,
+            "https://a.example/v2",
+            "m",
+            "",
+            None,
+            ReasoningEffortUpdate::Omitted,
+            RolePromptUpdate::Clear,
+        )
+        .unwrap();
+        assert_eq!(cleared.role_prompt, RolePromptUpdate::Clear);
+
+        // 2000 字边界允许；2001 字拒绝且不静默截断。
+        let exact = "你".repeat(MAX_ROLE_CHARS);
+        let max_valid = validate_settings(
+            &SettingsState::Missing,
+            "https://a.example",
+            "m",
+            "k",
+            None,
+            ReasoningEffortUpdate::Omitted,
+            RolePromptUpdate::explicit(exact.as_str()),
+        )
+        .unwrap();
+        assert_eq!(
+            max_valid.role_prompt,
+            RolePromptUpdate::Value(exact.clone())
+        );
+        assert_eq!(
+            validate_settings(
+                &SettingsState::Missing,
+                "https://a.example",
+                "m",
+                "k",
+                None,
+                ReasoningEffortUpdate::Omitted,
+                RolePromptUpdate::explicit(&"你".repeat(MAX_ROLE_CHARS + 1))
+            ),
+            Err(SettingsError::RoleTooLong)
+        );
+    }
+
+    #[test]
+    fn settings_request_json_carries_role_when_explicit() {
+        let cleared = ValidatedSettings {
+            base_url: "https://a.example/v1".to_string(),
+            model: "m".to_string(),
+            api_key: None,
+            stream_enabled: None,
+            reasoning_effort: ReasoningEffortUpdate::Omitted,
+            role_prompt: RolePromptUpdate::Clear,
+        };
+        assert_eq!(
+            save_settings_request_json(&cleared),
+            r#"{"baseUrl":"https://a.example/v1","model":"m","rolePrompt":""}"#
+        );
+        let with_role = ValidatedSettings {
+            base_url: "https://a.example/v1".to_string(),
+            model: "m".to_string(),
+            api_key: Some("sk-1".to_string()),
+            stream_enabled: Some(false),
+            reasoning_effort: ReasoningEffortUpdate::Value(ReasoningEffort::High),
+            role_prompt: RolePromptUpdate::Value("温和\n简洁 \"助手\"".to_string()),
+        };
+        assert_eq!(
+            save_settings_request_json(&with_role),
+            r#"{"baseUrl":"https://a.example/v1","model":"m","apiKey":"sk-1","streamEnabled":false,"reasoningEffort":"high","rolePrompt":"温和\n简洁 \"助手\""}"#
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&save_settings_request_json(&with_role)).unwrap();
+        assert_eq!(value["baseUrl"], "https://a.example/v1");
+        assert_eq!(value["model"], "m");
+        assert_eq!(value["apiKey"], "sk-1");
+        assert_eq!(value["streamEnabled"], false);
+        assert_eq!(value["reasoningEffort"], "high");
+        assert_eq!(value["rolePrompt"], "温和\n简洁 \"助手\"");
+        assert_eq!(value.as_object().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn summary_role_prompt_is_optional_normalized_and_tolerates_invalid_values() {
+        let target = |role_json: &str| {
+            parse_settings_summary(&format!(
+                r#"{{"state":"ok","baseUrl":"https://api.example.com/v1","model":"deepseek-v4-flash","hasKey":true,"rolePrompt":{role_json}}}"#
+            ))
+        };
+        let expected = |role_prompt: String| SettingsState::Ok {
+            base_url: "https://api.example.com/v1".to_string(),
+            model: "deepseek-v4-flash".to_string(),
+            has_key: true,
+            role_prompt,
+            reasoning_effort: None,
+            stream_enabled: true,
+        };
+        let valid_json = serde_json::to_string("  第一行\n  第二行  ").unwrap();
+        assert_eq!(
+            target(&valid_json),
+            expected("第一行\n  第二行".to_string())
+        );
+        assert_eq!(target(r#""""#), expected(String::new()));
+        assert_eq!(target(r#"" \n\t ""#), expected(String::new()));
+        assert_eq!(target(r#"null"#), expected(String::new()));
+        assert_eq!(target("1"), expected(String::new()));
+        assert_eq!(target("true"), expected(String::new()));
+        assert_eq!(target("[]"), expected(String::new()));
+        assert_eq!(target("{}"), expected(String::new()));
+        let too_long = serde_json::to_string(&"a".repeat(MAX_ROLE_CHARS + 1)).unwrap();
+        assert_eq!(target(&too_long), expected(String::new()));
+        for invalid in ["bad\0role", "bad\u{0001}role", "bad\u{7f}role"] {
+            let json = serde_json::to_string(invalid).unwrap();
+            assert_eq!(target(&json), expected(String::new()), "{invalid:?}");
+        }
+        // 缺失 rolePrompt 按空；角色不依赖服务/模型目标，也不受 hasKey 影响。
+        let missing = parse_settings_summary(
+            r#"{"state":"ok","baseUrl":"https://api.example.com/v1","model":"deepseek-v4-flash","hasKey":false}"#,
+        );
+        assert_eq!(
+            missing,
+            SettingsState::Ok {
+                base_url: "https://api.example.com/v1".to_string(),
+                model: "deepseek-v4-flash".to_string(),
+                has_key: false,
+                role_prompt: String::new(),
+                reasoning_effort: None,
+                stream_enabled: true,
+            }
+        );
+        let role_kept = parse_settings_summary(
+            r#"{"state":"ok","baseUrl":"https://api.example.com/v1","model":"deepseek-v4-flash","hasKey":false,"rolePrompt":"保留角色"}"#,
+        );
+        assert_eq!(
+            role_kept,
+            SettingsState::Ok {
+                base_url: "https://api.example.com/v1".to_string(),
+                model: "deepseek-v4-flash".to_string(),
+                has_key: false,
+                role_prompt: "保留角色".to_string(),
+                reasoning_effort: None,
+                stream_enabled: true,
+            }
+        );
+        // 与 #8/#10 摘要字段共存。
+        let combined = parse_settings_summary(
+            r#"{"state":"ok","baseUrl":"https://api.deepseek.com","model":"deepseek-flash","hasKey":true,"streamEnabled":false,"reasoningEffort":"max","rolePrompt":"  角色  "}"#,
+        );
+        assert_eq!(
+            combined,
+            SettingsState::Ok {
+                base_url: "https://api.deepseek.com".to_string(),
+                model: "deepseek-flash".to_string(),
+                has_key: true,
+                role_prompt: "角色".to_string(),
+                reasoning_effort: Some(ReasoningEffort::Max),
+                stream_enabled: false,
+            }
+        );
+    }
+
+    #[test]
+    fn save_settings_response_parsing_with_role_errors() {
+        let ok = parse_save_settings_response(
+            r#"{"ok":true,"summary":{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true,"rolePrompt":"温和","streamEnabled":false,"reasoningEffort":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            SettingsState::Ok {
+                base_url: "https://a.example".to_string(),
+                model: "m".to_string(),
+                has_key: true,
+                role_prompt: "温和".to_string(),
+                reasoning_effort: None,
+                stream_enabled: false,
+            }
+        );
+        assert_eq!(
+            parse_save_settings_response(r#"{"ok":false,"error":"role_too_long"}"#),
+            Err(SaveSettingsError::RoleTooLong)
+        );
+        assert_eq!(
+            parse_save_settings_response(r#"{"ok":false,"error":"role_invalid"}"#),
+            Err(SaveSettingsError::RoleInvalid)
+        );
+        // 角色摘要字段即使出现，也不允许未知非法控制字符/超长值进入状态。
+        let too_long = serde_json::to_string(&"a".repeat(MAX_ROLE_CHARS + 1)).unwrap();
+        let sanitized = parse_save_settings_response(&format!(
+            r#"{{"ok":true,"summary":{{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true,"rolePrompt":{too_long}}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(sanitized.role_prompt(), "");
+    }
+
+    #[test]
+    fn request_body_puts_optional_system_first_and_omits_empty_role() {
+        let context = vec![
+            ContextMessage {
+                role: Role::User,
+                content: "hi".to_string(),
+            },
+            ContextMessage {
+                role: Role::Assistant,
+                content: "yo".to_string(),
+            },
+            ContextMessage {
+                role: Role::User,
+                content: "again".to_string(),
+            },
+        ];
+        for role in ["", " \t\n\r ", "\u{3000}"] {
+            let body = build_request_body("https://a.example/v1", "m", &context, false, None, role)
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let messages = value["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 3, "{role:?}");
+            assert!(messages.iter().all(|message| message["role"] != "system"));
+            assert_eq!(messages[0]["role"], "user");
+            assert_eq!(messages[0]["content"], "hi");
+            assert_eq!(value.as_object().unwrap().len(), 3);
+        }
+
+        let body = build_request_body(
+            "https://a.example/v1",
+            "m",
+            &context,
+            false,
+            None,
+            "  温和\n简洁\t助手  ",
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(
+            messages[0],
+            serde_json::json!({"role": "system", "content": "温和\n简洁\t助手"})
+        );
+        assert_eq!(
+            messages[1],
+            serde_json::json!({"role": "user", "content": "hi"})
+        );
+        assert_eq!(
+            messages[2],
+            serde_json::json!({"role": "assistant", "content": "yo"})
+        );
+        assert_eq!(
+            messages[3],
+            serde_json::json!({"role": "user", "content": "again"})
+        );
+        assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), 1);
+        assert!(messages.iter().all(|m| m["role"] != "developer"));
+        let object = value.as_object().unwrap();
+        assert_eq!(object.len(), 3);
+        assert!(!object.contains_key("system"));
+        assert!(!object.contains_key("reasoning_effort"));
+        assert!(!object.contains_key("stream_options"));
+        assert_eq!(value["stream"], false);
+        for message in messages {
+            assert_eq!(message.as_object().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn request_body_combines_system_stream_and_reasoning_effort_matrix() {
+        let context = vec![ContextMessage {
+            role: Role::User,
+            content: "hi".to_string(),
+        }];
+        let role = "  温和\n简洁  ";
+        for stream in [false, true] {
+            // 目标默认档位：system 首位，stream 保持，reasoning_effort 省略。
+            let body = build_request_body(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                &context,
+                stream,
+                None,
+                role,
+            )
+            .unwrap();
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let messages = value["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 2);
+            assert_eq!(
+                messages[0],
+                serde_json::json!({"role": "system", "content": "温和\n简洁"})
+            );
+            assert_eq!(
+                messages[1],
+                serde_json::json!({"role": "user", "content": "hi"})
+            );
+            let object = value.as_object().unwrap();
+            assert_eq!(object.len(), 3);
+            assert_eq!(value["stream"], stream);
+            assert!(!object.contains_key("reasoning_effort"));
+            assert!(!object.contains_key("system"));
+            assert!(!object.contains_key("developer"));
+            assert!(!object.contains_key("stream_options"));
+
+            for (effort, wire) in [
+                (ReasoningEffort::Low, "low"),
+                (ReasoningEffort::High, "high"),
+                (ReasoningEffort::Max, "max"),
+            ] {
+                let body = build_request_body(
+                    "https://api.deepseek.com",
+                    "deepseek-flash",
+                    &context,
+                    stream,
+                    Some(effort),
+                    role,
+                )
+                .unwrap();
+                let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(value["messages"][0]["role"], "system");
+                assert_eq!(value["messages"][0]["content"], "温和\n简洁");
+                assert_eq!(value["messages"][1]["role"], "user");
+                assert_eq!(value["stream"], stream);
+                assert_eq!(value["reasoning_effort"], wire);
+                assert_eq!(value.as_object().unwrap().len(), 4);
+            }
+
+            // 非目标配置：system 保留，reasoning_effort 省略，stream 保持。
+            for (base, model) in [
+                ("https://api.deepseek.com/v1", "deepseek-flash"),
+                ("https://api.deepseek.com", "deepseek-v4-flash"),
+                ("https://proxy.example/v1", "deepseek-flash"),
+            ] {
+                let body = build_request_body(
+                    base,
+                    model,
+                    &context,
+                    stream,
+                    Some(ReasoningEffort::Max),
+                    role,
+                )
+                .unwrap();
+                let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(value["messages"][0]["role"], "system");
+                let object = value.as_object().unwrap();
+                assert_eq!(object.len(), 3, "{base} / {model}");
+                assert_eq!(value["stream"], stream);
+                assert!(!object.contains_key("reasoning_effort"));
+            }
+        }
+
+        // 空/全空白角色省略 system，即使 stream/档位启用也不出现空 system。
+        for role in ["", " \t\n", "\u{3000}"] {
+            for stream in [false, true] {
+                let body = build_request_body(
+                    "https://api.deepseek.com",
+                    "deepseek-flash",
+                    &context,
+                    stream,
+                    Some(ReasoningEffort::High),
+                    role,
+                )
+                .unwrap();
+                let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let messages = value["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), 1, "{role:?}");
+                assert!(messages.iter().all(|m| m["role"] != "system"));
+                assert_eq!(value["stream"], stream);
+                assert_eq!(value["reasoning_effort"], "high");
+                assert_eq!(value.as_object().unwrap().len(), 4);
+            }
+        }
+    }
+
+    #[test]
+    fn request_body_role_max_and_context_budget_fit_request_limit() {
+        let role = "你".repeat(MAX_ROLE_CHARS);
+        let context = vec![
+            ContextMessage {
+                role: Role::User,
+                content: "你".repeat(2000),
+            },
+            ContextMessage {
+                role: Role::Assistant,
+                content: "你".repeat(2000),
+            },
+            ContextMessage {
+                role: Role::User,
+                content: "你".repeat(2000),
+            },
+        ];
+        let body = build_request_body(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            &context,
+            true,
+            Some(ReasoningEffort::High),
+            &role,
+        )
+        .unwrap();
+        assert!(body.len() < MAX_REQUEST_BODY_BYTES);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(
+            messages[0]["content"].as_str().unwrap().chars().count(),
+            MAX_ROLE_CHARS
+        );
+        let context_chars: usize = messages[1..]
+            .iter()
+            .map(|message| message["content"].as_str().unwrap().chars().count())
+            .sum();
+        assert_eq!(context_chars, 6000);
+        assert_eq!(value["stream"], true);
+        assert_eq!(value["reasoning_effort"], "high");
+
+        // 高转义上下文 + 最大角色仍在 64 KiB 内。
+        let control_context = vec![
+            ContextMessage {
+                role: Role::User,
+                content: "\0".repeat(2000),
+            },
+            ContextMessage {
+                role: Role::Assistant,
+                content: "\0".repeat(2000),
+            },
+            ContextMessage {
+                role: Role::User,
+                content: "\0".repeat(2000),
+            },
+        ];
+        let body = build_request_body(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            &control_context,
+            true,
+            None,
+            &role,
+        )
+        .unwrap();
+        assert!(body.len() < MAX_REQUEST_BODY_BYTES);
+
+        // 角色计入 64 KiB 总限：同一内容无角色可发，加最大角色后超限。
+        let large_context = vec![ContextMessage {
+            role: Role::User,
+            content: "x".repeat(65_000),
+        }];
+        assert!(
+            build_request_body("https://a.example/v1", "m", &large_context, true, None, "").is_ok()
+        );
+        assert_eq!(
+            build_request_body(
+                "https://a.example/v1",
+                "m",
+                &large_context,
+                true,
+                None,
+                &"r".repeat(MAX_ROLE_CHARS)
+            ),
+            Err(ErrorCode::TooLarge)
+        );
     }
 }

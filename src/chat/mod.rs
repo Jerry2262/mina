@@ -32,7 +32,7 @@ use self::controller::{
     ChatController, RetryOutcome, RetryRejection, SaveSettingsOutcome, SendOutcome, SendRejection,
 };
 #[cfg(target_os = "android")]
-use self::protocol::ReasoningEffortUpdate;
+use self::protocol::{ReasoningEffortUpdate, RolePromptUpdate};
 #[cfg(target_os = "android")]
 use self::store::Store;
 
@@ -51,6 +51,7 @@ enum Command {
         api_key: String,
         stream_enabled: Option<bool>,
         reasoning_effort: ReasoningEffortUpdate,
+        role_prompt: RolePromptUpdate,
         reply: oneshot::Sender<SaveSettingsOutcome>,
     },
     StreamData {
@@ -151,14 +152,16 @@ fn worker_loop(
                 api_key,
                 stream_enabled,
                 reasoning_effort,
+                role_prompt,
                 reply,
             } => {
-                let outcome = controller.save_settings_with_stream_and_effort(
+                let outcome = controller.save_settings_with_stream_and_effort_and_role(
                     &base_url,
                     &model,
                     &api_key,
                     stream_enabled,
                     reasoning_effort,
+                    role_prompt,
                 );
                 publish_snapshot(&ui_tx, &mut last_sent, &controller);
                 let _ = reply.send(outcome);
@@ -281,18 +284,19 @@ pub fn request_retry() -> oneshot::Receiver<RetryOutcome> {
 }
 
 #[cfg(target_os = "android")]
-/// 旧界面保存入口：省略 reasoningEffort。
+/// 旧界面保存入口：省略 reasoningEffort 与 rolePrompt。
 pub fn request_save_settings(
     base_url: String,
     model: String,
     api_key: String,
 ) -> oneshot::Receiver<SaveSettingsOutcome> {
-    request_save_settings_with_stream_and_effort(
+    request_save_settings_with_stream_and_effort_and_role(
         base_url,
         model,
         api_key,
         None,
         ReasoningEffortUpdate::Omitted,
+        RolePromptUpdate::Omitted,
     )
 }
 
@@ -304,12 +308,13 @@ pub fn request_save_settings_with_stream(
     api_key: String,
     stream_enabled: Option<bool>,
 ) -> oneshot::Receiver<SaveSettingsOutcome> {
-    request_save_settings_with_stream_and_effort(
+    request_save_settings_with_stream_and_effort_and_role(
         base_url,
         model,
         api_key,
         stream_enabled,
         ReasoningEffortUpdate::Omitted,
+        RolePromptUpdate::Omitted,
     )
 }
 
@@ -321,17 +326,62 @@ pub fn request_save_settings_with_effort(
     api_key: String,
     reasoning_effort: ReasoningEffortUpdate,
 ) -> oneshot::Receiver<SaveSettingsOutcome> {
-    request_save_settings_with_stream_and_effort(base_url, model, api_key, None, reasoning_effort)
+    request_save_settings_with_stream_and_effort_and_role(
+        base_url,
+        model,
+        api_key,
+        None,
+        reasoning_effort,
+        RolePromptUpdate::Omitted,
+    )
 }
 
 #[cfg(target_os = "android")]
-/// 组合保存：流式开关与思考强度一次提交，供设置页使用。
+/// 界面显式提交角色文本（空/全空白由保存校验转为清空）；旧调用保持缺省语义。
+pub fn request_save_settings_with_role(
+    base_url: String,
+    model: String,
+    api_key: String,
+    role_prompt: RolePromptUpdate,
+) -> oneshot::Receiver<SaveSettingsOutcome> {
+    request_save_settings_with_stream_and_effort_and_role(
+        base_url,
+        model,
+        api_key,
+        None,
+        ReasoningEffortUpdate::Omitted,
+        role_prompt,
+    )
+}
+
+#[cfg(target_os = "android")]
+/// 组合保存：流式开关与思考强度一次提交，保留旧角色。
 pub fn request_save_settings_with_stream_and_effort(
     base_url: String,
     model: String,
     api_key: String,
     stream_enabled: Option<bool>,
     reasoning_effort: ReasoningEffortUpdate,
+) -> oneshot::Receiver<SaveSettingsOutcome> {
+    request_save_settings_with_stream_and_effort_and_role(
+        base_url,
+        model,
+        api_key,
+        stream_enabled,
+        reasoning_effort,
+        RolePromptUpdate::Omitted,
+    )
+}
+
+#[cfg(target_os = "android")]
+/// 组合保存：流式开关、思考强度与角色一次提交，供设置页使用。
+pub fn request_save_settings_with_stream_and_effort_and_role(
+    base_url: String,
+    model: String,
+    api_key: String,
+    stream_enabled: Option<bool>,
+    reasoning_effort: ReasoningEffortUpdate,
+    role_prompt: RolePromptUpdate,
 ) -> oneshot::Receiver<SaveSettingsOutcome> {
     let (reply, rx) = oneshot::channel();
     match RUNTIME.get() {
@@ -342,6 +392,7 @@ pub fn request_save_settings_with_stream_and_effort(
                 api_key,
                 stream_enabled,
                 reasoning_effort,
+                role_prompt,
                 reply,
             });
         }

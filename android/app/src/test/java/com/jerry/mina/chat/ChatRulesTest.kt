@@ -157,6 +157,92 @@ class ChatRulesTest {
     }
 
     @Test
+    fun rolePromptValidationOrderAndUnicodeBoundaries() {
+        assertEquals(2000, ChatRules.MAX_ROLE_CHARS)
+        val empty = ChatRules.RolePromptResult.Valid("")
+        assertEquals(empty, ChatRules.normalizeRolePrompt(""))
+        assertEquals(empty, ChatRules.normalizeRolePrompt(" \t\r\n "))
+        assertEquals(empty, ChatRules.normalizeRolePrompt("\u3000\n"))
+        assertEquals(empty, ChatRules.normalizeRolePrompt("\u0085\u00A0\u3000"))
+
+        assertEquals(
+            ChatRules.RolePromptResult.Valid("line1\nline2\tindented"),
+            ChatRules.normalizeRolePrompt("  line1\nline2\tindented  "),
+        )
+        assertEquals(
+            ChatRules.RolePromptResult.Valid("line1\n  line2"),
+            ChatRules.normalizeRolePrompt("\n  line1\n  line2\n"),
+        )
+
+        val exact = "你".repeat(ChatRules.MAX_ROLE_CHARS)
+        assertEquals(
+            ChatRules.RolePromptResult.Valid(exact),
+            ChatRules.normalizeRolePrompt("  $exact  "),
+        )
+        assertEquals(
+            ChatRules.RolePromptResult.TooLong,
+            ChatRules.normalizeRolePrompt("你".repeat(ChatRules.MAX_ROLE_CHARS + 1)),
+        )
+        assertEquals(
+            ChatRules.RolePromptResult.TooLong,
+            ChatRules.normalizeRolePrompt("a".repeat(ChatRules.MAX_ROLE_CHARS + 1)),
+        )
+        assertEquals(
+            empty,
+            ChatRules.normalizeRolePrompt(" ".repeat(ChatRules.MAX_ROLE_CHARS + 1)),
+        )
+        assertEquals(
+            ChatRules.RolePromptResult.Valid("a" + "b".repeat(ChatRules.MAX_ROLE_CHARS - 1)),
+            ChatRules.normalizeRolePrompt(
+                " ".repeat(10) + "a" + "b".repeat(ChatRules.MAX_ROLE_CHARS - 1),
+            ),
+        )
+
+        val emoji = "😀".repeat(ChatRules.MAX_ROLE_CHARS)
+        assertEquals(4000, emoji.length)
+        assertEquals(ChatRules.RolePromptResult.Valid(emoji), ChatRules.normalizeRolePrompt(emoji))
+        assertEquals(
+            ChatRules.RolePromptResult.TooLong,
+            ChatRules.normalizeRolePrompt(emoji + "😀"),
+        )
+
+        assertEquals(
+            ChatRules.RolePromptResult.Valid("line1\r\n\tline2"),
+            ChatRules.normalizeRolePrompt("line1\r\n\tline2"),
+        )
+        for (bad in listOf(
+            "\u0000",
+            "a\u0000b",
+            "a\u0001b",
+            "a\u0008b",
+            "a\u000Bb",
+            "a\u000Cb",
+            "a\u007Fb",
+            "a\u0085b",
+            "a\u009Fb",
+            "a\u001Cb",
+            "  \u0000  ",
+        )) {
+            assertEquals(bad, ChatRules.RolePromptResult.Invalid, ChatRules.normalizeRolePrompt(bad))
+        }
+
+        // 长度错误优先于控制字符错误。
+        assertEquals(
+            ChatRules.RolePromptResult.TooLong,
+            ChatRules.normalizeRolePrompt("a".repeat(ChatRules.MAX_ROLE_CHARS) + "\u0000"),
+        )
+        assertEquals(
+            ChatRules.RolePromptResult.Invalid,
+            ChatRules.normalizeRolePrompt("a".repeat(ChatRules.MAX_ROLE_CHARS - 1) + "\u0000"),
+        )
+        // U+001C–U+001F 不是 Rust trim 的空白，不被裁剪，按控制字符拒绝。
+        assertEquals(
+            ChatRules.RolePromptResult.Invalid,
+            ChatRules.normalizeRolePrompt("\u001Cabc"),
+        )
+    }
+
+    @Test
     fun onlyOfficialDeepSeekFlashIsAReasoningEffortTarget() {
         val targets = listOf(
             "https://api.deepseek.com" to "deepseek-flash",
