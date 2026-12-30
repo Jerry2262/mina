@@ -1,5 +1,6 @@
-//! 对话页与设置页：只渲染快照并发意图；规则、存档与控制器在各自模块。
+//! 对话页、最近请求页与设置页：只渲染快照/只读查询结果并发意图；规则、存档与控制器在各自模块。
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use dioxus::prelude::*;
@@ -13,6 +14,8 @@ use super::protocol::{
     is_reasoning_effort_target, ReasoningEffort, ReasoningEffortUpdate, RolePromptUpdate,
     SettingsState, DEFAULT_BASE_URL, DEFAULT_MODEL,
 };
+use super::recent::{self, Selection};
+use super::requests::{RequestList, RequestRecord, RequestResult};
 use super::store::UnavailableReason;
 
 const STYLE_CSS: &str = include_str!("style.css");
@@ -104,6 +107,9 @@ const AUTO_GROW_ROLE_JS: &str = r#"requestAnimationFrame(function () {
   input.style.height = 'auto';
   input.style.height = Math.min(Math.max(input.scrollHeight + 2, 112), 200) + 'px';
 });"#;
+/// 进入最近请求页时收起软键盘；只让输入控件失焦，不影响页面控件的焦点。
+const BLUR_INPUT_JS: &str = r#"var el = document.activeElement;
+if (el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) { el.blur(); }"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoticeKind {
@@ -354,7 +360,7 @@ fn back_icon() -> Element {
     }
 }
 
-/// 对话页。对话为唯一根页面，始终挂载；进入设置页时只隐藏，草稿、滚动与等待保留。
+/// 对话页。对话为唯一根页面，始终挂载；进入设置页或最近请求页时只隐藏，草稿、滚动与等待保留。
 #[component]
 pub fn ChatPage(
     visible: bool,
@@ -399,7 +405,7 @@ pub fn ChatPage(
         let _ = grow_window.webview.evaluate_script(AUTO_GROW_INPUT_JS);
     });
 
-    // 首次挂载时启动进程内工作线程并接收快照；页面隐藏期间仍持续更新。
+    // 挂载时注册快照订阅（页面重建会重新订阅并立即取得当前快照）；页面隐藏期间仍持续更新。
     use_future(move || async move {
         let mut snapshot = snapshot;
         let Some(mut events) = super::start() else {
@@ -707,6 +713,785 @@ pub fn ChatPage(
                         let _ = window.webview.evaluate_script(AUTO_GROW_INPUT_JS);
                     },
                 }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ExpandedSections {
+    role: bool,
+    history: bool,
+    input: bool,
+    unselected: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpandedField {
+    Role,
+    History,
+    Input,
+    Unselected,
+}
+
+fn toggle_expanded(mut expanded: Signal<ExpandedSections>, field: ExpandedField) {
+    let mut next = expanded();
+    match field {
+        ExpandedField::Role => next.role = !next.role,
+        ExpandedField::History => next.history = !next.history,
+        ExpandedField::Input => next.input = !next.input,
+        ExpandedField::Unselected => next.unselected = !next.unselected,
+    }
+    expanded.set(next);
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum RequestListState {
+    Loading,
+    Ready(RequestList),
+    Unavailable,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TurnOption {
+    turn_number: u64,
+    label: String,
+    selected: bool,
+    first: bool,
+    latest: Option<Selection>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AttemptButton {
+    selection: Selection,
+    selected: bool,
+    available: bool,
+    class: &'static str,
+    label: String,
+}
+
+fn attempt_button_class(selected: bool, available: bool) -> &'static str {
+    match (selected, available) {
+        (true, true) => "request-attempt request-attempt-selected",
+        (true, false) => "request-attempt request-attempt-selected request-attempt-unavailable",
+        (false, true) => "request-attempt",
+        (false, false) => "request-attempt request-attempt-unavailable",
+    }
+}
+
+fn chevron_down() -> Element {
+    rsx! {
+        svg {
+            class: "icon request-chevron-icon",
+            view_box: "0 0 24 24",
+            width: "24",
+            height: "24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            "aria-hidden": "true",
+            path { d: "M6 9 L12 15 L18 9" }
+        }
+    }
+}
+
+fn chevron_up() -> Element {
+    rsx! {
+        svg {
+            class: "icon request-chevron-icon",
+            view_box: "0 0 24 24",
+            width: "24",
+            height: "24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            "aria-hidden": "true",
+            path { d: "M6 15 L12 9 L18 15" }
+        }
+    }
+}
+
+/// 最近请求页：只读查询当前角色时间线的最近尝试，不触发模型请求、不改变选择规则。
+/// 作为独立次级页挂载；返回对话时卸载，对话页保持挂载以保留草稿、滚动与流式。
+#[component]
+pub fn RecentRequestsPage(
+    snapshot: Signal<ChatSnapshot>,
+    layer_open: Signal<bool>,
+    on_close: EventHandler<()>,
+) -> Element {
+    let mut layer_open = layer_open;
+    let mut list_state = use_signal(|| RequestListState::Loading);
+    let mut list_applied = use_signal(|| Option::<(u64, u64)>::None);
+    let mut selected = use_signal(|| Option::<Selection>::None);
+    let mut detail = use_signal(|| Option::<RequestRecord>::None);
+    let mut detail_unavailable = use_signal(|| Option::<u64>::None);
+    let mut expanded = use_signal(ExpandedSections::default);
+    let mut selector_ref = use_signal(|| Option::<Rc<MountedData>>::None);
+    let mut title_ref = use_signal(|| Option::<Rc<MountedData>>::None);
+    let layer_was_open = use_hook(|| Rc::new(RefCell::new(false)));
+    let list_timeline = use_hook(|| Rc::new(Cell::new(Option::<u64>::None)));
+    let list_epoch = use_hook(|| Rc::new(Cell::new(0u64)));
+
+    let window = dioxus::mobile::use_window();
+    use_effect(move || {
+        let _ = window.webview.evaluate_script(BLUR_INPUT_JS);
+    });
+
+    let timeline = use_memo(move || snapshot().timeline_id);
+    let query_key = use_memo(move || {
+        let snap = snapshot();
+        (snap.timeline_id, snap.request_revision)
+    });
+    let selected_id = use_memo(move || selected().map(|selection| selection.request_id));
+
+    // 时间线变化：清空旧时间线的选择、详情与展开项，回到加载态后重新查询。
+    use_effect(move || {
+        let _ = timeline();
+        list_state.set(RequestListState::Loading);
+        list_applied.set(None);
+        selected.set(None);
+        detail.set(None);
+        detail_unavailable.set(None);
+        expanded.set(ExpandedSections::default());
+        layer_open.set(false);
+    });
+
+    // 列表查询：挂载、时间线变化与修订号变化时按需读取；丢弃旧时间线/旧修订响应。
+    use_effect(move || {
+        let (timeline_id, revision) = query_key();
+        if list_timeline.get() != Some(timeline_id) {
+            list_timeline.set(Some(timeline_id));
+            list_epoch.set(list_epoch.get().wrapping_add(1));
+        }
+        let epoch = list_epoch.get();
+        let epoch_guard = list_epoch.clone();
+        let mut list_state = list_state;
+        let mut list_applied = list_applied;
+        let mut selected = selected;
+        spawn(async move {
+            let response = super::request_list().await;
+            if epoch_guard.get() != epoch {
+                return;
+            }
+            let (current_timeline, current_revision) = {
+                let snap = snapshot.peek();
+                (snap.timeline_id, snap.request_revision)
+            };
+            if current_timeline != timeline_id || current_revision != revision {
+                return;
+            }
+            let applied = *list_applied.peek();
+            if let Some((applied_timeline, applied_revision)) = applied {
+                if applied_timeline == timeline_id && applied_revision > revision {
+                    return;
+                }
+            }
+            match response {
+                Ok(list) => {
+                    list_applied.set(Some((timeline_id, revision)));
+                    let current_selection = *selected.peek();
+                    let next_selection = recent::reconcile_selection(&list, current_selection);
+                    let empty = list.entries.is_empty();
+                    if empty {
+                        if current_selection.is_some() {
+                            selected.set(None);
+                        }
+                    } else if current_selection.is_none() {
+                        selected.set(next_selection);
+                    }
+                    list_state.set(RequestListState::Ready(list));
+                }
+                Err(_) => {
+                    list_state.set(RequestListState::Unavailable);
+                }
+            }
+        });
+    });
+
+    // 选择变化：清空旧详情与展开项；详情查询由下一个 effect 按需发起。
+    use_effect(move || {
+        let _ = selected_id();
+        detail.set(None);
+        detail_unavailable.set(None);
+        expanded.set(ExpandedSections::default());
+    });
+
+    // 详情查询：选择或修订号变化时按需读取；只接受当前时间线、当前选择且不旧于已显示版本的结果。
+    use_effect(move || {
+        let Some(request_id) = selected_id() else {
+            return;
+        };
+        let (timeline_id, revision) = query_key();
+        let mut detail = detail;
+        let mut detail_unavailable = detail_unavailable;
+        spawn(async move {
+            let response = super::request_detail(request_id).await;
+            let current_selection = *selected.peek();
+            if current_selection.map(|selection| selection.request_id) != Some(request_id) {
+                return;
+            }
+            let (current_timeline, current_revision) = {
+                let snap = snapshot.peek();
+                (snap.timeline_id, snap.request_revision)
+            };
+            if current_timeline != timeline_id || current_revision != revision {
+                return;
+            }
+            match response {
+                Ok(Some(record)) => {
+                    if record.id.get() != request_id {
+                        return;
+                    }
+                    let existing_version = {
+                        let guard = detail.peek();
+                        guard
+                            .as_ref()
+                            .filter(|existing| existing.id.get() == request_id)
+                            .map(|existing| existing.version)
+                    };
+                    if existing_version.is_some_and(|version| version > record.version) {
+                        return;
+                    }
+                    detail.set(Some(record));
+                    detail_unavailable.set(None);
+                }
+                Ok(None) | Err(_) => {
+                    detail.set(None);
+                    detail_unavailable.set(Some(request_id));
+                }
+            }
+        });
+    });
+
+    // 列表离开可用状态（加载、空或不可用）时，选择层不再渲染，同步关闭层状态。
+    use_effect(move || {
+        let ready = matches!(
+            &list_state(),
+            RequestListState::Ready(list) if !list.entries.is_empty()
+        );
+        if !ready && layer_open() {
+            layer_open.set(false);
+        }
+    });
+
+    // 轮次选择层关闭后焦点回选择器；选择器不可用时回页面标题。
+    use_effect(move || {
+        let open = layer_open();
+        let was_open = *layer_was_open.borrow();
+        if was_open && !open {
+            let selector_available = matches!(
+                &*list_state.peek(),
+                RequestListState::Ready(list) if !list.entries.is_empty()
+            ) && selected.peek().is_some();
+            let selector_target: Option<Rc<MountedData>> = if selector_available {
+                let guard = selector_ref.peek();
+                (*guard).clone()
+            } else {
+                None
+            };
+            let title_target: Option<Rc<MountedData>> = {
+                let guard = title_ref.peek();
+                (*guard).clone()
+            };
+            if let Some(target) = selector_target.or(title_target) {
+                focus_element(target);
+            }
+        }
+        *layer_was_open.borrow_mut() = open;
+    });
+
+    let list_snapshot = list_state();
+    let selected_value = selected();
+    let detail_value = detail().filter(|record| {
+        selected_value.is_some_and(|selection| selection.request_id == record.id.get())
+    });
+    let detail_is_unavailable =
+        selected_value.is_some_and(|selection| detail_unavailable() == Some(selection.request_id));
+    let expanded_value = expanded();
+    let layer_is_open = layer_open();
+    let retention = recent::retention_text();
+    let (groups, list_loading, list_unavailable, list_empty, has_evicted) = match &list_snapshot {
+        RequestListState::Loading => (Vec::new(), true, false, false, false),
+        RequestListState::Unavailable => (Vec::new(), false, true, false, false),
+        RequestListState::Ready(list) => (
+            recent::group_turns(list),
+            false,
+            false,
+            list.entries.is_empty(),
+            list.has_evicted,
+        ),
+    };
+    let selected_turn_label = recent::selected_turn_label(&groups, selected_value);
+    let selected_turn_present = selected_value.is_some_and(|selection| {
+        groups
+            .iter()
+            .any(|group| group.turn_number == selection.turn_number)
+    });
+    let turn_options: Vec<TurnOption> = groups
+        .iter()
+        .enumerate()
+        .map(|(index, group)| TurnOption {
+            turn_number: group.turn_number,
+            label: recent::turn_label(group.turn_number, group.snippet.as_deref()),
+            selected: selected_value
+                .is_some_and(|selection| selection.turn_number == group.turn_number),
+            first: index == 0,
+            latest: group.attempts.last().map(recent::selection_for),
+        })
+        .collect();
+    let attempt_buttons: Vec<AttemptButton> = recent::attempt_options(&groups, selected_value)
+        .into_iter()
+        .map(|option| AttemptButton {
+            selection: Selection {
+                turn_number: option.turn_number,
+                request_id: option.request_id,
+                sequence: option.sequence,
+            },
+            selected: option.selected,
+            available: option.available,
+            class: attempt_button_class(option.selected, option.available),
+            label: recent::attempt_label(option.sequence),
+        })
+        .collect();
+
+    let body_node: Element = if list_loading {
+        rsx! {
+            div { class: "request-state-block", role: "status", aria_live: "polite",
+                p { class: "request-state-message", "正在读取最近请求…" }
+            }
+        }
+    } else if list_unavailable {
+        rsx! {
+            div { class: "request-state-block", role: "status", aria_live: "polite",
+                p { class: "request-state-message", "详情不可用" }
+            }
+        }
+    } else if list_empty {
+        rsx! {
+            div { class: "request-state-block", role: "status",
+                p { class: "request-state-title", "暂无请求详情" }
+                p { class: "request-state-helper", "应用进程结束后，旧请求详情无法恢复。" }
+            }
+        }
+    } else {
+        let detail_node: Element = if detail_is_unavailable {
+            rsx! {
+                div { class: "request-state-block request-state-inline", role: "status", aria_live: "polite",
+                    p { class: "request-state-message", "详情不可用" }
+                }
+            }
+        } else if let Some(record) = detail_value.as_ref() {
+            let overview = recent::overview(&record.params);
+            let (stage, stage_note) = recent::stage_text(record);
+            let reply = recent::reply_text(record);
+            let reply_class = match record.result {
+                None => "request-evidence-main request-reply-waiting",
+                Some(RequestResult::Succeeded) => "request-evidence-main request-reply-success",
+                Some(RequestResult::Failed(_)) => "request-evidence-main request-reply-error",
+            };
+            let preview = recent::is_preview(record);
+            let content = record.content.as_ref();
+            let role_text = content
+                .and_then(|content| content.system.as_deref())
+                .unwrap_or("");
+            let input_text = content
+                .map(|content| content.current_input.content.as_str())
+                .unwrap_or("");
+            let has_role = content.is_some_and(|content| content.system.is_some());
+            let has_history = content.is_some_and(|content| !content.history.is_empty());
+            let history_status = content
+                .map(|content| recent::history_status(&content.history))
+                .unwrap_or_default();
+            let has_unselected = content.is_some_and(|content| !content.unselected.is_empty());
+            let unselected_status = content
+                .map(|content| recent::unselected_status(&content.unselected))
+                .unwrap_or_default();
+            let history_turns: Vec<(u64, Vec<(&'static str, String)>)> = content
+                .map(|content| {
+                    recent::history_turns(&content.history)
+                        .into_iter()
+                        .map(|turn| {
+                            (
+                                turn.turn_number,
+                                turn.messages
+                                    .into_iter()
+                                    .map(|message| {
+                                        (
+                                            recent::speaker_label(message.role),
+                                            message.content.clone(),
+                                        )
+                                    })
+                                    .collect(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let unselected_rows: Vec<(String, &'static str)> = content
+                .map(|content| {
+                    content
+                        .unselected
+                        .iter()
+                        .map(|entry| {
+                            (
+                                recent::range_label(entry.first_turn, entry.last_turn),
+                                recent::unselected_reason_text(entry.reason),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let role_expanded = if expanded_value.role { "true" } else { "false" };
+            let history_expanded = if expanded_value.history {
+                "true"
+            } else {
+                "false"
+            };
+            let input_expanded = if expanded_value.input {
+                "true"
+            } else {
+                "false"
+            };
+            let unselected_expanded = if expanded_value.unselected {
+                "true"
+            } else {
+                "false"
+            };
+
+            rsx! {
+                div { class: "request-detail",
+                    p { class: "request-overview", "{overview.line}" }
+                    if let Some(note) = overview.note {
+                        p { class: "request-overview-note", "{note}" }
+                    }
+                    div { class: "request-evidence", role: "status", aria_live: "polite",
+                        div { class: "request-evidence-row",
+                            span { class: "request-evidence-label", "发送" }
+                            span { class: "request-evidence-value",
+                                span { class: "request-evidence-main", "{stage}" }
+                                if let Some(note) = stage_note {
+                                    span { class: "request-evidence-note", "{note}" }
+                                }
+                            }
+                        }
+                        div { class: "request-evidence-row",
+                            span { class: "request-evidence-label", "回复" }
+                            span { class: "request-evidence-value",
+                                span { class: "{reply_class}", "{reply}" }
+                            }
+                        }
+                    }
+                    div { class: "request-section",
+                        div { class: "request-section-head",
+                            h2 { class: "request-section-title", "请求内容" }
+                            if preview {
+                                span { class: "request-preview-badge", "预览" }
+                            }
+                            span { class: "request-section-hint", "按请求顺序" }
+                        }
+                        if content.is_some() {
+                            if has_role {
+                                button {
+                                    class: "request-row request-row-button",
+                                    r#type: "button",
+                                    aria_expanded: "{role_expanded}",
+                                    aria_controls: "request-role-content",
+                                    onclick: move |_| {
+                                        toggle_expanded(expanded, ExpandedField::Role);
+                                    },
+                                    span { class: "request-row-label", "角色设定" }
+                                    span { class: "request-row-status", "已选入" }
+                                    span { class: "request-chevron", aria_hidden: "true",
+                                        if expanded_value.role {
+                                            {chevron_up()}
+                                        } else {
+                                            {chevron_down()}
+                                        }
+                                    }
+                                }
+                                if expanded_value.role {
+                                    div {
+                                        class: "request-row-content",
+                                        id: "request-role-content",
+                                        "{role_text}"
+                                    }
+                                }
+                            } else {
+                                div { class: "request-row request-row-static",
+                                    span { class: "request-row-label", "角色设定" }
+                                    span { class: "request-row-status", "未设置" }
+                                }
+                            }
+                            if has_history {
+                                button {
+                                    class: "request-row request-row-button",
+                                    r#type: "button",
+                                    aria_expanded: "{history_expanded}",
+                                    aria_controls: "request-history-content",
+                                    onclick: move |_| {
+                                        toggle_expanded(expanded, ExpandedField::History);
+                                    },
+                                    span { class: "request-row-label", "历史对话" }
+                                    span { class: "request-row-status", "{history_status}" }
+                                    span { class: "request-chevron", aria_hidden: "true",
+                                        if expanded_value.history {
+                                            {chevron_up()}
+                                        } else {
+                                            {chevron_down()}
+                                        }
+                                    }
+                                }
+                                if expanded_value.history {
+                                    div {
+                                        class: "request-row-content request-history",
+                                        id: "request-history-content",
+                                        for (turn_number, messages) in history_turns.iter() {
+                                            div {
+                                                key: "{turn_number}",
+                                                class: "request-history-turn",
+                                                div {
+                                                    class: "request-history-turn-label",
+                                                    "第 {turn_number} 轮"
+                                                }
+                                                for (role, text) in messages.iter() {
+                                                    div { class: "request-history-message",
+                                                        span { class: "request-message-role", "{role}" }
+                                                        span { class: "request-message-text", "{text}" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                div { class: "request-row request-row-static",
+                                    span { class: "request-row-label", "历史对话" }
+                                    span { class: "request-row-status", "无历史" }
+                                }
+                            }
+                            button {
+                                class: "request-row request-row-button",
+                                r#type: "button",
+                                aria_expanded: "{input_expanded}",
+                                aria_controls: "request-input-content",
+                                onclick: move |_| {
+                                    toggle_expanded(expanded, ExpandedField::Input);
+                                },
+                                span { class: "request-row-label", "本次输入" }
+                                span { class: "request-row-status", "已选入" }
+                                span { class: "request-chevron", aria_hidden: "true",
+                                    if expanded_value.input {
+                                        {chevron_up()}
+                                    } else {
+                                        {chevron_down()}
+                                    }
+                                }
+                            }
+                            if expanded_value.input {
+                                div {
+                                    class: "request-row-content",
+                                    id: "request-input-content",
+                                    "{input_text}"
+                                }
+                            }
+                        } else {
+                            div {
+                                class: "request-state-block request-state-inline",
+                                role: "status",
+                                aria_live: "polite",
+                                p { class: "request-state-message", "详情不可用" }
+                            }
+                        }
+                    }
+                    if content.is_some() {
+                        div { class: "request-section request-unselected",
+                            if has_unselected {
+                                button {
+                                    class: "request-section-row request-section-row-button",
+                                    r#type: "button",
+                                    aria_expanded: "{unselected_expanded}",
+                                    aria_controls: "request-unselected-content",
+                                    onclick: move |_| {
+                                        toggle_expanded(expanded, ExpandedField::Unselected);
+                                    },
+                                    span { class: "request-section-title", "未选入" }
+                                    span { class: "request-section-status", "{unselected_status}" }
+                                    span { class: "request-chevron", aria_hidden: "true",
+                                        if expanded_value.unselected {
+                                            {chevron_up()}
+                                        } else {
+                                            {chevron_down()}
+                                        }
+                                    }
+                                }
+                                if expanded_value.unselected {
+                                    div {
+                                        class: "request-unselected-content",
+                                        id: "request-unselected-content",
+                                        for (range, reason) in unselected_rows.iter() {
+                                            div {
+                                                key: "{range}",
+                                                class: "request-unselected-row",
+                                                span { class: "request-unselected-range", "{range}" }
+                                                span { class: "request-unselected-reason", "{reason}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                div { class: "request-section-row request-section-row-static",
+                                    span { class: "request-section-title", "未选入" }
+                                    span { class: "request-section-status", "无" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            rsx! {
+                div { class: "request-state-block request-state-inline", role: "status", aria_live: "polite",
+                    p { class: "request-state-message", "正在读取最近请求…" }
+                }
+            }
+        };
+        let selector_expanded = if layer_is_open { "true" } else { "false" };
+        let selector_aria = format!("选择轮次：{selected_turn_label}");
+        rsx! {
+            if has_evicted {
+                div {
+                    class: "request-evicted-hint",
+                    role: "status",
+                    aria_live: "polite",
+                    "更早的尝试已不可用"
+                }
+            }
+            div { class: "request-turn-select-wrap",
+                if layer_is_open {
+                    div {
+                        class: "request-layer-backdrop",
+                        aria_hidden: "true",
+                        onclick: move |_| layer_open.set(false),
+                    }
+                }
+                button {
+                    class: "request-turn-select",
+                    r#type: "button",
+                    aria_haspopup: "listbox",
+                    aria_expanded: "{selector_expanded}",
+                    aria_controls: "request-turn-layer",
+                    aria_label: "{selector_aria}",
+                    onmounted: move |event| selector_ref.set(Some(event.data())),
+                    onclick: move |_| layer_open.set(!layer_open()),
+                    span { class: "request-turn-select-text", "{selected_turn_label}" }
+                    span { class: "request-turn-chevron", aria_hidden: "true",
+                        if layer_is_open {
+                            {chevron_up()}
+                        } else {
+                            {chevron_down()}
+                        }
+                    }
+                }
+                if layer_is_open {
+                    div {
+                        class: "request-turn-layer",
+                        id: "request-turn-layer",
+                        role: "listbox",
+                        aria_label: "选择轮次",
+                        for option in turn_options.into_iter() {
+                            button {
+                                key: "{option.turn_number}",
+                                class: if option.selected {
+                                    "request-turn-option request-turn-option-selected"
+                                } else {
+                                    "request-turn-option"
+                                },
+                                r#type: "button",
+                                role: "option",
+                                aria_selected: if option.selected { "true" } else { "false" },
+                                onmounted: move |event| {
+                                    if option.selected
+                                        || (option.first && !selected_turn_present)
+                                    {
+                                        focus_element(event.data());
+                                    }
+                                },
+                                onclick: move |_| {
+                                    if let Some(selection) = option.latest {
+                                        selected.set(Some(selection));
+                                    }
+                                    layer_open.set(false);
+                                },
+                                span { class: "request-turn-dot", aria_hidden: "true" }
+                                span { class: "request-turn-option-label", "{option.label}" }
+                            }
+                        }
+                    }
+                }
+            }
+            div {
+                class: "request-attempts",
+                role: "group",
+                aria_label: "尝试",
+                inert: if layer_is_open { Some("true") } else { None },
+                for option in attempt_buttons.into_iter() {
+                    button {
+                        key: "{option.selection.request_id}",
+                        class: "{option.class}",
+                        r#type: "button",
+                        disabled: !option.available,
+                        aria_disabled: if option.available { "false" } else { "true" },
+                        aria_pressed: if option.selected { "true" } else { "false" },
+                        onclick: move |_| {
+                            selected.set(Some(option.selection));
+                        },
+                        "{option.label}"
+                        if !option.available {
+                            span { class: "sr-only", "，详情不可用" }
+                        }
+                    }
+                }
+            }
+            div { inert: if layer_is_open { Some("true") } else { None }, {detail_node} }
+        }
+    };
+
+    rsx! {
+        div {
+            class: "request-root",
+            onkeydown: move |event| {
+                if layer_open() && event.key() == Key::Escape {
+                    layer_open.set(false);
+                }
+            },
+            div { class: "request-top-bar",
+                button {
+                    class: "icon-button request-back",
+                    aria_label: "返回对话",
+                    onmounted: move |event| focus_element(event.data()),
+                    onclick: move |_| {
+                        if layer_open() {
+                            layer_open.set(false);
+                        } else {
+                            on_close.call(());
+                        }
+                    },
+                    {back_icon()}
+                }
+                h1 {
+                    class: "page-title request-title",
+                    "tabindex": "-1",
+                    onmounted: move |event| title_ref.set(Some(event.data())),
+                    "最近请求"
+                }
+            }
+            div { class: "request-scroll",
+                p { class: "request-retention", "{retention}" }
+                {body_node}
             }
         }
     }

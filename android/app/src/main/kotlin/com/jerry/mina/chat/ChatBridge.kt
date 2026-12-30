@@ -26,11 +26,19 @@ class ChatBridge(context: Context) {
         "{\"ok\":false,\"error\":\"storage\"}"
     }
 
-    fun send(attemptId: Long, endpointUrl: String, requestBody: String) {
+    fun send(requestId: Long, attemptId: Long, endpointUrl: String, requestBody: String) {
         transport.send(
+            requestId = requestId,
             attemptId = attemptId,
             endpointUrl = endpointUrl,
             requestBody = requestBody,
+            onStage = { id, stage ->
+                try {
+                    nativeOnStage(id, stage)
+                } catch (_: Throwable) {
+                    // JNI 回调异常不影响阶段证据与终态。
+                }
+            },
             onStreamData = { id, data ->
                 try {
                     nativeOnStreamData(id, data)
@@ -48,6 +56,7 @@ class ChatBridge(context: Context) {
         )
     }
 
-    external fun nativeOnStreamData(attemptId: Long, data: String)
-    external fun nativeOnResult(attemptId: Long, resultJson: String)
+    external fun nativeOnStage(requestId: Long, stage: String)
+    external fun nativeOnStreamData(requestId: Long, data: String)
+    external fun nativeOnResult(requestId: Long, resultJson: String)
 }
