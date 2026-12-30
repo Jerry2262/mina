@@ -71,14 +71,12 @@ internal class ChatTransport(
         Executors.newSingleThreadScheduledExecutor(daemonFactory("mina-chat-timer"))
     private val active = AtomicReference<Attempt?>(null)
 
-    /**
-     * 异步发起请求，立即返回。回调可能在后台线程或稍后发生，但绝不会在返回前同步调用；
-     * 同一时刻只有一个活动请求，重复调用会异步回调 `busy`。
-     */
+    /** 兼容旧调用：requestId 取 attemptId，不接收阶段证据。 */
     fun send(attemptId: Long, endpointUrl: String, requestBody: String, callback: (Long, String) -> Unit) {
-        send(attemptId, endpointUrl, requestBody, { _, _ -> }, callback)
+        send(attemptId, attemptId, endpointUrl, requestBody, { _, _ -> }, { _, _ -> }, callback)
     }
 
+    /** 兼容旧调用：requestId 取 attemptId，不接收阶段证据。 */
     fun send(
         attemptId: Long,
         endpointUrl: String,
@@ -86,11 +84,30 @@ internal class ChatTransport(
         onStreamData: (Long, String) -> Unit,
         callback: (Long, String) -> Unit,
     ) {
+        send(attemptId, attemptId, endpointUrl, requestBody, { _, _ -> }, onStreamData, callback)
+    }
+
+    /**
+     * 异步发起请求，立即返回。回调可能在后台线程或稍后发生，但绝不会在返回前同步调用；
+     * 同一时刻只有一个活动请求，重复调用会异步回调 `busy`。
+     *
+     * `requestId` 是流式数据、终态结果与阶段证据的唯一匹配键；`attemptId` 只随桥保留用于同轮关联，
+     * 不参与回调匹配。阶段证据只上报 `pre_write`/`written`/`response`，不含正文或密钥。
+     */
+    fun send(
+        requestId: Long,
+        attemptId: Long,
+        endpointUrl: String,
+        requestBody: String,
+        onStage: (Long, String) -> Unit,
+        onStreamData: (Long, String) -> Unit,
+        callback: (Long, String) -> Unit,
+    ) {
         val gate = CountDownLatch(1)
-        val attempt = Attempt(attemptId, onStreamData, callback, gate, System.nanoTime())
+        val attempt = Attempt(requestId, onStage, onStreamData, callback, gate, System.nanoTime())
         try {
             if (!active.compareAndSet(null, attempt)) {
-                deliverAsync(attemptId, errorJson("busy"), callback, gate)
+                deliverAsync(attempt, errorJson("busy"), preWrite = true)
                 return
             }
             try {
@@ -103,7 +120,7 @@ internal class ChatTransport(
                 if (attempt.finish()) {
                     attempt.watchdog?.cancel(false)
                     active.compareAndSet(attempt, null)
-                    deliverAsync(attemptId, errorJson("internal"), callback, gate)
+                    deliverAsync(attempt, errorJson("internal"), preWrite = true)
                 }
             }
         } finally {
@@ -118,20 +135,21 @@ internal class ChatTransport(
     }
 
     private fun runAttempt(attempt: Attempt, endpointUrl: String, requestBody: String, streamingRequest: Boolean) {
+        var writeStarted = false
         try {
             awaitGate(attempt.gate)
             if (attempt.isFinished()) return
-            val settings = settingsSnapshot() ?: return fail(attempt, "config")
-            if (!ChatRules.matchesEndpoint(endpointUrl, settings.baseUrl)) return fail(attempt, "config")
-            val expectedEndpoint = ChatRules.endpointFor(settings.baseUrl) ?: return fail(attempt, "config")
+            val settings = settingsSnapshot() ?: return failPreWrite(attempt, "config")
+            if (!ChatRules.matchesEndpoint(endpointUrl, settings.baseUrl)) return failPreWrite(attempt, "config")
+            val expectedEndpoint = ChatRules.endpointFor(settings.baseUrl) ?: return failPreWrite(attempt, "config")
             val body = requestBody.toByteArray(Charsets.UTF_8)
-            if (body.size > maxRequestBytes) return fail(attempt, "too_large")
+            if (body.size > maxRequestBytes) return failPreWrite(attempt, "too_large")
             val url = try {
                 URL(expectedEndpoint)
             } catch (_: MalformedURLException) {
-                return fail(attempt, "config")
+                return failPreWrite(attempt, "config")
             }
-            if (url.protocol != "https") return fail(attempt, "config")
+            if (url.protocol != "https") return failPreWrite(attempt, "config")
             val connection = connectionOpener(url)
             attempt.connection.set(connection)
             if (attempt.isFinished()) return
@@ -148,9 +166,17 @@ internal class ChatTransport(
             )
             connection.setRequestProperty("Authorization", "Bearer ${settings.apiKey}")
             connection.setFixedLengthStreamingMode(body.size)
-            connection.outputStream.use { it.write(body) }
+            connection.outputStream.use { stream ->
+                writeStarted = true
+                stream.write(body)
+            }
+            if (attempt.isFinished()) return
+            attempt.deliverStage(STAGE_WRITTEN)
+            if (attempt.isFinished()) return
 
             val code = connection.responseCode
+            if (code !in 100..599) return fail(attempt, "network")
+            attempt.deliverStage(STAGE_RESPONSE)
             val statusError = chatErrorForStatus(code)
             if (statusError != null) return fail(attempt, statusError)
 
@@ -200,11 +226,11 @@ internal class ChatTransport(
                 }
             }
         } catch (_: SocketTimeoutException) {
-            fail(attempt, "timeout")
+            if (writeStarted) fail(attempt, "timeout") else failPreWrite(attempt, "timeout")
         } catch (_: IOException) {
-            fail(attempt, "network")
+            if (writeStarted) fail(attempt, "network") else failPreWrite(attempt, "network")
         } catch (_: Throwable) {
-            fail(attempt, "internal")
+            if (writeStarted) fail(attempt, "internal") else failPreWrite(attempt, "internal")
         } finally {
             disconnect(attempt)
         }
@@ -457,17 +483,22 @@ internal class ChatTransport(
         attempt.deliverResult(errorJson("timeout"))
     }
 
-    private fun finish(attempt: Attempt, resultJson: String) {
+    private fun finish(attempt: Attempt, resultJson: String, preWrite: Boolean = false) {
         if (!attempt.finish()) return
         attempt.watchdog?.cancel(false)
         disconnect(attempt)
         active.compareAndSet(attempt, null)
         awaitGate(attempt.gate)
+        if (preWrite) attempt.deliverStage(STAGE_PRE_WRITE)
         attempt.deliverResult(resultJson)
     }
 
     private fun fail(attempt: Attempt, code: String) {
         finish(attempt, errorJson(code))
+    }
+
+    private fun failPreWrite(attempt: Attempt, code: String) {
+        finish(attempt, errorJson(code), preWrite = true)
     }
 
     private fun disconnect(attempt: Attempt) {
@@ -479,18 +510,14 @@ internal class ChatTransport(
     }
 
     private fun deliverAsync(
-        attemptId: Long,
+        attempt: Attempt,
         resultJson: String,
-        callback: (Long, String) -> Unit,
-        gate: CountDownLatch,
+        preWrite: Boolean,
     ) {
         val task = Runnable {
-            awaitGate(gate)
-            try {
-                callback(attemptId, resultJson)
-            } catch (_: Throwable) {
-                // 回调异常不能影响传输状态。
-            }
+            awaitGate(attempt.gate)
+            if (preWrite) attempt.deliverStage(STAGE_PRE_WRITE)
+            attempt.deliverResult(resultJson)
         }
         try {
             worker.execute(task)
@@ -539,7 +566,8 @@ internal class ChatTransport(
     private enum class ResponseKind { JSON, SSE }
 
     private class Attempt(
-        val id: Long,
+        val requestId: Long,
+        private val onStage: (Long, String) -> Unit,
         private val onStreamData: (Long, String) -> Unit,
         private val callback: (Long, String) -> Unit,
         val gate: CountDownLatch,
@@ -547,6 +575,7 @@ internal class ChatTransport(
     ) {
         private val finished = AtomicBoolean(false)
         private val callbackLock = Any()
+        private val emittedStages = mutableSetOf<String>()
         val connection = AtomicReference<HttpsURLConnection?>(null)
 
         @Volatile
@@ -556,11 +585,22 @@ internal class ChatTransport(
 
         fun isFinished(): Boolean = finished.get()
 
+        fun deliverStage(stage: String) {
+            synchronized(callbackLock) {
+                if (!emittedStages.add(stage)) return
+                try {
+                    onStage(requestId, stage)
+                } catch (_: Throwable) {
+                    // 回调异常不能影响传输状态与终态。
+                }
+            }
+        }
+
         fun deliverData(data: String) {
             synchronized(callbackLock) {
                 if (finished.get()) return
                 try {
-                    onStreamData(id, data)
+                    onStreamData(requestId, data)
                 } catch (_: Throwable) {
                     // 回调异常不能影响流式读取和终态。
                 }
@@ -570,7 +610,7 @@ internal class ChatTransport(
         fun deliverResult(resultJson: String) {
             synchronized(callbackLock) {
                 try {
-                    callback(id, resultJson)
+                    callback(requestId, resultJson)
                 } catch (_: Throwable) {
                     // 回调异常不能影响传输状态。
                 }
@@ -580,6 +620,9 @@ internal class ChatTransport(
 
     private companion object {
         const val SNIFF_BUFFER_BYTES = 64
+        const val STAGE_PRE_WRITE = "pre_write"
+        const val STAGE_WRITTEN = "written"
+        const val STAGE_RESPONSE = "response"
         val SSE_FIELDS = listOf("data", "event", "id", "retry")
         val DATA_FIELD = "data".toByteArray(Charsets.US_ASCII)
     }

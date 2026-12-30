@@ -165,6 +165,56 @@ pub struct ContextMessage {
     pub content: String,
 }
 
+/// 选取进请求的一条消息及其所属轮次。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedMessage {
+    pub role: Role,
+    pub content: String,
+    /// 所属轮次号：按用户消息先后从 1 计；助手消息归属其回复的用户轮次。
+    pub turn_number: u64,
+}
+
+/// 未选入轮次的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnselectedReason {
+    /// 旧用户消息未获完整回复（失败或未回答），跳过并继续向前选取。
+    IncompleteReply,
+    /// 完整轮次放不进剩余 6,000 字预算，停止向前选取。
+    BudgetStop,
+    /// 选取已在更近的轮次停止，更早轮次未再检查。
+    NotChecked,
+}
+
+/// 一段连续未选入轮次及原因；轮次号含首尾。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnselectedTurns {
+    pub first_turn: u64,
+    pub last_turn: u64,
+    pub reason: UnselectedReason,
+}
+
+/// 当前轮次的上下文选取结果：选中消息（历史在前、当前输入最后）与未选入轮次。
+/// 未选入项只保留轮次范围和原因，不复制历史正文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextPlan {
+    pub selected: Vec<PlannedMessage>,
+    /// 按轮次从新到旧排列；相邻同原因轮次合并为范围。
+    pub unselected: Vec<UnselectedTurns>,
+}
+
+impl ContextPlan {
+    /// 转为请求构造使用的上下文消息；与既有 `context_for_current` 结果一致。
+    pub fn context_messages(&self) -> Vec<ContextMessage> {
+        self.selected
+            .iter()
+            .map(|message| ContextMessage {
+                role: message.role,
+                content: message.content.clone(),
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputError {
     Empty,
@@ -317,6 +367,21 @@ impl Conversation {
         Ok(attempt_id)
     }
 
+    /// 当前轮次号：按用户消息先后从 1 计，重试不另计。
+    pub fn current_turn_number(&self) -> Option<u64> {
+        let turn = self.turn.as_ref()?;
+        let user_index = self
+            .messages
+            .iter()
+            .position(|message| message.id == turn.user_message_id && message.role == Role::User)?;
+        Some(
+            self.messages[..=user_index]
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .count() as u64,
+        )
+    }
+
     /// 成功：追加助手消息并清除轮次。只接受当前等待中的尝试编号。
     pub fn complete_turn(
         &mut self,
@@ -375,6 +440,11 @@ impl Conversation {
     /// 为当前轮次（等待或失败）选取上下文：当前用户消息必含；此前只取完整轮次，
     /// 从新到旧整轮加入，直到 6,000 个 Unicode 标量值预算；放不下即停止。
     pub fn context_for_current(&self) -> Option<Vec<ContextMessage>> {
+        self.context_plan().map(|plan| plan.context_messages())
+    }
+
+    /// 与 `context_for_current` 同一选取规则，同时给出消息轮次号与未选入轮次/原因。
+    pub fn context_plan(&self) -> Option<ContextPlan> {
         let turn = self.turn.as_ref()?;
         let current_index = self.messages.len().checked_sub(1)?;
         let current = self.messages.get(current_index)?;
@@ -382,17 +452,35 @@ impl Conversation {
             return None;
         }
 
+        // 每条消息所属轮次：用户消息从 1 递增，助手消息归属其前面的用户轮次。
+        let mut turn_numbers = Vec::with_capacity(self.messages.len());
+        let mut turn_count = 0u64;
+        for message in &self.messages {
+            if message.role == Role::User {
+                turn_count += 1;
+            }
+            turn_numbers.push(turn_count);
+        }
+        let current_turn = turn_numbers[current_index];
+
         let mut used = current.text.chars().count();
         let mut pairs: Vec<(usize, usize)> = Vec::new();
+        let mut unselected_points: Vec<(u64, UnselectedReason)> = Vec::new();
         let mut cursor = current_index;
+        let mut stopped_at: Option<u64> = None;
+        let mut malformed = false;
         while cursor >= 2 {
             if self.messages[cursor - 1].role == Role::Assistant {
                 if self.messages[cursor - 2].role != Role::User {
+                    malformed = true;
                     break;
                 }
                 let pair_chars = self.messages[cursor - 2].text.chars().count()
                     + self.messages[cursor - 1].text.chars().count();
                 if used + pair_chars > MAX_CONTEXT_CHARS {
+                    let stopped_turn = turn_numbers[cursor - 2];
+                    unselected_points.push((stopped_turn, UnselectedReason::BudgetStop));
+                    stopped_at = Some(stopped_turn);
                     break;
                 }
                 used += pair_chars;
@@ -400,25 +488,78 @@ impl Conversation {
                 cursor -= 2;
             } else {
                 // 未回答的旧用户消息不进入后续上下文，继续找更旧的完整轮次。
+                unselected_points
+                    .push((turn_numbers[cursor - 1], UnselectedReason::IncompleteReply));
                 cursor -= 1;
             }
         }
 
-        let mut context = Vec::new();
+        // 补齐未进入遍历的轮次：预算/结构停止后的更早轮次未再检查；
+        // 走到最早端时，未覆盖的轮次是没有完整回复的旧用户消息。
+        let mut accounted = vec![false; turn_count as usize + 1];
+        accounted[current_turn as usize] = true;
+        for &(user_index, _) in &pairs {
+            accounted[turn_numbers[user_index] as usize] = true;
+        }
+        for &(turn_number, _) in &unselected_points {
+            accounted[turn_number as usize] = true;
+        }
+        let stopped_reason = match stopped_at {
+            Some(_) => Some(UnselectedReason::NotChecked),
+            None if malformed => Some(UnselectedReason::NotChecked),
+            None => None,
+        };
+        let older_until = stopped_at.unwrap_or(current_turn);
+        for turn_number in (1..older_until).rev() {
+            if !accounted[turn_number as usize] {
+                unselected_points.push((
+                    turn_number,
+                    stopped_reason.unwrap_or(UnselectedReason::IncompleteReply),
+                ));
+                accounted[turn_number as usize] = true;
+            }
+        }
+
+        let mut selected = Vec::new();
         for (user_index, assistant_index) in pairs.into_iter().rev() {
+            let turn_number = turn_numbers[user_index];
             for message in [&self.messages[user_index], &self.messages[assistant_index]] {
-                context.push(ContextMessage {
+                selected.push(PlannedMessage {
                     role: message.role,
                     content: message.text.clone(),
+                    turn_number,
                 });
             }
         }
-        context.push(ContextMessage {
-            role: Role::User,
+        selected.push(PlannedMessage {
+            role: current.role,
             content: current.text.clone(),
+            turn_number: current_turn,
         });
-        Some(context)
+        Some(ContextPlan {
+            selected,
+            unselected: merge_unselected_turns(unselected_points),
+        })
     }
+}
+
+/// 合并从新到旧排列的未选入轮次：相邻且原因相同的轮次合并为一个范围。
+fn merge_unselected_turns(points: Vec<(u64, UnselectedReason)>) -> Vec<UnselectedTurns> {
+    let mut ranges: Vec<UnselectedTurns> = Vec::new();
+    for (turn_number, reason) in points {
+        if let Some(last) = ranges.last_mut() {
+            if last.reason == reason && last.first_turn == turn_number + 1 {
+                last.first_turn = turn_number;
+                continue;
+            }
+        }
+        ranges.push(UnselectedTurns {
+            first_turn: turn_number,
+            last_turn: turn_number,
+            reason,
+        });
+    }
+    ranges
 }
 
 impl Default for Conversation {
@@ -874,6 +1015,194 @@ mod tests {
             None,
         );
         assert!(conversation.context_for_current().is_none());
+        assert!(conversation.context_plan().is_none());
+    }
+
+    #[test]
+    fn context_plan_carries_roles_contents_turn_numbers_and_current_input() {
+        let conversation = conversation(
+            vec![
+                message(1, Role::User, "u1"),
+                message(2, Role::Assistant, "a1"),
+                message(3, Role::User, "u2"),
+                message(4, Role::Assistant, "a2"),
+                message(5, Role::User, "now"),
+            ],
+            3,
+            Some(pending_turn(5, 3)),
+        );
+        let plan = conversation.context_plan().unwrap();
+        let selected: Vec<(&str, Role, u64)> = plan
+            .selected
+            .iter()
+            .map(|message| (message.content.as_str(), message.role, message.turn_number))
+            .collect();
+        assert_eq!(
+            selected,
+            vec![
+                ("u1", Role::User, 1),
+                ("a1", Role::Assistant, 1),
+                ("u2", Role::User, 2),
+                ("a2", Role::Assistant, 2),
+                ("now", Role::User, 3),
+            ]
+        );
+        assert!(plan.unselected.is_empty());
+        assert_eq!(
+            conversation.context_for_current().unwrap(),
+            plan.context_messages()
+        );
+    }
+
+    #[test]
+    fn context_plan_marks_incomplete_old_turns_and_keeps_older_rounds() {
+        let conversation = conversation(
+            vec![
+                message(1, Role::User, "u1"),
+                message(2, Role::Assistant, "a1"),
+                message(3, Role::User, "unanswered"),
+                message(4, Role::User, "u3"),
+                message(5, Role::Assistant, "a3"),
+                message(6, Role::User, "u4"),
+                message(7, Role::User, "now"),
+            ],
+            4,
+            Some(pending_turn(7, 4)),
+        );
+        let plan = conversation.context_plan().unwrap();
+        let selected: Vec<(&str, u64)> = plan
+            .selected
+            .iter()
+            .map(|message| (message.content.as_str(), message.turn_number))
+            .collect();
+        assert_eq!(
+            selected,
+            vec![("u1", 1), ("a1", 1), ("u3", 3), ("a3", 3), ("now", 5)]
+        );
+        assert_eq!(
+            plan.unselected,
+            vec![
+                UnselectedTurns {
+                    first_turn: 4,
+                    last_turn: 4,
+                    reason: UnselectedReason::IncompleteReply,
+                },
+                UnselectedTurns {
+                    first_turn: 2,
+                    last_turn: 2,
+                    reason: UnselectedReason::IncompleteReply,
+                },
+            ]
+        );
+        assert_eq!(
+            conversation.context_for_current().unwrap(),
+            plan.context_messages()
+        );
+    }
+
+    #[test]
+    fn context_plan_marks_budget_stop_and_unchecked_older_turns() {
+        let u1 = "a".repeat(5);
+        let a1 = "b".repeat(5);
+        let u2 = "c".repeat(5);
+        let u3 = "d".repeat(3000);
+        let a3 = "e".repeat(2598);
+        let u4 = "f".repeat(100);
+        let a4 = "g".repeat(100);
+        let u5 = "h".repeat(100);
+        let a5 = "i".repeat(100);
+        let now = "j".repeat(3);
+        let conversation = conversation(
+            vec![
+                message(1, Role::User, &u1),
+                message(2, Role::Assistant, &a1),
+                message(3, Role::User, &u2),
+                message(4, Role::User, &u3),
+                message(5, Role::Assistant, &a3),
+                message(6, Role::User, &u4),
+                message(7, Role::Assistant, &a4),
+                message(8, Role::User, &u5),
+                message(9, Role::Assistant, &a5),
+                message(10, Role::User, &now),
+            ],
+            7,
+            Some(pending_turn(10, 7)),
+        );
+        let plan = conversation.context_plan().unwrap();
+        let selected_contents: Vec<&str> = plan
+            .selected
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            selected_contents,
+            vec![
+                u4.as_str(),
+                a4.as_str(),
+                u5.as_str(),
+                a5.as_str(),
+                now.as_str()
+            ]
+        );
+        let selected_turns: Vec<u64> = plan
+            .selected
+            .iter()
+            .map(|message| message.turn_number)
+            .collect();
+        assert_eq!(selected_turns, vec![4, 4, 5, 5, 6]);
+        // 第 3 轮整轮放不下；第 2 轮虽未获完整回复，但停止后不再检查。
+        assert_eq!(
+            plan.unselected,
+            vec![
+                UnselectedTurns {
+                    first_turn: 3,
+                    last_turn: 3,
+                    reason: UnselectedReason::BudgetStop,
+                },
+                UnselectedTurns {
+                    first_turn: 1,
+                    last_turn: 2,
+                    reason: UnselectedReason::NotChecked,
+                },
+            ]
+        );
+        assert_eq!(
+            conversation.context_for_current().unwrap(),
+            plan.context_messages()
+        );
+    }
+
+    #[test]
+    fn context_plan_marks_leading_incomplete_turn_when_selection_reaches_start() {
+        let conversation = conversation(
+            vec![
+                message(1, Role::User, "u1"),
+                message(2, Role::User, "u2"),
+                message(3, Role::Assistant, "a2"),
+                message(4, Role::User, "now"),
+            ],
+            3,
+            Some(pending_turn(4, 3)),
+        );
+        let plan = conversation.context_plan().unwrap();
+        let selected: Vec<(&str, u64)> = plan
+            .selected
+            .iter()
+            .map(|message| (message.content.as_str(), message.turn_number))
+            .collect();
+        assert_eq!(selected, vec![("u2", 2), ("a2", 2), ("now", 3)]);
+        assert_eq!(
+            plan.unselected,
+            vec![UnselectedTurns {
+                first_turn: 1,
+                last_turn: 1,
+                reason: UnselectedReason::IncompleteReply,
+            }]
+        );
+        assert_eq!(
+            conversation.context_for_current().unwrap(),
+            plan.context_messages()
+        );
     }
 
     #[test]

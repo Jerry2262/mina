@@ -6,6 +6,10 @@ use super::protocol::{
     self, ReasoningEffortUpdate, RequestConfig, RolePromptUpdate, SaveSettingsError, SettingsError,
     SettingsState, StreamAccumulator, TransportTerminal,
 };
+use super::requests::{
+    AttemptSequence, RequestContent, RequestId, RequestLog, RequestParams, RequestRecord,
+    RequestResult, ServiceCategory, TimelineId,
+};
 use super::store::{LoadOutcome, Store, UnavailableReason};
 
 /// 设置读取/保存网关。实现方负责把 JNI 失败映射为固定状态/错误。
@@ -16,7 +20,13 @@ pub trait SettingsGateway: Send {
 
 /// 传输网关。正常路径异步回调 `on_result`；返回 `Err` 表示调用本身失败（按 internal）。
 pub trait TransportGateway: Send {
-    fn send(&mut self, attempt_id: u64, endpoint_url: &str, request_body: &str) -> Result<(), ()>;
+    fn send(
+        &mut self,
+        request_id: u64,
+        attempt_id: u64,
+        endpoint_url: &str,
+        request_body: &str,
+    ) -> Result<(), ()>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +73,10 @@ pub struct ChatSnapshot {
     pub settings: SettingsState,
     pub conversation: ConversationView,
     pub stream: Option<StreamProjection>,
+    /// 当前角色时间线；单角色阶段固定为 `TimelineId::DEFAULT`。
+    pub timeline_id: u64,
+    /// 当前时间线的请求记录集修订号，用于触发按需查询；不包含正文或摘要。
+    pub request_revision: u64,
 }
 
 impl ChatSnapshot {
@@ -72,6 +86,8 @@ impl ChatSnapshot {
             settings: SettingsState::Missing,
             conversation: ConversationView::Loading,
             stream: None,
+            timeline_id: TimelineId::DEFAULT.get(),
+            request_revision: 0,
         }
     }
 
@@ -223,6 +239,9 @@ pub struct ChatController {
     stream: Option<StreamProjection>,
     stream_parser: Option<StreamAccumulator>,
     attempt_stream: bool,
+    timeline_id: TimelineId,
+    requests: RequestLog,
+    current_request_id: Option<RequestId>,
 }
 
 impl ChatController {
@@ -243,12 +262,17 @@ impl ChatController {
             stream: None,
             stream_parser: None,
             attempt_stream: false,
+            timeline_id: TimelineId::DEFAULT,
+            requests: RequestLog::new(),
+            current_request_id: None,
         }
     }
 
     /// 首次读取本机对话与设置摘要；只执行一次，不发起网络请求。
     pub fn load(&mut self) -> ChatSnapshot {
         if !self.loaded {
+            self.requests.invalidate_timeline(self.timeline_id);
+            self.current_request_id = None;
             self.stream = None;
             self.stream_parser = None;
             self.attempt_stream = false;
@@ -289,7 +313,43 @@ impl ChatController {
             settings: self.settings_state.clone(),
             conversation,
             stream: self.stream.clone(),
+            timeline_id: self.timeline_id.get(),
+            request_revision: self.requests.revision(self.timeline_id),
         }
+    }
+
+    pub fn timeline_id(&self) -> u64 {
+        self.timeline_id.get()
+    }
+
+    pub fn request_revision(&self) -> u64 {
+        self.requests.revision(self.timeline_id)
+    }
+
+    pub fn request_list(&self) -> super::requests::RequestList {
+        self.requests.list(self.timeline_id)
+    }
+
+    pub fn request_detail(&self, id: u64) -> Option<&RequestRecord> {
+        self.requests.detail(self.timeline_id, RequestId::new(id))
+    }
+
+    pub fn current_request_id(&self) -> Option<RequestId> {
+        self.current_request_id
+    }
+
+    #[cfg(test)]
+    fn request_id_for_attempt(&self, attempt_id: u64) -> Option<RequestId> {
+        self.requests
+            .list(self.timeline_id)
+            .entries
+            .into_iter()
+            .find_map(|summary| {
+                self.requests
+                    .detail(self.timeline_id, summary.id)
+                    .filter(|record| record.attempt_id == attempt_id)
+                    .map(|record| record.id)
+            })
     }
 
     /// 发送新消息：校验 -> 保存用户消息与等待状态 -> 清空由界面负责 -> 发出请求。
@@ -322,12 +382,20 @@ impl ChatController {
             Ok(attempt_id) => attempt_id,
             Err(_) => return SendOutcome::Rejected(SendRejection::Unavailable),
         };
+        let turn_number = next.current_turn_number().unwrap_or(0);
         if self.store.save(&next).is_err() {
             return SendOutcome::Rejected(SendRejection::NotSaved);
         }
         self.conversation = Some(next);
         self.begin_stream_attempt(stream_enabled);
-        self.dispatch(attempt_id, &config, stream_enabled);
+        let request_id = self.accept_request(
+            turn_number,
+            attempt_id,
+            AttemptSequence::First,
+            &config,
+            stream_enabled,
+        );
+        self.dispatch(attempt_id, request_id, &config, stream_enabled);
         SendOutcome::Accepted { attempt_id }
     }
 
@@ -360,24 +428,38 @@ impl ChatController {
             Ok(attempt_id) => attempt_id,
             Err(_) => return RetryOutcome::Rejected(RetryRejection::NothingToRetry),
         };
+        let turn_number = next.current_turn_number().unwrap_or(0);
         if self.store.save(&next).is_err() {
             return RetryOutcome::Rejected(RetryRejection::NotSaved);
         }
         self.conversation = Some(next);
         self.begin_stream_attempt(stream_enabled);
-        self.dispatch(attempt_id, &config, stream_enabled);
+        let sequence = self.next_retry_sequence(turn_number);
+        let request_id =
+            self.accept_request(turn_number, attempt_id, sequence, &config, stream_enabled);
+        self.dispatch(attempt_id, request_id, &config, stream_enabled);
         RetryOutcome::Accepted { attempt_id }
     }
 
-    /// 处理流式数据回调；只接受当前等待中的尝试，旧/重复/终止后丢弃。
-    pub fn on_stream_data(&mut self, attempt_id: u64, data: &str) {
+    /// 处理流式数据回调；按请求标识匹配，只接受当前等待中的尝试，旧/重复/终止后丢弃。
+    pub fn on_request_stream_data(&mut self, request_id: RequestId, data: &str) {
+        if self.current_request_id != Some(request_id) {
+            return;
+        }
+        let Some(attempt_id) = self
+            .requests
+            .detail(self.timeline_id, request_id)
+            .map(|record| record.attempt_id)
+        else {
+            return;
+        };
         let Some(current) = self.conversation.as_ref() else {
             return;
         };
         let Some(turn) = current.turn.as_ref() else {
             return;
         };
-        if turn.state != TurnState::Pending || turn.attempt_id != attempt_id {
+        if turn.state != TurnState::Pending {
             return;
         }
         if !self.attempt_stream {
@@ -394,20 +476,33 @@ impl ChatController {
         });
     }
 
-    /// 处理传输终态回调；只有当前等待中的尝试编号才被接受，其余全部丢弃。
-    pub fn on_result(&mut self, attempt_id: u64, result_json: &str) {
+    /// 处理传输终态回调；按请求标识匹配，只有当前等待中的尝试才被接受，其余全部丢弃。
+    pub fn on_request_result(&mut self, request_id: RequestId, result_json: &str) {
+        if self.current_request_id != Some(request_id) {
+            return;
+        }
+        let Some(attempt_id) = self
+            .requests
+            .detail(self.timeline_id, request_id)
+            .map(|record| record.attempt_id)
+        else {
+            return;
+        };
         let Some(current) = self.conversation.clone() else {
             return;
         };
         let Some(turn) = current.turn.as_ref() else {
             return;
         };
-        if turn.state != TurnState::Pending || turn.attempt_id != attempt_id {
+        if turn.state != TurnState::Pending {
             return;
         }
+        self.current_request_id = None;
         match protocol::parse_transport_terminal(result_json) {
             Ok(TransportTerminal::Error(code)) => {
-                self.finish_terminal_error(attempt_id, code);
+                let code = self.finish_terminal_error(attempt_id, code);
+                self.requests
+                    .mark_result(request_id, RequestResult::Failed(code));
             }
             Ok(TransportTerminal::Body(body)) => {
                 let stream_data_seen = self.attempt_stream
@@ -416,7 +511,9 @@ impl ChatController {
                         .as_ref()
                         .is_some_and(StreamAccumulator::saw_data);
                 if stream_data_seen {
-                    self.finish_terminal_error(attempt_id, ErrorCode::InvalidResponse);
+                    let code = self.finish_terminal_error(attempt_id, ErrorCode::InvalidResponse);
+                    self.requests
+                        .mark_result(request_id, RequestResult::Failed(code));
                     return;
                 }
                 self.stream = None;
@@ -424,35 +521,67 @@ impl ChatController {
                 self.attempt_stream = false;
                 let completion = protocol::parse_chat_completion(&body);
                 match completion.result {
-                    Ok(content) => self.complete_attempt(attempt_id, content),
+                    Ok(content) => {
+                        let result = self.complete_attempt(attempt_id, content);
+                        self.requests.mark_result(request_id, result);
+                    }
                     Err(code) => {
-                        self.fail_attempt_with_partial(attempt_id, code, completion.partial)
+                        self.fail_attempt_with_partial(attempt_id, code, completion.partial);
+                        self.requests
+                            .mark_result(request_id, RequestResult::Failed(code));
                     }
                 }
             }
             Ok(TransportTerminal::StreamEnd) => {
                 if !self.attempt_stream {
                     self.fail_attempt(attempt_id, ErrorCode::InvalidResponse);
+                    self.requests.mark_result(
+                        request_id,
+                        RequestResult::Failed(ErrorCode::InvalidResponse),
+                    );
                     return;
                 }
                 let Some(parser) = self.stream_parser.take() else {
                     self.fail_attempt(attempt_id, ErrorCode::InvalidResponse);
+                    self.requests.mark_result(
+                        request_id,
+                        RequestResult::Failed(ErrorCode::InvalidResponse),
+                    );
                     return;
                 };
                 self.attempt_stream = false;
                 let completion = parser.finish();
                 match completion.result {
-                    Ok(content) => self.complete_attempt(attempt_id, content),
+                    Ok(content) => {
+                        let result = self.complete_attempt(attempt_id, content);
+                        self.requests.mark_result(request_id, result);
+                    }
                     Err(code) => {
-                        self.fail_attempt_with_partial(attempt_id, code, completion.partial)
+                        self.fail_attempt_with_partial(attempt_id, code, completion.partial);
+                        self.requests
+                            .mark_result(request_id, RequestResult::Failed(code));
                     }
                 }
             }
-            Err(code) => self.finish_terminal_error(attempt_id, code),
+            Err(code) => {
+                let code = self.finish_terminal_error(attempt_id, code);
+                self.requests
+                    .mark_result(request_id, RequestResult::Failed(code));
+            }
         }
     }
 
-    fn finish_terminal_error(&mut self, attempt_id: u64, terminal_code: ErrorCode) {
+    /// 原生阶段证据只更新记录，不改变对话状态；未知或失效请求忽略。
+    pub fn on_request_stage(&mut self, request_id: RequestId, stage: &str) -> bool {
+        match stage {
+            "pre_write" => self.requests.mark_pre_write_rejected(request_id),
+            "written" => self.requests.mark_written(request_id),
+            "response" => self.requests.mark_response(request_id),
+            _ => false,
+        }
+    }
+
+    fn finish_terminal_error(&mut self, attempt_id: u64, terminal_code: ErrorCode) -> ErrorCode {
         let parser_error = self
             .stream_parser
             .as_ref()
@@ -481,6 +610,7 @@ impl ChatController {
         if config_changed {
             self.refresh_settings();
         }
+        code
     }
 
     /// 兜底超时：仅当尝试编号仍是当前等待中的尝试时生效。
@@ -517,6 +647,33 @@ impl ChatController {
             }
         });
         self.fail_attempt_with_partial(attempt_id, code, partial);
+        true
+    }
+
+    /// 兜底超时按请求标识匹配；旧请求超时不能结束新尝试。
+    pub fn expire_request(&mut self, request_id: RequestId) -> bool {
+        if self.current_request_id != Some(request_id) {
+            return false;
+        }
+        let Some(attempt_id) = self
+            .requests
+            .detail(self.timeline_id, request_id)
+            .map(|record| record.attempt_id)
+        else {
+            return false;
+        };
+        if !self.expire_attempt(attempt_id) {
+            return false;
+        }
+        self.current_request_id = None;
+        let code = self
+            .conversation
+            .as_ref()
+            .and_then(|conversation| conversation.turn.as_ref())
+            .and_then(|turn| turn.error)
+            .unwrap_or(ErrorCode::Timeout);
+        self.requests
+            .mark_result(request_id, RequestResult::Failed(code));
         true
     }
 
@@ -689,6 +846,41 @@ impl ChatController {
             .is_some_and(|turn| turn.state == TurnState::Pending)
     }
 
+    fn accept_request(
+        &mut self,
+        turn_number: u64,
+        attempt_id: u64,
+        sequence: AttemptSequence,
+        config: &RequestConfig,
+        stream_enabled: bool,
+    ) -> RequestId {
+        let params = RequestParams {
+            model: config.model.clone(),
+            service: ServiceCategory::from_base_url(&config.base_url),
+            stream: stream_enabled,
+            reasoning_effort: self.settings_state.reasoning_effort(),
+        };
+        let request_id =
+            self.requests
+                .accept(self.timeline_id, turn_number, attempt_id, sequence, params);
+        self.current_request_id = Some(request_id);
+        request_id
+    }
+
+    fn next_retry_sequence(&self, turn_number: u64) -> AttemptSequence {
+        for summary in self.requests.list(self.timeline_id).entries {
+            if summary.turn_number != turn_number {
+                continue;
+            }
+            return match summary.sequence {
+                AttemptSequence::First => AttemptSequence::Retry(1),
+                AttemptSequence::Retry(n) => AttemptSequence::Retry(n.saturating_add(1)),
+                AttemptSequence::RetryUnknown => AttemptSequence::RetryUnknown,
+            };
+        }
+        AttemptSequence::RetryUnknown
+    }
+
     /// 当前等待中的尝试是否使用流式请求（供宿主兜底计时选择时限）。
     pub fn pending_stream_enabled(&self) -> bool {
         self.has_pending_turn() && self.attempt_stream
@@ -704,56 +896,79 @@ impl ChatController {
         };
     }
 
-    fn dispatch(&mut self, attempt_id: u64, config: &RequestConfig, stream_enabled: bool) {
+    fn dispatch(
+        &mut self,
+        attempt_id: u64,
+        request_id: RequestId,
+        config: &RequestConfig,
+        stream_enabled: bool,
+    ) {
         let reasoning_effort = self.settings_state.reasoning_effort();
         let role_prompt = self.settings_state.role_prompt();
-        let body = match self
+        let Some(plan) = self
             .conversation
             .as_ref()
-            .and_then(|conversation| conversation.context_for_current())
-        {
-            Some(context) => protocol::build_request_body(
-                &config.base_url,
-                &config.model,
-                &context,
-                stream_enabled,
-                reasoning_effort,
-                role_prompt,
-            ),
-            None => Err(ErrorCode::Internal),
+            .and_then(|conversation| conversation.context_plan())
+        else {
+            self.current_request_id = None;
+            self.requests
+                .mark_result(request_id, RequestResult::Failed(ErrorCode::Internal));
+            self.fail_attempt(attempt_id, ErrorCode::Internal);
+            return;
         };
-        let body = match body {
+        if let Some(content) = RequestContent::from_plan(role_prompt, &plan) {
+            self.requests.attach_content(request_id, content);
+        }
+        let body = match protocol::build_request_body(
+            &config.base_url,
+            &config.model,
+            &plan.context_messages(),
+            stream_enabled,
+            reasoning_effort,
+            role_prompt,
+        ) {
             Ok(body) => body,
             Err(code) => {
+                self.current_request_id = None;
+                self.requests.mark_pre_write_rejected(request_id);
+                self.requests
+                    .mark_result(request_id, RequestResult::Failed(code));
                 self.fail_attempt(attempt_id, code);
                 return;
             }
         };
+        self.requests.attach_body(request_id, body.clone());
+        self.requests.mark_handed(request_id);
         if self
             .transport
-            .send(attempt_id, &config.endpoint_url, &body)
+            .send(request_id.get(), attempt_id, &config.endpoint_url, &body)
             .is_err()
         {
+            self.current_request_id = None;
+            self.requests
+                .mark_result(request_id, RequestResult::Failed(ErrorCode::Internal));
             self.fail_attempt(attempt_id, ErrorCode::Internal);
         }
     }
 
-    fn complete_attempt(&mut self, attempt_id: u64, content: String) {
+    fn complete_attempt(&mut self, attempt_id: u64, content: String) -> RequestResult {
         let Some(current) = self.conversation.clone() else {
-            return;
+            return RequestResult::Failed(ErrorCode::Internal);
         };
         let mut next = current;
         if next.complete_turn(attempt_id, content).is_err() {
-            return;
+            return RequestResult::Failed(ErrorCode::Internal);
         }
         if self.store.save(&next).is_ok() {
             self.conversation = Some(next);
             self.stream = None;
             self.stream_parser = None;
             self.attempt_stream = false;
+            RequestResult::Succeeded
         } else {
             // 回复未能落盘：丢弃回复，该轮按存储失败处理。
             self.fail_attempt(attempt_id, ErrorCode::Storage);
+            RequestResult::Failed(ErrorCode::Storage)
         }
     }
 
@@ -794,11 +1009,26 @@ mod tests {
     use super::*;
     use crate::chat::conversation::Role;
     use crate::chat::protocol::{ReasoningEffort, RolePromptUpdate};
+    use crate::chat::requests::SendStage;
     use serde_json::Value;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+
+    impl ChatController {
+        fn on_result(&mut self, attempt_id: u64, result_json: &str) {
+            if let Some(request_id) = self.request_id_for_attempt(attempt_id) {
+                self.on_request_result(request_id, result_json);
+            }
+        }
+
+        fn on_stream_data(&mut self, attempt_id: u64, data: &str) {
+            if let Some(request_id) = self.request_id_for_attempt(attempt_id) {
+                self.on_request_stream_data(request_id, data);
+            }
+        }
+    }
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -823,6 +1053,7 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct SendCall {
+        request_id: u64,
         attempt_id: u64,
         endpoint_url: String,
         request_body: String,
@@ -935,6 +1166,7 @@ mod tests {
     impl TransportGateway for TransportHandle {
         fn send(
             &mut self,
+            request_id: u64,
             attempt_id: u64,
             endpoint_url: &str,
             request_body: &str,
@@ -944,6 +1176,7 @@ mod tests {
                 return Err(());
             }
             fake.sends.push(SendCall {
+                request_id,
                 attempt_id,
                 endpoint_url: endpoint_url.to_string(),
                 request_body: request_body.to_string(),
@@ -4953,5 +5186,193 @@ mod tests {
         let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
         assert!(!disk.contains(role));
         assert!(!disk.contains("\"system\""));
+    }
+
+    #[test]
+    fn request_record_tracks_final_body_context_stages_and_retry_sequence() {
+        let mut harness = Harness::new(default_settings()).load();
+        assert_eq!(
+            harness.controller.send_message("first"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let first_send = harness.last_send();
+        let first_id = RequestId::new(first_send.request_id);
+        let first = harness.controller.request_detail(first_id.get()).unwrap();
+        assert_eq!(
+            first.body.as_deref(),
+            Some(first_send.request_body.as_str())
+        );
+        let content = first.content.as_ref().unwrap();
+        assert_eq!(content.system, None);
+        assert_eq!(content.current_input.content, "first");
+        assert!(content.history.is_empty());
+        assert!(content.unselected.is_empty());
+        assert_eq!(first.sequence, AttemptSequence::First);
+        assert_eq!(first.send_stage(), SendStage::Sending);
+        assert!(harness.controller.snapshot().request_revision > 0);
+        assert!(harness.controller.on_request_stage(first_id, "written"));
+        assert_eq!(
+            harness
+                .controller
+                .request_detail(first_id.get())
+                .unwrap()
+                .send_stage(),
+            SendStage::Written
+        );
+        assert!(harness.controller.on_request_stage(first_id, "response"));
+        assert_eq!(
+            harness
+                .controller
+                .request_detail(first_id.get())
+                .unwrap()
+                .send_stage(),
+            SendStage::ResponseReceived
+        );
+
+        harness.controller.on_result(1, &error_result("rejected"));
+        let first = harness.controller.request_detail(first_id.get()).unwrap();
+        assert_eq!(
+            first.result,
+            Some(RequestResult::Failed(ErrorCode::Rejected))
+        );
+        assert_eq!(first.send_stage(), SendStage::ResponseReceived);
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let second_send = harness.last_send();
+        let second_id = RequestId::new(second_send.request_id);
+        let second = harness.controller.request_detail(second_id.get()).unwrap();
+        assert_eq!(second.sequence, AttemptSequence::Retry(1));
+        assert_eq!(second.turn_number, 1);
+        assert_eq!(
+            second.content.as_ref().unwrap().current_input.content,
+            "first"
+        );
+        assert_eq!(harness.controller.request_list().entries.len(), 2);
+    }
+
+    #[test]
+    fn request_records_keep_the_role_used_by_each_attempt() {
+        let mut harness = Harness::new(ok_settings_with_role(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            "role-a",
+        ))
+        .load();
+        harness.controller.send_message("first");
+        let first_id = RequestId::new(harness.last_send().request_id);
+        harness.controller.on_result(1, &error_result("rejected"));
+        assert_eq!(
+            harness.controller.save_settings_with_role(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "key",
+                RolePromptUpdate::explicit("role-b"),
+            ),
+            SaveSettingsOutcome::Saved(ok_settings_with_role(
+                "https://api.deepseek.com",
+                "deepseek-flash",
+                "role-b",
+            ))
+        );
+        harness.controller.retry();
+        let second_id = RequestId::new(harness.last_send().request_id);
+        assert_eq!(
+            harness
+                .controller
+                .request_detail(first_id.get())
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .system
+                .as_deref(),
+            Some("role-a")
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_detail(second_id.get())
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .system
+                .as_deref(),
+            Some("role-b")
+        );
+    }
+
+    #[test]
+    fn stale_request_events_cannot_end_a_new_attempt() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("first");
+        let first_id = RequestId::new(harness.last_send().request_id);
+        harness.controller.on_result(1, &error_result("rejected"));
+        harness.controller.retry();
+        harness
+            .controller
+            .on_request_result(first_id, &success_result("late"));
+        assert_eq!(harness.controller.snapshot().messages().len(), 1);
+        assert!(harness.controller.snapshot().is_pending());
+        assert!(!harness.controller.expire_request(first_id));
+        assert!(harness.controller.snapshot().is_pending());
+    }
+
+    #[test]
+    fn request_log_evicts_oldest_and_keeps_retry_labels_stable() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("first");
+        let mut attempt = 1;
+        for _ in 0..10 {
+            harness
+                .controller
+                .on_result(attempt, &error_result("rejected"));
+            harness.controller.retry();
+            attempt += 1;
+        }
+        let list = harness.controller.request_list();
+        assert_eq!(list.entries.len(), 10);
+        assert!(list.has_evicted);
+        assert_eq!(
+            list.entries.first().unwrap().sequence,
+            AttemptSequence::Retry(10)
+        );
+        assert_eq!(
+            list.entries.last().unwrap().sequence,
+            AttemptSequence::Retry(1)
+        );
+        assert_eq!(attempt, 11);
+        harness
+            .controller
+            .on_result(attempt, &error_result("rejected"));
+        harness.controller.retry();
+        let list = harness.controller.request_list();
+        assert_eq!(list.entries.len(), 10);
+        assert_eq!(
+            list.entries.first().unwrap().sequence,
+            AttemptSequence::Retry(11)
+        );
+    }
+
+    #[test]
+    fn expire_request_marks_timeout_and_clears_current_request() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("first");
+        let request_id = RequestId::new(harness.last_send().request_id);
+        let before = harness.controller.snapshot().request_revision;
+        assert!(harness.controller.expire_request(request_id));
+        assert_eq!(
+            harness
+                .controller
+                .request_detail(request_id.get())
+                .unwrap()
+                .result,
+            Some(RequestResult::Failed(ErrorCode::Timeout))
+        );
+        assert!(harness.controller.current_request_id().is_none());
+        assert!(!harness.controller.expire_request(request_id));
+        assert!(harness.controller.snapshot().request_revision > before);
     }
 }

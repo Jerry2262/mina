@@ -3,9 +3,877 @@
 pub mod controller;
 pub mod conversation;
 pub mod protocol;
+pub mod requests;
 pub mod store;
 
 pub use self::controller::ChatSnapshot;
+
+/// 最近请求页的纯展示逻辑：轮次/尝试分组、参数与阶段文案。
+/// 不依赖界面，可在主机直接测试；数据只来自 `requests` 的只读查询结果。
+pub mod recent {
+    use super::conversation::{ErrorCode, PlannedMessage, Role, UnselectedReason, UnselectedTurns};
+    use super::protocol::ReasoningEffort;
+    use super::requests::{
+        AttemptSequence, HandoverState, RequestList, RequestParams, RequestRecord, RequestResult,
+        RequestSummary, SendStage, ServiceCategory, MAX_REQUESTS_PER_TIMELINE,
+    };
+
+    /// 当前选中的尝试；保留轮次与受理时固定的尝试序号，供记录不可用时继续显示。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Selection {
+        pub turn_number: u64,
+        pub request_id: u64,
+        pub sequence: AttemptSequence,
+    }
+
+    /// 一个轮次及其按尝试顺序（从旧到新）排列的尝试摘要。
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct TurnGroup {
+        pub turn_number: u64,
+        pub snippet: Option<String>,
+        pub attempts: Vec<RequestSummary>,
+    }
+
+    /// 同页尝试切换项；已选尝试不在列表时仍保留为不可用项。
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AttemptOption {
+        pub request_id: u64,
+        pub turn_number: u64,
+        pub sequence: AttemptSequence,
+        pub selected: bool,
+        pub available: bool,
+    }
+
+    /// 概览行与适用性说明；不包含基础地址或主机。
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Overview {
+        pub line: String,
+        pub note: Option<&'static str>,
+    }
+
+    pub fn retention_text() -> String {
+        format!("仅保留本次运行中最近 {MAX_REQUESTS_PER_TIMELINE} 次尝试")
+    }
+
+    /// 轮内尝试标签：受理时固定，淘汰不重排。
+    pub fn attempt_label(sequence: AttemptSequence) -> String {
+        match sequence {
+            AttemptSequence::First => "首次".to_string(),
+            AttemptSequence::Retry(n) => format!("重试 {n}"),
+            AttemptSequence::RetryUnknown => "重试（序号无法确认）".to_string(),
+        }
+    }
+
+    pub fn range_label(first: u64, last: u64) -> String {
+        if first == last {
+            format!("第 {first} 轮")
+        } else {
+            format!("第 {first}–{last} 轮")
+        }
+    }
+
+    fn collapse_whitespace(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    pub fn turn_label(turn_number: u64, snippet: Option<&str>) -> String {
+        match snippet
+            .map(collapse_whitespace)
+            .filter(|text| !text.is_empty())
+        {
+            Some(text) => format!("第 {turn_number} 轮 · {text}"),
+            None => format!("第 {turn_number} 轮"),
+        }
+    }
+
+    pub fn selection_for(summary: &RequestSummary) -> Selection {
+        Selection {
+            turn_number: summary.turn_number,
+            request_id: summary.id.get(),
+            sequence: summary.sequence,
+        }
+    }
+
+    pub fn default_selection(list: &RequestList) -> Option<Selection> {
+        list.entries.first().map(selection_for)
+    }
+
+    /// 空列表清空选择；已有选择保持不变（记录不可用也不自动改选）；否则选最新尝试。
+    pub fn reconcile_selection(
+        list: &RequestList,
+        current: Option<Selection>,
+    ) -> Option<Selection> {
+        if list.entries.is_empty() {
+            return None;
+        }
+        current.or_else(|| default_selection(list))
+    }
+
+    /// 按最近尝试倒序排列轮次；同轮尝试按受理顺序（从旧到新）排列。
+    pub fn group_turns(list: &RequestList) -> Vec<TurnGroup> {
+        let mut groups: Vec<TurnGroup> = Vec::new();
+        for summary in &list.entries {
+            if let Some(group) = groups
+                .iter_mut()
+                .find(|group| group.turn_number == summary.turn_number)
+            {
+                if group.snippet.is_none() {
+                    group.snippet = summary.snippet.clone();
+                }
+                group.attempts.push(summary.clone());
+            } else {
+                groups.push(TurnGroup {
+                    turn_number: summary.turn_number,
+                    snippet: summary.snippet.clone(),
+                    attempts: vec![summary.clone()],
+                });
+            }
+        }
+        for group in &mut groups {
+            group.attempts.reverse();
+        }
+        groups
+    }
+
+    /// 选中轮次的尝试切换项；已选尝试缺失时作为不可用项保留在最前（最旧）且不自动改选。
+    pub fn attempt_options(
+        groups: &[TurnGroup],
+        selection: Option<Selection>,
+    ) -> Vec<AttemptOption> {
+        let Some(selection) = selection else {
+            return Vec::new();
+        };
+        let mut options = Vec::new();
+        let mut selected_present = false;
+        if let Some(group) = groups
+            .iter()
+            .find(|group| group.turn_number == selection.turn_number)
+        {
+            for summary in &group.attempts {
+                let selected = summary.id.get() == selection.request_id;
+                selected_present |= selected;
+                options.push(AttemptOption {
+                    request_id: summary.id.get(),
+                    turn_number: summary.turn_number,
+                    sequence: summary.sequence,
+                    selected,
+                    available: true,
+                });
+            }
+        }
+        if !selected_present {
+            options.insert(
+                0,
+                AttemptOption {
+                    request_id: selection.request_id,
+                    turn_number: selection.turn_number,
+                    sequence: selection.sequence,
+                    selected: true,
+                    available: false,
+                },
+            );
+        }
+        options
+    }
+
+    pub fn selected_turn_label(groups: &[TurnGroup], selection: Option<Selection>) -> String {
+        let Some(selection) = selection else {
+            return "选择轮次".to_string();
+        };
+        match groups
+            .iter()
+            .find(|group| group.turn_number == selection.turn_number)
+        {
+            Some(group) => turn_label(group.turn_number, group.snippet.as_deref()),
+            None => turn_label(selection.turn_number, None),
+        }
+    }
+
+    pub fn speaker_label(role: Role) -> &'static str {
+        match role {
+            Role::User => "你/user",
+            Role::Assistant => "mina/assistant",
+        }
+    }
+
+    pub struct HistoryTurn<'a> {
+        pub turn_number: u64,
+        pub messages: Vec<&'a PlannedMessage>,
+    }
+
+    pub fn history_turns(history: &[PlannedMessage]) -> Vec<HistoryTurn<'_>> {
+        let mut turns: Vec<HistoryTurn<'_>> = Vec::new();
+        for message in history {
+            match turns.last_mut() {
+                Some(last) if last.turn_number == message.turn_number => {
+                    last.messages.push(message);
+                }
+                _ => turns.push(HistoryTurn {
+                    turn_number: message.turn_number,
+                    messages: vec![message],
+                }),
+            }
+        }
+        turns
+    }
+
+    fn merged_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (first, last) in ranges {
+            match merged.last_mut() {
+                Some((_, previous_last)) if first <= previous_last.saturating_add(1) => {
+                    *previous_last = (*previous_last).max(last);
+                }
+                _ => merged.push((first, last)),
+            }
+        }
+        merged
+    }
+
+    fn ranges_label(ranges: Vec<(u64, u64)>) -> Option<String> {
+        if ranges.is_empty() {
+            return None;
+        }
+        Some(
+            merged_ranges(ranges)
+                .into_iter()
+                .map(|(first, last)| range_label(first, last))
+                .collect::<Vec<_>>()
+                .join("、"),
+        )
+    }
+
+    pub fn history_range(history: &[PlannedMessage]) -> Option<String> {
+        ranges_label(
+            history
+                .iter()
+                .map(|message| (message.turn_number, message.turn_number))
+                .collect(),
+        )
+    }
+
+    pub fn history_status(history: &[PlannedMessage]) -> String {
+        history_range(history).unwrap_or_else(|| "无历史".to_string())
+    }
+
+    pub fn unselected_reason_text(reason: UnselectedReason) -> &'static str {
+        match reason {
+            UnselectedReason::IncompleteReply => "未获完整回复，跳过并继续向前",
+            UnselectedReason::BudgetStop => "超出预算，停止选取",
+            UnselectedReason::NotChecked => "未再检查",
+        }
+    }
+
+    pub fn unselected_range(unselected: &[UnselectedTurns]) -> Option<String> {
+        ranges_label(
+            unselected
+                .iter()
+                .map(|entry| (entry.first_turn, entry.last_turn))
+                .collect(),
+        )
+    }
+
+    pub fn unselected_status(unselected: &[UnselectedTurns]) -> String {
+        unselected_range(unselected).unwrap_or_else(|| "无".to_string())
+    }
+
+    fn effort_label(effort: ReasoningEffort) -> &'static str {
+        match effort {
+            ReasoningEffort::Low => "低",
+            ReasoningEffort::High => "高",
+            ReasoningEffort::Max => "最高",
+        }
+    }
+
+    pub fn reasoning_text(params: &RequestParams) -> String {
+        if params.model.trim().is_empty() {
+            return "无法确认".to_string();
+        }
+        match params.reasoning_effort {
+            Some(effort) => format!("思考{}（{}）", effort_label(effort), effort.as_str()),
+            None if params.reasoning_applicable() => "思考默认（未传参数）".to_string(),
+            None => "思考不适用（未传参数）".to_string(),
+        }
+    }
+
+    pub fn overview(params: &RequestParams) -> Overview {
+        let model = if params.model.trim().is_empty() {
+            "无法确认".to_string()
+        } else {
+            params.model.trim().to_string()
+        };
+        let service = match params.service {
+            ServiceCategory::Official => "官方",
+            ServiceCategory::Custom => "自定义",
+        };
+        let stream = if params.stream {
+            "流式开"
+        } else {
+            "流式关"
+        };
+        let reasoning = reasoning_text(params);
+        let line = format!("{model} · {stream} · {reasoning} · {service}");
+        let note = if params.model.trim().is_empty() {
+            None
+        } else if params.reasoning_effort.is_none() && !params.reasoning_applicable() {
+            Some("仅官方服务 + deepseek-flash 适用")
+        } else {
+            None
+        };
+        Overview { line, note }
+    }
+
+    /// 尚未交接且已有组成内容时只作预览；不标为已发出。
+    pub fn is_preview(record: &RequestRecord) -> bool {
+        record.handover == HandoverState::NotHanded && record.content.is_some()
+    }
+
+    /// 发送阶段主文案与补充证据说明；按最强可证实状态显示，不并列矛盾状态。
+    pub fn stage_text(record: &RequestRecord) -> (&'static str, Option<&'static str>) {
+        match record.send_stage() {
+            SendStage::Preparing => ("准备中", None),
+            SendStage::Sending => ("发送中", Some("未确认写出")),
+            SendStage::NotSent => ("未发出", None),
+            SendStage::Written => ("已写出", Some("未确认收到响应")),
+            SendStage::ResponseReceived => {
+                if record.written {
+                    ("收到响应", Some("已写出"))
+                } else {
+                    ("收到响应", Some("已写出无法确认"))
+                }
+            }
+            SendStage::Unknown => ("是否发出无法确认", Some("无法确认完整写出")),
+        }
+    }
+
+    /// 回复栏结果：等待、成功、被拒绝、中断或失败；与发送阶段独立。
+    pub fn reply_text(record: &RequestRecord) -> &'static str {
+        match record.result {
+            None => "等待",
+            Some(RequestResult::Succeeded) => "成功",
+            Some(RequestResult::Failed(code)) => match code {
+                ErrorCode::Rejected
+                | ErrorCode::Auth
+                | ErrorCode::RateLimited
+                | ErrorCode::Filtered
+                | ErrorCode::Busy
+                | ErrorCode::Config
+                | ErrorCode::NotConfigured => "被拒绝",
+                ErrorCode::Network
+                | ErrorCode::Timeout
+                | ErrorCode::Interrupted
+                | ErrorCode::Truncated => "中断",
+                _ => "失败",
+            },
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::chat::conversation::{ErrorCode, PlannedMessage, Role, UnselectedReason};
+        use crate::chat::protocol::ReasoningEffort;
+        use crate::chat::requests::{
+            AttemptSequence, HandoverState, RequestContent, RequestId, RequestParams,
+            RequestRecord, RequestResult, RequestSummary, SendStage, ServiceCategory,
+        };
+
+        fn params(
+            model: &str,
+            service: ServiceCategory,
+            stream: bool,
+            reasoning_effort: Option<ReasoningEffort>,
+        ) -> RequestParams {
+            RequestParams {
+                model: model.to_string(),
+                service,
+                stream,
+                reasoning_effort,
+            }
+        }
+
+        fn summary(
+            id: u64,
+            turn: u64,
+            sequence: AttemptSequence,
+            snippet: Option<&str>,
+        ) -> RequestSummary {
+            RequestSummary {
+                id: RequestId::new(id),
+                version: 1,
+                turn_number: turn,
+                sequence,
+                snippet: snippet.map(str::to_string),
+                stage: SendStage::ResponseReceived,
+                result: None,
+            }
+        }
+
+        fn content() -> RequestContent {
+            RequestContent {
+                system: Some("先问我一句。".to_string()),
+                history: Vec::new(),
+                current_input: PlannedMessage {
+                    role: Role::User,
+                    content: "那明天呢？".to_string(),
+                    turn_number: 6,
+                },
+                unselected: Vec::new(),
+            }
+        }
+
+        fn base_record() -> RequestRecord {
+            RequestRecord {
+                id: RequestId::new(1),
+                turn_number: 6,
+                attempt_id: 1,
+                sequence: AttemptSequence::First,
+                accepted_order: 1,
+                params: params("deepseek-flash", ServiceCategory::Official, true, None),
+                content: None,
+                body: None,
+                handover: HandoverState::NotHanded,
+                pre_write_rejected: false,
+                written: false,
+                response_received: false,
+                result: None,
+                version: 1,
+            }
+        }
+
+        fn message(role: Role, text: &str, turn_number: u64) -> PlannedMessage {
+            PlannedMessage {
+                role,
+                content: text.to_string(),
+                turn_number,
+            }
+        }
+
+        #[test]
+        fn attempt_labels_are_fixed() {
+            assert_eq!(attempt_label(AttemptSequence::First), "首次");
+            assert_eq!(attempt_label(AttemptSequence::Retry(1)), "重试 1");
+            assert_eq!(attempt_label(AttemptSequence::Retry(2)), "重试 2");
+            assert_eq!(
+                attempt_label(AttemptSequence::RetryUnknown),
+                "重试（序号无法确认）"
+            );
+        }
+
+        #[test]
+        fn turn_and_range_labels() {
+            assert_eq!(range_label(4, 4), "第 4 轮");
+            assert_eq!(range_label(4, 5), "第 4–5 轮");
+            assert_eq!(turn_label(6, Some("那明天呢？")), "第 6 轮 · 那明天呢？");
+            assert_eq!(
+                turn_label(6, Some("  那明天呢？\n ")),
+                "第 6 轮 · 那明天呢？"
+            );
+            assert_eq!(turn_label(6, None), "第 6 轮");
+            assert_eq!(turn_label(6, Some("   ")), "第 6 轮");
+        }
+
+        #[test]
+        fn turns_are_recent_first_and_attempts_oldest_first() {
+            let list = RequestList {
+                has_evicted: true,
+                entries: vec![
+                    summary(4, 6, AttemptSequence::Retry(1), Some("那明天呢？")),
+                    summary(3, 6, AttemptSequence::First, Some("那明天呢？")),
+                    summary(2, 5, AttemptSequence::First, Some("今晚散步，去哪儿好？")),
+                    summary(1, 4, AttemptSequence::First, Some("再去河边看看？")),
+                ],
+            };
+            let groups = group_turns(&list);
+            assert_eq!(
+                groups
+                    .iter()
+                    .map(|group| group.turn_number)
+                    .collect::<Vec<_>>(),
+                vec![6, 5, 4]
+            );
+            assert_eq!(
+                groups[0]
+                    .attempts
+                    .iter()
+                    .map(|attempt| attempt.id.get())
+                    .collect::<Vec<_>>(),
+                vec![3, 4]
+            );
+            assert_eq!(
+                groups[0]
+                    .attempts
+                    .iter()
+                    .map(|attempt| attempt_label(attempt.sequence))
+                    .collect::<Vec<_>>(),
+                vec!["首次", "重试 1"]
+            );
+            assert_eq!(groups[0].snippet.as_deref(), Some("那明天呢？"));
+            assert_eq!(groups[1].attempts.len(), 1);
+        }
+
+        #[test]
+        fn selection_defaults_to_latest_and_keeps_existing() {
+            let list = RequestList {
+                has_evicted: false,
+                entries: vec![
+                    summary(4, 6, AttemptSequence::Retry(1), Some("那明天呢？")),
+                    summary(2, 5, AttemptSequence::First, Some("今晚散步，去哪儿好？")),
+                ],
+            };
+            let latest = default_selection(&list).unwrap();
+            assert_eq!(
+                latest,
+                Selection {
+                    turn_number: 6,
+                    request_id: 4,
+                    sequence: AttemptSequence::Retry(1),
+                }
+            );
+            assert_eq!(reconcile_selection(&list, None), Some(latest));
+            let stale = Selection {
+                turn_number: 1,
+                request_id: 99,
+                sequence: AttemptSequence::First,
+            };
+            assert_eq!(reconcile_selection(&list, Some(stale)), Some(stale));
+            let empty = RequestList {
+                has_evicted: false,
+                entries: Vec::new(),
+            };
+            assert_eq!(reconcile_selection(&empty, Some(stale)), None);
+        }
+
+        #[test]
+        fn attempt_options_keep_unavailable_selection() {
+            let list = RequestList {
+                has_evicted: true,
+                entries: vec![
+                    summary(4, 6, AttemptSequence::Retry(1), Some("那明天呢？")),
+                    summary(3, 6, AttemptSequence::First, Some("那明天呢？")),
+                    summary(2, 5, AttemptSequence::First, Some("今晚散步，去哪儿好？")),
+                ],
+            };
+            let groups = group_turns(&list);
+            let options = attempt_options(
+                &groups,
+                Some(Selection {
+                    turn_number: 6,
+                    request_id: 3,
+                    sequence: AttemptSequence::First,
+                }),
+            );
+            assert_eq!(options.len(), 2);
+            assert_eq!(options[0].request_id, 3);
+            assert!(options[0].selected && options[0].available);
+            assert_eq!(options[1].request_id, 4);
+            assert!(!options[1].selected && options[1].available);
+
+            let missing = Selection {
+                turn_number: 6,
+                request_id: 99,
+                sequence: AttemptSequence::Retry(2),
+            };
+            let options = attempt_options(&groups, Some(missing));
+            assert_eq!(options.len(), 3);
+            assert_eq!(options[0].request_id, 99);
+            assert!(options[0].selected && !options[0].available);
+            assert_eq!(options[0].sequence, AttemptSequence::Retry(2));
+            assert_eq!(options[1].request_id, 3);
+            assert_eq!(options[2].request_id, 4);
+
+            let missing_turn = Selection {
+                turn_number: 9,
+                request_id: 100,
+                sequence: AttemptSequence::RetryUnknown,
+            };
+            let options = attempt_options(&groups, Some(missing_turn));
+            assert_eq!(options.len(), 1);
+            assert_eq!(options[0].request_id, 100);
+            assert!(options[0].selected && !options[0].available);
+            assert!(attempt_options(&groups, None).is_empty());
+        }
+
+        #[test]
+        fn selected_turn_label_uses_snippet_or_number() {
+            let list = RequestList {
+                has_evicted: false,
+                entries: vec![
+                    summary(4, 6, AttemptSequence::Retry(1), Some("那明天呢？")),
+                    summary(3, 6, AttemptSequence::First, Some("那明天呢？")),
+                ],
+            };
+            let groups = group_turns(&list);
+            assert_eq!(
+                selected_turn_label(
+                    &groups,
+                    Some(Selection {
+                        turn_number: 6,
+                        request_id: 4,
+                        sequence: AttemptSequence::Retry(1),
+                    })
+                ),
+                "第 6 轮 · 那明天呢？"
+            );
+            assert_eq!(
+                selected_turn_label(
+                    &groups,
+                    Some(Selection {
+                        turn_number: 9,
+                        request_id: 100,
+                        sequence: AttemptSequence::First,
+                    })
+                ),
+                "第 9 轮"
+            );
+            assert_eq!(selected_turn_label(&groups, None), "选择轮次");
+        }
+
+        #[test]
+        fn overview_shows_model_service_stream_and_reasoning() {
+            let official = overview(&params(
+                "deepseek-flash",
+                ServiceCategory::Official,
+                true,
+                None,
+            ));
+            assert_eq!(
+                official.line,
+                "deepseek-flash · 流式开 · 思考默认（未传参数） · 官方"
+            );
+            assert_eq!(official.note, None);
+
+            let high = overview(&params(
+                "deepseek-flash",
+                ServiceCategory::Official,
+                true,
+                Some(ReasoningEffort::High),
+            ));
+            assert_eq!(high.line, "deepseek-flash · 流式开 · 思考高（high） · 官方");
+            assert_eq!(high.note, None);
+
+            let low = overview(&params(
+                "deepseek-flash",
+                ServiceCategory::Official,
+                false,
+                Some(ReasoningEffort::Low),
+            ));
+            assert_eq!(low.line, "deepseek-flash · 流式关 · 思考低（low） · 官方");
+
+            let max = overview(&params(
+                "deepseek-flash",
+                ServiceCategory::Official,
+                true,
+                Some(ReasoningEffort::Max),
+            ));
+            assert_eq!(max.line, "deepseek-flash · 流式开 · 思考最高（max） · 官方");
+
+            let custom = overview(&params(
+                "deepseek-flash",
+                ServiceCategory::Custom,
+                true,
+                None,
+            ));
+            assert_eq!(
+                custom.line,
+                "deepseek-flash · 流式开 · 思考不适用（未传参数） · 自定义"
+            );
+            assert_eq!(custom.note, Some("仅官方服务 + deepseek-flash 适用"));
+
+            let other_model = overview(&params(
+                "deepseek-chat",
+                ServiceCategory::Official,
+                true,
+                None,
+            ));
+            assert_eq!(
+                other_model.line,
+                "deepseek-chat · 流式开 · 思考不适用（未传参数） · 官方"
+            );
+            assert_eq!(other_model.note, Some("仅官方服务 + deepseek-flash 适用"));
+
+            let unknown = overview(&params("", ServiceCategory::Official, true, None));
+            assert_eq!(unknown.line, "无法确认 · 流式开 · 无法确认 · 官方");
+            assert_eq!(unknown.note, None);
+        }
+
+        #[test]
+        fn stage_text_follows_strongest_evidence() {
+            let mut record = base_record();
+            assert_eq!(stage_text(&record), ("准备中", None));
+            assert!(!is_preview(&record));
+            record.content = Some(content());
+            assert!(is_preview(&record));
+            record.handover = HandoverState::Handed;
+            assert_eq!(stage_text(&record), ("发送中", Some("未确认写出")));
+            assert!(!is_preview(&record));
+            record.written = true;
+            assert_eq!(stage_text(&record), ("已写出", Some("未确认收到响应")));
+            record.response_received = true;
+            assert_eq!(stage_text(&record), ("收到响应", Some("已写出")));
+            record.response_received = false;
+            record.written = false;
+            record.result = Some(RequestResult::Succeeded);
+            assert_eq!(stage_text(&record), ("收到响应", Some("已写出无法确认")));
+
+            let mut record = base_record();
+            record.handover = HandoverState::Handed;
+            record.result = Some(RequestResult::Failed(ErrorCode::Network));
+            assert_eq!(
+                stage_text(&record),
+                ("是否发出无法确认", Some("无法确认完整写出"))
+            );
+
+            let mut record = base_record();
+            record.result = Some(RequestResult::Failed(ErrorCode::Internal));
+            assert_eq!(stage_text(&record), ("未发出", None));
+            record.content = Some(content());
+            assert!(is_preview(&record));
+
+            let mut record = base_record();
+            record.content = Some(content());
+            record.handover = HandoverState::Handed;
+            record.pre_write_rejected = true;
+            assert_eq!(stage_text(&record), ("未发出", None));
+            assert!(!is_preview(&record));
+
+            let mut record = base_record();
+            record.handover = HandoverState::Handed;
+            record.result = Some(RequestResult::Failed(ErrorCode::Busy));
+            assert_eq!(stage_text(&record), ("未发出", None));
+
+            let mut record = base_record();
+            record.handover = HandoverState::Handed;
+            record.result = Some(RequestResult::Failed(ErrorCode::Rejected));
+            assert_eq!(stage_text(&record), ("收到响应", Some("已写出无法确认")));
+        }
+
+        #[test]
+        fn reply_text_maps_results() {
+            let mut record = base_record();
+            assert_eq!(reply_text(&record), "等待");
+            record.result = Some(RequestResult::Succeeded);
+            assert_eq!(reply_text(&record), "成功");
+            for code in [
+                ErrorCode::Rejected,
+                ErrorCode::Auth,
+                ErrorCode::RateLimited,
+                ErrorCode::Filtered,
+                ErrorCode::Busy,
+                ErrorCode::Config,
+                ErrorCode::NotConfigured,
+            ] {
+                record.result = Some(RequestResult::Failed(code));
+                assert_eq!(reply_text(&record), "被拒绝", "{code:?}");
+            }
+            for code in [
+                ErrorCode::Network,
+                ErrorCode::Timeout,
+                ErrorCode::Interrupted,
+                ErrorCode::Truncated,
+            ] {
+                record.result = Some(RequestResult::Failed(code));
+                assert_eq!(reply_text(&record), "中断", "{code:?}");
+            }
+            for code in [
+                ErrorCode::NotFound,
+                ErrorCode::Server,
+                ErrorCode::Redirect,
+                ErrorCode::TooLarge,
+                ErrorCode::InvalidResponse,
+                ErrorCode::Storage,
+                ErrorCode::Internal,
+            ] {
+                record.result = Some(RequestResult::Failed(code));
+                assert_eq!(reply_text(&record), "失败", "{code:?}");
+            }
+        }
+
+        #[test]
+        fn history_turns_and_status() {
+            let history = vec![
+                message(Role::User, "u4", 4),
+                message(Role::Assistant, "a4", 4),
+                message(Role::User, "u5", 5),
+                message(Role::Assistant, "a5", 5),
+            ];
+            let turns = history_turns(&history);
+            assert_eq!(turns.len(), 2);
+            assert_eq!(turns[0].turn_number, 4);
+            assert_eq!(turns[0].messages.len(), 2);
+            assert_eq!(turns[0].messages[0].content, "u4");
+            assert_eq!(turns[0].messages[1].role, Role::Assistant);
+            assert_eq!(turns[1].turn_number, 5);
+            assert_eq!(history_status(&history), "第 4–5 轮");
+            assert_eq!(history_status(&[message(Role::User, "u6", 6)]), "第 6 轮");
+            assert_eq!(
+                history_status(&[
+                    message(Role::User, "u2", 2),
+                    message(Role::User, "u4", 4),
+                    message(Role::Assistant, "a4", 4),
+                    message(Role::User, "u5", 5),
+                ]),
+                "第 2 轮、第 4–5 轮"
+            );
+            assert_eq!(history_status(&[]), "无历史");
+            assert_eq!(speaker_label(Role::User), "你/user");
+            assert_eq!(speaker_label(Role::Assistant), "mina/assistant");
+        }
+
+        #[test]
+        fn unselected_ranges_and_reasons() {
+            let unselected = vec![
+                UnselectedTurns {
+                    first_turn: 3,
+                    last_turn: 3,
+                    reason: UnselectedReason::BudgetStop,
+                },
+                UnselectedTurns {
+                    first_turn: 1,
+                    last_turn: 2,
+                    reason: UnselectedReason::NotChecked,
+                },
+            ];
+            assert_eq!(unselected_range(&unselected).as_deref(), Some("第 1–3 轮"));
+            assert_eq!(unselected_status(&unselected), "第 1–3 轮");
+            assert_eq!(unselected_status(&[]), "无");
+            let non_contiguous = vec![
+                UnselectedTurns {
+                    first_turn: 4,
+                    last_turn: 4,
+                    reason: UnselectedReason::IncompleteReply,
+                },
+                UnselectedTurns {
+                    first_turn: 1,
+                    last_turn: 2,
+                    reason: UnselectedReason::NotChecked,
+                },
+            ];
+            assert_eq!(
+                unselected_range(&non_contiguous).as_deref(),
+                Some("第 1–2 轮、第 4 轮")
+            );
+            assert_eq!(
+                unselected_reason_text(UnselectedReason::IncompleteReply),
+                "未获完整回复，跳过并继续向前"
+            );
+            assert_eq!(
+                unselected_reason_text(UnselectedReason::BudgetStop),
+                "超出预算，停止选取"
+            );
+            assert_eq!(
+                unselected_reason_text(UnselectedReason::NotChecked),
+                "未再检查"
+            );
+        }
+
+        #[test]
+        fn retention_text_uses_limit() {
+            assert_eq!(retention_text(), "仅保留本次运行中最近 10 次尝试");
+        }
+    }
+}
 
 #[cfg(target_os = "android")]
 mod android;
@@ -13,10 +881,10 @@ mod android;
 mod ui;
 
 #[cfg(target_os = "android")]
-pub use ui::{ChatPage, SettingsPage};
+pub use ui::{ChatPage, RecentRequestsPage, SettingsPage};
 
 #[cfg(target_os = "android")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(target_os = "android")]
 use tokio::sync::{mpsc, oneshot};
@@ -33,6 +901,8 @@ use self::controller::{
 };
 #[cfg(target_os = "android")]
 use self::protocol::{ReasoningEffortUpdate, RolePromptUpdate};
+#[cfg(target_os = "android")]
+use self::requests::{RequestId, RequestList, RequestRecord};
 #[cfg(target_os = "android")]
 use self::store::Store;
 
@@ -55,25 +925,64 @@ enum Command {
         reply: oneshot::Sender<SaveSettingsOutcome>,
     },
     StreamData {
-        attempt_id: u64,
+        request_id: u64,
         data: String,
     },
     FlushStream {
-        attempt_id: u64,
+        request_id: u64,
     },
     Result {
-        attempt_id: u64,
+        request_id: u64,
         result_json: String,
     },
-    Expire {
-        attempt_id: u64,
+    Stage {
+        request_id: u64,
+        stage: String,
     },
+    Expire {
+        request_id: u64,
+    },
+    RequestList {
+        reply: oneshot::Sender<RequestList>,
+    },
+    RequestDetail {
+        id: u64,
+        reply: oneshot::Sender<Option<RequestRecord>>,
+    },
+}
+
+/// 快照订阅枢纽：保留最新快照并广播给所有当前订阅者。
+/// 新订阅立即获得当前快照；页面重建后重新订阅不会丢失初始或当前状态。
+#[cfg(target_os = "android")]
+#[derive(Default)]
+struct SnapshotHub {
+    latest: Option<ChatSnapshot>,
+    subscribers: Vec<mpsc::UnboundedSender<ChatSnapshot>>,
+}
+
+#[cfg(target_os = "android")]
+impl SnapshotHub {
+    fn publish(&mut self, snapshot: ChatSnapshot) {
+        self.latest = Some(snapshot.clone());
+        self.subscribers
+            .retain(|sender| sender.send(snapshot.clone()).is_ok());
+    }
+
+    fn subscribe(&mut self) -> mpsc::UnboundedReceiver<ChatSnapshot> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.subscribers.retain(|sender| !sender.is_closed());
+        if let Some(latest) = &self.latest {
+            let _ = sender.send(latest.clone());
+        }
+        self.subscribers.push(sender);
+        receiver
+    }
 }
 
 #[cfg(target_os = "android")]
 struct Runtime {
     cmd_tx: mpsc::UnboundedSender<Command>,
-    ui_rx: Mutex<Option<mpsc::UnboundedReceiver<ChatSnapshot>>>,
+    hub: Arc<Mutex<SnapshotHub>>,
 }
 
 #[cfg(target_os = "android")]
@@ -82,28 +991,32 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 /// 首次进入对话页时启动进程内工作线程并读取本机对话与配置；只启动一次。
 /// 冷启动直接进入对话主界面，因此启动时会读取本机配置摘要（不发起网络请求）。
 #[cfg(target_os = "android")]
-pub fn start() -> Option<mpsc::UnboundedReceiver<ChatSnapshot>> {
-    let runtime = RUNTIME.get_or_init(|| {
+fn runtime() -> &'static Runtime {
+    RUNTIME.get_or_init(|| {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+        let hub = Arc::new(Mutex::new(SnapshotHub::default()));
+        let worker_hub = hub.clone();
         let worker_cmd_tx = cmd_tx.clone();
         let store = Store::new(crate::platform::no_backup_dir().join("chat"));
         let _ = std::thread::Builder::new()
             .name("mina-chat".to_string())
-            .spawn(move || worker_loop(store, cmd_rx, ui_tx, worker_cmd_tx));
-        Runtime {
-            cmd_tx,
-            ui_rx: Mutex::new(Some(ui_rx)),
-        }
-    });
-    runtime.ui_rx.lock().ok()?.take()
+            .spawn(move || worker_loop(store, cmd_rx, worker_hub, worker_cmd_tx));
+        Runtime { cmd_tx, hub }
+    })
+}
+
+/// 注册新的快照订阅；可重复调用（页面重建后重新订阅），立即取得当前快照。
+#[cfg(target_os = "android")]
+pub fn start() -> Option<mpsc::UnboundedReceiver<ChatSnapshot>> {
+    let runtime = runtime();
+    runtime.hub.lock().ok().map(|mut hub| hub.subscribe())
 }
 
 #[cfg(target_os = "android")]
 fn worker_loop(
     store: Store,
     mut cmd_rx: mpsc::UnboundedReceiver<Command>,
-    ui_tx: mpsc::UnboundedSender<ChatSnapshot>,
+    hub: Arc<Mutex<SnapshotHub>>,
     cmd_tx: mpsc::UnboundedSender<Command>,
 ) {
     let mut controller = ChatController::new(
@@ -112,7 +1025,7 @@ fn worker_loop(
         Box::new(android::AndroidTransportGateway),
     );
     let initial = controller.load();
-    let _ = ui_tx.send(initial.clone());
+    hub_publish(&hub, initial.clone());
     let mut last_sent = initial;
     let mut last_stream_emit: Option<Instant> = None;
     let mut flush_pending: Option<u64> = None;
@@ -120,30 +1033,34 @@ fn worker_loop(
         match command {
             Command::Send { text, reply } => {
                 let outcome = controller.send_message(&text);
-                if let SendOutcome::Accepted { attempt_id } = outcome {
+                if let SendOutcome::Accepted { .. } = outcome {
                     last_stream_emit = None;
                     flush_pending = None;
-                    schedule_expiry(
-                        cmd_tx.clone(),
-                        attempt_id,
-                        controller.pending_stream_enabled(),
-                    );
+                    if let Some(request_id) = controller.current_request_id() {
+                        schedule_expiry(
+                            cmd_tx.clone(),
+                            request_id.get(),
+                            controller.pending_stream_enabled(),
+                        );
+                    }
                 }
-                publish_snapshot(&ui_tx, &mut last_sent, &controller);
+                publish_snapshot(&hub, &mut last_sent, &controller);
                 let _ = reply.send(outcome);
             }
             Command::Retry { reply } => {
                 let outcome = controller.retry();
-                if let RetryOutcome::Accepted { attempt_id } = outcome {
+                if let RetryOutcome::Accepted { .. } = outcome {
                     last_stream_emit = None;
                     flush_pending = None;
-                    schedule_expiry(
-                        cmd_tx.clone(),
-                        attempt_id,
-                        controller.pending_stream_enabled(),
-                    );
+                    if let Some(request_id) = controller.current_request_id() {
+                        schedule_expiry(
+                            cmd_tx.clone(),
+                            request_id.get(),
+                            controller.pending_stream_enabled(),
+                        );
+                    }
                 }
-                publish_snapshot(&ui_tx, &mut last_sent, &controller);
+                publish_snapshot(&hub, &mut last_sent, &controller);
                 let _ = reply.send(outcome);
             }
             Command::SaveSettings {
@@ -163,11 +1080,11 @@ fn worker_loop(
                     reasoning_effort,
                     role_prompt,
                 );
-                publish_snapshot(&ui_tx, &mut last_sent, &controller);
+                publish_snapshot(&hub, &mut last_sent, &controller);
                 let _ = reply.send(outcome);
             }
-            Command::StreamData { attempt_id, data } => {
-                controller.on_stream_data(attempt_id, &data);
+            Command::StreamData { request_id, data } => {
+                controller.on_request_stream_data(RequestId::new(request_id), &data);
                 let snapshot = controller.snapshot();
                 if snapshot != last_sent {
                     let now = Instant::now();
@@ -175,47 +1092,58 @@ fn worker_loop(
                         now.duration_since(last) >= STREAM_FLUSH_INTERVAL
                     });
                     if due {
-                        let _ = ui_tx.send(snapshot.clone());
+                        hub_publish(&hub, snapshot.clone());
                         last_sent = snapshot;
                         last_stream_emit = Some(now);
                         flush_pending = None;
-                    } else if flush_pending != Some(attempt_id) {
-                        schedule_flush(cmd_tx.clone(), attempt_id);
-                        flush_pending = Some(attempt_id);
+                    } else if flush_pending != Some(request_id) {
+                        schedule_flush(cmd_tx.clone(), request_id);
+                        flush_pending = Some(request_id);
                     }
                 }
             }
-            Command::FlushStream { attempt_id } => {
+            Command::FlushStream { request_id } => {
                 let due = last_stream_emit.map_or(true, |last| {
                     Instant::now().duration_since(last) >= STREAM_FLUSH_INTERVAL
                 });
-                if due && flush_pending == Some(attempt_id) {
+                if due && flush_pending == Some(request_id) {
                     flush_pending = None;
                     let snapshot = controller.snapshot();
                     if snapshot != last_sent {
-                        let _ = ui_tx.send(snapshot.clone());
+                        hub_publish(&hub, snapshot.clone());
                         last_sent = snapshot;
                         last_stream_emit = Some(Instant::now());
                     }
                 }
             }
             Command::Result {
-                attempt_id,
+                request_id,
                 result_json,
             } => {
-                controller.on_result(attempt_id, &result_json);
+                controller.on_request_result(RequestId::new(request_id), &result_json);
                 if !controller.pending_stream_enabled() {
                     last_stream_emit = None;
                     flush_pending = None;
                 }
-                publish_snapshot(&ui_tx, &mut last_sent, &controller);
+                publish_snapshot(&hub, &mut last_sent, &controller);
             }
-            Command::Expire { attempt_id } => {
-                if controller.expire_attempt(attempt_id) {
+            Command::Stage { request_id, stage } => {
+                if controller.on_request_stage(RequestId::new(request_id), &stage) {
+                    publish_snapshot(&hub, &mut last_sent, &controller);
+                }
+            }
+            Command::Expire { request_id } => {
+                if controller.expire_request(RequestId::new(request_id)) {
                     last_stream_emit = None;
                     flush_pending = None;
-                    publish_snapshot(&ui_tx, &mut last_sent, &controller);
+                    publish_snapshot(&hub, &mut last_sent, &controller);
                 }
+            }
+            Command::RequestList { reply } => {
+                let _ = reply.send(controller.request_list());
+            }
+            Command::RequestDetail { id, reply } => {
+                let _ = reply.send(controller.request_detail(id).cloned());
             }
         }
     }
@@ -223,36 +1151,61 @@ fn worker_loop(
 
 /// 兜底计时：非流式 100 秒（传输层 90 秒 + 余量）；流式 310 秒（总时限 300 秒 + 余量）。
 #[cfg(target_os = "android")]
-fn schedule_expiry(cmd_tx: mpsc::UnboundedSender<Command>, attempt_id: u64, streaming: bool) {
+fn schedule_expiry(cmd_tx: mpsc::UnboundedSender<Command>, request_id: u64, streaming: bool) {
     let wait = if streaming { 310 } else { 100 };
     let _ = std::thread::Builder::new()
         .name("mina-chat-timer".to_string())
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(wait));
-            let _ = cmd_tx.send(Command::Expire { attempt_id });
+            let _ = cmd_tx.send(Command::Expire { request_id });
         });
 }
 
 /// 合并高频流式增量：约 50ms 发一次刷新，首段与终态立即刷新。
 #[cfg(target_os = "android")]
-fn schedule_flush(cmd_tx: mpsc::UnboundedSender<Command>, attempt_id: u64) {
+fn schedule_flush(cmd_tx: mpsc::UnboundedSender<Command>, request_id: u64) {
     let _ = std::thread::Builder::new()
         .name("mina-chat-flush".to_string())
         .spawn(move || {
             std::thread::sleep(STREAM_FLUSH_INTERVAL);
-            let _ = cmd_tx.send(Command::FlushStream { attempt_id });
+            let _ = cmd_tx.send(Command::FlushStream { request_id });
         });
 }
 
 #[cfg(target_os = "android")]
+fn hub_publish(hub: &Mutex<SnapshotHub>, snapshot: ChatSnapshot) {
+    if let Ok(mut hub) = hub.lock() {
+        hub.publish(snapshot);
+    }
+}
+
+#[cfg(target_os = "android")]
 fn publish_snapshot(
-    ui_tx: &mpsc::UnboundedSender<ChatSnapshot>,
+    hub: &Mutex<SnapshotHub>,
     last_sent: &mut ChatSnapshot,
     controller: &ChatController,
 ) {
     let snapshot = controller.snapshot();
-    let _ = ui_tx.send(snapshot.clone());
+    hub_publish(hub, snapshot.clone());
     *last_sent = snapshot;
+}
+
+#[cfg(target_os = "android")]
+/// 只读查询当前角色时间线的最近请求摘要；不触发模型请求、不改变选择。
+pub fn request_list() -> oneshot::Receiver<RequestList> {
+    let (reply, rx) = oneshot::channel();
+    let runtime = runtime();
+    let _ = runtime.cmd_tx.send(Command::RequestList { reply });
+    rx
+}
+
+#[cfg(target_os = "android")]
+/// 只读查询当前角色时间线某条请求的详情；记录不可用时返回 None。
+pub fn request_detail(id: u64) -> oneshot::Receiver<Option<RequestRecord>> {
+    let (reply, rx) = oneshot::channel();
+    let runtime = runtime();
+    let _ = runtime.cmd_tx.send(Command::RequestDetail { id, reply });
+    rx
 }
 
 #[cfg(target_os = "android")]
@@ -405,21 +1358,29 @@ pub fn request_save_settings_with_stream_and_effort_and_role(
 
 /// Kotlin 流式数据回调只快速入队；工作线程按顺序合并刷新。
 #[cfg(target_os = "android")]
-pub(super) fn enqueue_stream_data(attempt_id: u64, data: String) {
+pub(super) fn enqueue_stream_data(request_id: u64, data: String) {
     if let Some(runtime) = RUNTIME.get() {
         let _ = runtime
             .cmd_tx
-            .send(Command::StreamData { attempt_id, data });
+            .send(Command::StreamData { request_id, data });
     }
 }
 
 /// Kotlin 传输回调只快速入队；工作线程按顺序处理，不阻塞、不碰界面。
 #[cfg(target_os = "android")]
-pub(super) fn enqueue_result(attempt_id: u64, result_json: String) {
+pub(super) fn enqueue_result(request_id: u64, result_json: String) {
     if let Some(runtime) = RUNTIME.get() {
         let _ = runtime.cmd_tx.send(Command::Result {
-            attempt_id,
+            request_id,
             result_json,
         });
+    }
+}
+
+/// Kotlin 阶段证据回调只快速入队；不携带正文或密钥。
+#[cfg(target_os = "android")]
+pub(super) fn enqueue_stage(request_id: u64, stage: String) {
+    if let Some(runtime) = RUNTIME.get() {
+        let _ = runtime.cmd_tx.send(Command::Stage { request_id, stage });
     }
 }

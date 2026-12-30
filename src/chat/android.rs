@@ -1,5 +1,5 @@
 //! 聊天 JNI 适配：注册 Kotlin `ChatBridge`、调用设置/传输方法、接收流式数据与异步结果并入队。
-//! 只传 JSON 与尝试编号；JNI 失败/异常映射为固定状态或错误，不记录正文。
+//! 只传 JSON、请求标识、尝试编号与固定阶段名；JNI 失败/异常映射为固定状态或错误，不记录正文。
 //!
 //! 与 Kotlin 侧一致的契约（包 `com.jerry.mina.chat`）：
 //! - `MainActivity.nativeRegisterChatBridge(bridge: ChatBridge)`：Rust 保存全局引用。
@@ -9,12 +9,13 @@
 //! - `ChatBridge.saveSettings(requestJson: String): String`：请求
 //!   `{baseUrl, model, apiKey?, streamEnabled?}`，响应 `{ok:true, summary}` 或
 //!   `{ok:false, error:"invalid"|"key_required"|"storage"}`。
-//! - `ChatBridge.send(attemptId: Long, endpointUrl: String, requestBody: String): Unit`：
+//! - `ChatBridge.send(requestId: Long, attemptId: Long, endpointUrl: String, requestBody: String): Unit`：
 //!   异步发起，之后恰好一次终态回调；完整 JSON 为 `{ok:true, body}`，SSE 为 `{ok:true}`，
 //!   失败为 `{ok:false, error}`。SSE 的每个 data 负载（含 `[DONE]`）先经
-//!   `nativeOnStreamData(attemptId, data)` 转发；终态后不再转发数据。
-//! - Rust 导出 `ChatBridge.nativeOnStreamData(attemptId: Long, data: String)` 与
-//!   `ChatBridge.nativeOnResult(attemptId: Long, resultJson: String)`：只快速入队。
+//!   `nativeOnStreamData(requestId, data)` 转发；终态后不再转发数据。
+//! - Rust 导出 `ChatBridge.nativeOnStreamData(requestId: Long, data: String)` 与
+//!   `ChatBridge.nativeOnResult(requestId: Long, resultJson: String)`：只快速入队。
+//! - 阶段证据经 `nativeOnStage(requestId, stage)` 转发，阶段为 `pre_write`/`written`/`response`。
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
@@ -68,17 +69,17 @@ fn register_bridge(env: &JNIEnv, bridge: &JObject) -> Result<(), ()> {
     Ok(())
 }
 
-/// ChatBridge.nativeOnResult(attemptId: Long, resultJson: String)
+/// ChatBridge.nativeOnResult(requestId: Long, resultJson: String)
 /// 只复制字符串并入队；跨 FFI 捕获 panic，不阻塞、不回调 Kotlin、不碰界面。
 #[no_mangle]
 pub extern "system" fn Java_com_jerry_mina_chat_ChatBridge_nativeOnResult(
     mut env: JNIEnv,
     _this: JObject,
-    attempt_id: jlong,
+    request_id: jlong,
     result_json: JString,
 ) {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        if attempt_id <= 0 {
+        if request_id <= 0 {
             return;
         }
         let json: String = match env.get_string(&result_json) {
@@ -88,24 +89,24 @@ pub extern "system" fn Java_com_jerry_mina_chat_ChatBridge_nativeOnResult(
                 r#"{"ok":false,"error":"internal"}"#.to_string()
             }
         };
-        super::enqueue_result(attempt_id as u64, json);
+        super::enqueue_result(request_id as u64, json);
     }));
     if result.is_err() {
         let _ = env.exception_clear();
     }
 }
 
-/// ChatBridge.nativeOnStreamData(attemptId: Long, data: String)
+/// ChatBridge.nativeOnStreamData(requestId: Long, data: String)
 /// 只复制字符串并入队；跨 FFI 捕获 panic，不阻塞、不回调 Kotlin、不碰界面、不记录正文。
 #[no_mangle]
 pub extern "system" fn Java_com_jerry_mina_chat_ChatBridge_nativeOnStreamData(
     mut env: JNIEnv,
     _this: JObject,
-    attempt_id: jlong,
+    request_id: jlong,
     data: JString,
 ) {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        if attempt_id <= 0 {
+        if request_id <= 0 {
             return;
         }
         let data: String = match env.get_string(&data) {
@@ -113,13 +114,40 @@ pub extern "system" fn Java_com_jerry_mina_chat_ChatBridge_nativeOnStreamData(
             Err(_) => {
                 let _ = env.exception_clear();
                 super::enqueue_result(
-                    attempt_id as u64,
+                    request_id as u64,
                     r#"{"ok":false,"error":"internal"}"#.to_string(),
                 );
                 return;
             }
         };
-        super::enqueue_stream_data(attempt_id as u64, data);
+        super::enqueue_stream_data(request_id as u64, data);
+    }));
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+}
+
+/// ChatBridge.nativeOnStage(requestId: Long, stage: String)
+/// 只转发阶段名；阶段事实不携带正文、响应、请求头或密钥。
+#[no_mangle]
+pub extern "system" fn Java_com_jerry_mina_chat_ChatBridge_nativeOnStage(
+    mut env: JNIEnv,
+    _this: JObject,
+    request_id: jlong,
+    stage: JString,
+) {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if request_id <= 0 {
+            return;
+        }
+        let stage: String = match env.get_string(&stage) {
+            Ok(text) => text.into(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                return;
+            }
+        };
+        super::enqueue_stage(request_id as u64, stage);
     }));
     if result.is_err() {
         let _ = env.exception_clear();
@@ -143,7 +171,13 @@ impl SettingsGateway for AndroidSettingsGateway {
 }
 
 impl TransportGateway for AndroidTransportGateway {
-    fn send(&mut self, attempt_id: u64, endpoint_url: &str, request_body: &str) -> Result<(), ()> {
+    fn send(
+        &mut self,
+        request_id: u64,
+        attempt_id: u64,
+        endpoint_url: &str,
+        request_body: &str,
+    ) -> Result<(), ()> {
         with_bridge_call(|env, bridge| {
             env.with_local_frame(16, |env| -> jni::errors::Result<Option<()>> {
                 let endpoint = env.new_string(endpoint_url)?;
@@ -155,8 +189,9 @@ impl TransportGateway for AndroidTransportGateway {
                 env.call_method(
                     bridge,
                     "send",
-                    "(JLjava/lang/String;Ljava/lang/String;)V",
+                    "(JJLjava/lang/String;Ljava/lang/String;)V",
                     &[
+                        JValue::Long(request_id as jlong),
                         JValue::Long(attempt_id as jlong),
                         JValue::Object(&endpoint),
                         JValue::Object(&body),
