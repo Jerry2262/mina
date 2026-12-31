@@ -37,6 +37,7 @@ KEY_PLACEHOLDER_TEXTS = ('', 'API Key', 'API 密钥', '密钥', '请输入 API K
                          '已保存，留空则保持不变')
 DEFAULT_BASE_URL = 'https://api.deepseek.com'
 DEFAULT_MODEL = 'deepseek-flash'
+SETTINGS_LABELS = {'base': '基础地址', 'model': '模型名', 'key': 'API Key'}
 
 
 def has_text(device, labels, exact=True):
@@ -117,8 +118,7 @@ def _chat_viewport(device):
     return x0, y0, x1, y1
 
 
-def _visible_chat_node(session, labels, exact, require_full):
-    node = _node_now(session.device, labels, exact)
+def _visible_chat_node(session, node, require_full):
     if node is None:
         return None
     area = _chat_viewport(session.device)
@@ -138,7 +138,7 @@ def _find_chat_text(session, labels, exact, timeout, reason, require_full=False)
     """等待聊天内容自动滚动到可见区域；测试不得手动滚动来掩盖自动滚动缺陷。"""
     deadline = time.monotonic() + timeout
     while True:
-        node = _visible_chat_node(session, labels, exact, require_full)
+        node = _visible_chat_node(session, _node_now(session.device, labels, exact), require_full)
         if node is not None:
             return node
         if time.monotonic() >= deadline:
@@ -158,63 +158,55 @@ def editable_nodes(device):
 
 
 def field_texts(session):
-    return [(node.get('text') or '').strip() for node in editable_nodes(session.device)]
+    return [(node.get('text') or '').strip() for node in settings_fields(session).values()]
 
 
 def is_empty_key_field(text):
     return text in KEY_PLACEHOLDER_TEXTS
 
 
+def field_for_label(nodes, label):
+    """按标签找对应输入框，不跨越下一字段。"""
+    matched = False
+    for node in nodes:
+        if (node.get('class') or '').endswith('EditText'):
+            if matched:
+                return node
+            continue
+        for attr in ('text', 'content-desc'):
+            text = (node.get(attr) or '').strip()
+            if text == label:
+                matched = True
+            elif matched and text in (*SETTINGS_LABELS.values(), '角色设定', '思考强度'):
+                return None
+    return None
+
+
 def settings_fields(session, timeout=10):
-    """等待设置页出现并按从上到下顺序返回 base/model/key 三个输入框。"""
-    nodes = until(lambda: (editable_nodes(session.device)
-                           if len(editable_nodes(session.device)) >= 3 else None),
-                  '设置页未出现三个输入框（基础地址、模型名、API Key）', timeout)
-    require(len(nodes) == 3,
-            f'设置页输入框数量不符：期望 3，实际 {len(nodes)}；请检查无障碍树并调整 chat_ui')
-    return {'base': nodes[0], 'model': nodes[1], 'key': nodes[2]}
+    def look():
+        nodes = pkg_nodes(session.device)
+        fields = {name: field_for_label(nodes, label) for name, label in SETTINGS_LABELS.items()}
+        return fields if None not in fields.values() else None
 
-
-def _field_selector(session, name):
-    index = {'base': 0, 'model': 1, 'key': 2}[name]
-    return session.device(className='android.widget.EditText', instance=index)
+    return until(look, '设置页缺少基础地址、模型名或 API Key 输入框', timeout)
 
 
 def set_settings_field(session, name, value, timeout=8):
     """把设置页字段改为 value，并读回确认（API Key 输入现已可见）。"""
     node = settings_fields(session, timeout)[name]
     device = session.device
-    index = {'base': 0, 'model': 1, 'key': 2}[name]
-    device.click(*node_center(node))
-    time.sleep(0.2)
-    try:
-        _field_selector(session, name).set_text(value)
-    except Exception:
-        # 无障碍 ACTION_SET_TEXT 不生效时退回聚焦后输入。
-        try:
-            device.send_keys(value, clear=True)
-        except Exception:
-            if name == 'key':
-                raise RuntimeError('设置页密钥输入失败') from None
-            raise
-    time.sleep(0.3)
-    current = field_texts(session)[index]
-    if current != value:
-        device.click(*node_center(editable_nodes(device)[index]))
-        time.sleep(0.2)
-        device.send_keys(value, clear=True)
-        time.sleep(0.3)
-        current = field_texts(session)[index]
-    require(current == value,
-            f'设置页{name}字段未接受输入（期望长度 {len(value)}，实际长度 {len(current)}）')
+    resource_id = node.get('resource-id')
+    require(resource_id, f'设置页{name}字段缺少控件标识')
+    device(className=node.get('class'), resourceId=resource_id).set_text(value)
+    until(lambda: settings_fields(session, timeout)[name].get('text') == value,
+          f'设置页{name}字段未接受输入', timeout)
     if name == 'key':
         assert_key_input_visible(session, value)
-    settings_fields(session, timeout)
 
 
 def _key_value_visible(session, value):
-    texts = field_texts(session)
-    return len(texts) >= 3 and texts[2] == value
+    node = field_for_label(pkg_nodes(session.device), SETTINGS_LABELS['key'])
+    return node is not None and node.get('text') == value
 
 
 def _wait_key_value(session, value, timeout=5):
@@ -228,10 +220,7 @@ def _wait_key_value(session, value, timeout=5):
 
 def assert_key_input_visible(session, value):
     """断言 API Key 是可见文本输入：无 password 掩码属性、有可见边界并完整显示测试密钥。"""
-    nodes = editable_nodes(session.device)
-    require(len(nodes) == 3,
-            f'设置页输入框数量不符：期望 3，实际 {len(nodes)}')
-    node = nodes[2]
+    node = settings_fields(session)['key']
     x0, y0, x1, y1 = node_bounds(node)
     require(x1 > x0 and y1 > y0, 'API Key 输入框没有有效可见边界')
     require((node.get('password') or '').lower() != 'true',
@@ -279,7 +268,6 @@ def paste_settings_key_from_system_clipboard(session, value, timeout=20):
     返回实际生效的系统粘贴方式，供验收证据记录。
     """
     device = session.device
-    settings_fields(session)
     node = settings_fields(session)['key']
     x, y = node_center(node)
     method = None
@@ -370,8 +358,7 @@ def chat_input_node(session, timeout=10):
 
 
 def chat_input_text(session):
-    texts = field_texts(session)
-    return texts[-1] if texts else ''
+    return (chat_input_node(session).get('text') or '').strip()
 
 
 def set_chat_input(session, text, timeout=10):
@@ -427,10 +414,22 @@ def hide_keyboard_if_shown(session, timeout=5):
     time.sleep(0.2)
 
 
+def _retry_button(device):
+    for node in pkg_nodes(device):
+        if (node.get('class') == 'android.widget.Button'
+                and any(node.get(attr) in RETRY_TEXTS for attr in ('text', 'content-desc'))):
+            return node
+    return None
+
+
 def click_retry(session, timeout=10):
-    node = _find_chat_text(session, RETRY_TEXTS, False, timeout,
-                           '最新失败轮次未显示重试按钮', require_full=True)
-    session.device.click(*node_center(node))
+    def target():
+        node = _visible_chat_node(session, _retry_button(session.device), require_full=True)
+        if node is not None and node.get('enabled') == node.get('clickable') == 'true':
+            return node_center(node)
+        return None
+
+    session.device.click(*until(target, '最新失败轮次未显示完整可点击的重试按钮', timeout))
 
 
 def wait_hint(session, labels, reason, timeout=10):
@@ -447,7 +446,7 @@ def saved_key_shown(session):
 
 
 def retry_visible(device):
-    return has_text(device, RETRY_TEXTS, exact=False)
+    return _retry_button(device) is not None
 
 
 def save_rejected(session, hints, timeout=8):

@@ -30,6 +30,7 @@ from harness import (PKG, Session, assert_chat_root, close_more_menu,
                      assert_touch_target, find_text_node, node_center,
                      open_more_menu, pkg_nodes, require, sha256, until)
 import chat_ui as ui
+from reasoning import ensure_settings_visible, scroll_settings_top, set_stream_switch
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ARTIFACTS = ROOT / '.local/artifacts'
@@ -51,6 +52,13 @@ ALLOWED_EVENTS = frozenset({
 })
 
 
+def save_nonstream_settings(session):
+    ui.hide_keyboard_if_shown(session)
+    set_stream_switch(session, False)
+    ensure_settings_visible(session, '保存')
+    ui.save_settings(session)
+
+
 class ChatRun:
     def __init__(self, session, server_a, server_b, out, keys, models, old_save_hash):
         self.session = session
@@ -64,6 +72,8 @@ class ChatRun:
         self.base_b = f'https://127.0.0.1:{server_b.port}/v1'
         token = secrets.token_hex(5)
         self.user = {n: f'mina-test-user-{n}-{token}' for n in range(1, 13)}
+        self.user[3] += ' 重试'
+        self.user[4] = '重试'
         self.reply = {n: f'mina-test-reply-{n}-{token}' for n in range(1, 13)}
         self.stale_reply = f'mina-test-stale-reply-{token}'
         self.canary = f'mina-test-server-body-{token}'
@@ -291,7 +301,6 @@ class ChatRun:
         session = self.session
         ui.open_settings(session)
         texts = ui.field_texts(session)
-        require(len(texts) == 3, f'设置页应有三个输入框，实际 {len(texts)} 个')
         require(texts[0] == ui.DEFAULT_BASE_URL,
                 '设置页基础地址默认预填不是 https://api.deepseek.com')
         require(texts[1] == ui.DEFAULT_MODEL,
@@ -312,7 +321,7 @@ class ChatRun:
         visible_key_length = len(pasted[2])
         # 设备验收阶段直接核对截图中的测试密钥可见性（不增加 OCR 等复杂度）。
         session.device.screenshot(str(self.out / 'key-visible.png'))
-        ui.save_settings(session)
+        save_nonstream_settings(session)
         ui.wait_empty(session)
         ui.chat_input_node(session)
         self.require_no_requests(0, 0, '保存设置')
@@ -420,10 +429,10 @@ class ChatRun:
                     and item.get('text') == self.user[3]) == 1,
                 '失败后用户消息出现重复')
 
+        self.require_no_requests(mark_a + 1, mark_b, '5xx 失败后手动重试前')
         self.server_a.respond_ok(self.reply[3])
-        mark_a2, mark_b2 = self.marks()
         ui.click_retry(session)
-        retry = self.server_a.wait_for_request(mark_a2)
+        retry = self.server_a.wait_for_request(mark_a + 1)
         self.assert_request(retry, key=self.keys['a1'], model=self.models['a'],
                             user_text=self.user[3],
                             forbidden_keys=self.other_keys('a1'))
@@ -435,8 +444,8 @@ class ChatRun:
                     if item.get('role') == 'user'
                     and item.get('text') == self.user[3]) == 1,
                 '重试后用户消息出现重复')
-        self.require_no_requests(mark_a2 + 1, mark_b2, '失败后重试')
-        self.pass_scenario('失败后重试不重复用户消息，重试请求携带当前消息与完整历史')
+        self.require_no_requests(mark_a + 2, mark_b, '失败后重试')
+        self.pass_scenario('消息含“重试”：失败后单击重试仅新增一次请求，用户消息不重复且历史完整')
 
     def scenario_401_replace_key(self):
         session = self.session
@@ -453,6 +462,7 @@ class ChatRun:
         ui.ui_lacks(session, self.canary, '服务端错误正文出现在界面')
         self.wait_turn(self.completed + [('user', self.user[4])], 'failed',
                        error='auth', user_text=self.user[4])
+        self.require_no_requests(mark_a + 1, mark_b, '401 失败后换密钥前')
 
         ui.open_settings(session)
         texts = ui.field_texts(session)
@@ -463,19 +473,17 @@ class ChatRun:
                 '已保存密钥时设置页未显示“已保存”')
         ui.ui_lacks(session, self.keys['a1'], '设置页出现旧假密钥明文')
         ui.set_settings_field(session, 'key', self.keys['a2'])
-        mark_a_save, mark_b_save = self.marks()
-        ui.save_settings(session)
-        self.require_no_requests(mark_a_save, mark_b_save, '同源替换密钥保存')
+        save_nonstream_settings(session)
+        self.require_no_requests(mark_a + 1, mark_b, '同源替换密钥保存')
 
         self.server_a.expect(key=self.keys['a2'])
         self.server_a.respond_ok(self.reply[4])
-        mark_a2, mark_b2 = self.marks()
         ui.click_retry(session)
-        retry = self.server_a.wait_for_request(mark_a2)
+        retry = self.server_a.wait_for_request(mark_a + 1)
         forbidden = self.other_keys('a2')
         self.assert_request(retry, key=self.keys['a2'], model=self.models['a'],
                             user_text=self.user[4], forbidden_keys=forbidden)
-        for item in self.server_a.requests_since(mark_a2):
+        for item in self.server_a.requests_since(mark_a + 1):
             self.assert_keys(item, self.keys['a2'], forbidden)
         ui.wait_contains(session, self.reply[4], reason='换密钥重试后未显示助手回复')
         self.completed += [('user', self.user[4]), ('assistant', self.reply[4])]
@@ -485,8 +493,8 @@ class ChatRun:
                     if item.get('role') == 'user'
                     and item.get('text') == self.user[4]) == 1,
                 '401 换密钥重试后用户消息出现重复')
-        self.require_no_requests(mark_a2 + 1, mark_b2, '401 换密钥重试')
-        self.pass_scenario('401 后同源换密钥重试：不重复用户消息，旧 Key 不再外发，'
+        self.require_no_requests(mark_a + 2, mark_b, '401 换密钥重试')
+        self.pass_scenario('消息为“重试”：401 后同源换密钥单击重试仅新增一次请求，不重复用户消息，旧 Key 不再外发，'
                            '设置页不回显密钥')
 
     def scenario_switch_and_back(self):
@@ -495,11 +503,14 @@ class ChatRun:
         ui.set_settings_field(session, 'base', self.base_b)
         ui.set_settings_field(session, 'model', self.models['b'])
         mark_a, mark_b = self.marks()
+        ui.hide_keyboard_if_shown(session)
+        ensure_settings_visible(session, '保存')
         ui.save_rejected(session, ui.ERROR_KEY_REQUIRED_HINTS)
+        scroll_settings_top(session)
         self.require_no_requests(mark_a, mark_b, '换源未填密钥被拒绝')
         ui.set_settings_field(session, 'key', self.keys['b'])
         mark_a, mark_b = self.marks()
-        ui.save_settings(session)
+        save_nonstream_settings(session)
         self.require_no_requests(mark_a, mark_b, '切换到服务 B 保存')
 
         self.server_b.respond_ok(self.reply[5])
@@ -521,7 +532,7 @@ class ChatRun:
         ui.set_settings_field(session, 'model', self.models['a'])
         ui.set_settings_field(session, 'key', self.keys['a3'])
         mark_a, mark_b = self.marks()
-        ui.save_settings(session)
+        save_nonstream_settings(session)
         self.require_no_requests(mark_a, mark_b, '切回服务 A 保存')
         self.server_a.expect(key=self.keys['a3'])
         self.server_a.respond_ok(self.reply[6])
@@ -613,7 +624,7 @@ class ChatRun:
         ui.set_settings_field(session, 'model', self.models['b'])
         ui.set_settings_field(session, 'key', self.keys['b2'])
         mark_a_save, mark_b_save = self.marks()
-        ui.save_settings(session)
+        save_nonstream_settings(session)
         self.require_no_requests(mark_a_save, mark_b_save, '跨源失败后切换到 B 保存')
 
         self.server_b.expect(key=self.keys['b2'])
@@ -681,7 +692,7 @@ class ChatRun:
         ui.set_settings_field(session, 'model', self.models['a'])
         ui.set_settings_field(session, 'key', self.keys['a4'])
         mark_a_save, mark_b_save = self.marks()
-        ui.save_settings(session)
+        save_nonstream_settings(session)
         self.require_no_requests(mark_a_save, mark_b_save, '配置不可读后重新配置保存')
         self.server_a.expect(key=self.keys['a4'])
         self.server_a.respond_ok(self.reply[9])
@@ -732,7 +743,7 @@ class ChatRun:
         ui.set_settings_field(session, 'model', self.models['a'])
         ui.set_settings_field(session, 'key', self.keys['a5'])
         mark_a_save, mark_b_save = self.marks()
-        ui.save_settings(session)
+        save_nonstream_settings(session)
         self.require_no_requests(mark_a_save, mark_b_save, '配置缺失后重新配置保存')
         self.server_a.expect(key=self.keys['a5'])
         self.server_a.respond_ok(self.reply[10])
@@ -881,7 +892,10 @@ class ChatRun:
         mark_a, mark_b = self.marks()
         try:
             session.private_chmod('no_backup/chat', '555')
+            ui.hide_keyboard_if_shown(session)
+            ensure_settings_visible(session, '保存')
             ui.save_settings_failed(session, ui.ERROR_SETTINGS_SAVE_FAILED_HINTS)
+            scroll_settings_top(session)
             ui.assert_key_input_visible(session, self.keys['a6'])
             require(ui.saved_key_shown(session),
                     '设置保存失败后旧密钥的“已保存”状态不应丢失')
@@ -890,7 +904,7 @@ class ChatRun:
             self.require_no_requests(mark_a, mark_b, '设置保存失败')
         finally:
             session.private_chmod('no_backup/chat', mode)
-        ui.save_settings(session)
+        save_nonstream_settings(session)
         self.require_no_requests(mark_a, mark_b, '恢复可写后重新保存设置')
         ui.open_settings(session)
         texts = ui.field_texts(session)
