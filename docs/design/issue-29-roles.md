@@ -1,9 +1,9 @@
 ---
 issue: 29
-status: changed
+status: approved
 design_pr: "#50"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-31T14:30:39+08:00"
 ---
 
 # 选一个角色，接着聊
@@ -94,3 +94,5 @@ approved_at: ""
 2026-12-31 · 批准记录：[主负责人批准 983dbfd 设计](https://github.com/Jerry2262/mina/pull/43#issuecomment-8242142928)。用户已确认旧单线由默认角色整体承接、等待中切换查看且回复归原角色、请求结束前不并发发送，以及清除默认当前角色、全部另选并确认的方向（[需求确认](https://github.com/Jerry2262/mina/issues/29#issuecomment-8241977691)）；日常交互与工程细节授权主负责人决策；本次记录未包含用户亲审视觉稿的结论。独立 Agent memory-review 复核无阻断（非 GitHub 审批）。设计 PR #43 记录批准结论，front matter 更新为 `approved`、`design_pr: "#43"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T10:44:06+08:00"`；待 #27 实现完成集成后合并生效。
 
 2026-12-31 · [#32](issue-32-context-selection.md) 拟扩展 §6.1–§6.3：按 #32 纳入共享档案、有效记忆与相关历史，受理时锁定当前角色有效记忆修订与已保存个人档案；按 #30（评审中）在设置 v2 增加可选 `profile` 字段、单独读写且不进入 `ChatSnapshot`；清除保留项明确列出个人档案。设计 PR #50 评审中，合并前沿用 #43；本变更未批准。
+
+2026-12-31 · 批准记录：用户已授权主负责人决定常规交互细节，未逐稿确认视觉；主负责人（`maintainer`）批准最终设计内容 5625803（[批准扩展评论](https://github.com/Jerry2262/mina/pull/50#issuecomment-8246481436)，created_at 2026-12-31T14:30:39+08:00）；独立 Agent context-review 复核 5625803 无阻断（[评论](https://github.com/Jerry2262/mina/pull/50#issuecomment-8246467449)，非 GitHub 审批）。front matter 恢复为 `approved`、`design_pr: "#50"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T14:30:39+08:00"`；本 PR 合并后生效。

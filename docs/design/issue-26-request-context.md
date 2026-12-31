@@ -1,9 +1,9 @@
 ---
 issue: 26
-status: changed
+status: approved
 design_pr: "#50"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-31T14:30:39+08:00"
 ---
 
 # 最近请求：这一轮发给了模型什么？
@@ -213,3 +213,5 @@ flowchart TD
 2026-12-31 · 按用户确认（主负责人记录，见 #33 评论 8245745801/#48 评论 8245746264 及订正 8245833321/8245833876）修订：迁移来源显示保留原始来源、完整可读转交链（每跳经手角色/时间与转交/更正归属）与确认性（A→B→C→D 显示原来源 A 及经 B、C 转交，如某跳经用户更正并转交则标出该跳；内部 ref/batch 不显示；不显示源链接）；再次转交的副本不显示成当前角色亲历、不泄露未选内容；具体来源链字段按 #31/#33 更新；设计 PR #50 评审中，合并前沿用 #43；本变更未批准。
 
 2026-12-31 · 按 memory31-review 与 #31 最新契约修订：迁移来源区分当前版本形成时间 `recorded_at` 与原始形成时间 `origin.original_recorded_at`；旧被取代 `past` 只按过去呈现、不得写成当前；完整可读转交链与确认性显示不变；内部 ref/batch 不显示；设计 PR #50 评审中，合并前沿用 #43；本变更未批准。
+
+2026-12-31 · 批准记录：用户已授权主负责人决定常规交互细节，未逐稿确认视觉；主负责人（`maintainer`）批准最终设计内容 5625803（[批准扩展评论](https://github.com/Jerry2262/mina/pull/50#issuecomment-8246481436)，created_at 2026-12-31T14:30:39+08:00）；独立 Agent context-review 复核 5625803 无阻断（[评论](https://github.com/Jerry2262/mina/pull/50#issuecomment-8246467449)，非 GitHub 审批）。#31 的 #26「记忆整理」请求条款仍待 #31 获批并在 #32 合并后追加/细化。front matter 恢复为 `approved`、`design_pr: "#50"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T14:30:39+08:00"`；本 PR 合并后生效。

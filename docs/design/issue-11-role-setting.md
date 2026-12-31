@@ -1,9 +1,9 @@
 ---
 issue: 11
-status: changed
+status: approved
 design_pr: "#50"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-31T14:30:39+08:00"
 ---
 
 # #11 助手角色设定设计
@@ -323,3 +323,4 @@ flowchart TD
 | 2026-12-31 | #43 | [#29](issue-29-roles.md) §3–6 拟更新 §2–6 的单角色范围、设置页与 v2 存储：设定归各角色，发送和重试只用所属角色的设定，正文校验与 system 规则不变。 | 评审中，合并前沿用 #16。 |
 | 2026-12-31 | #43 | 批准记录：用户已确认默认角色承接旧单线、等待中切换与原角色归属、单次发送及分级清除方向，日常交互与工程细节授权主负责人决策；独立 Agent memory-review 复核无阻断（非 GitHub 审批）；[主负责人批准 983dbfd 设计](https://github.com/Jerry2262/mina/pull/43#issuecomment-8242142928)。 | 设计 PR #43 记录批准结论，front matter 恢复为 `approved`、`design_pr: "#43"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T10:44:06+08:00"`；待 #27 实现完成集成后合并生效。 |
 | 2026-12-31 | #50 | [#32](issue-32-context-selection.md) 拟扩展请求结构与上下文：角色设定仍为首位可选 system 消息且不计 6000 预算；共享档案、角色记忆、相关历史可使用各自独立的参考 system 消息，空角色不再等于请求没有 system 消息；上下文来源/预算按 #32 扩展。 | 设计 PR #50 评审中，合并前沿用 #43；本变更未批准。 |
+| 2026-12-31 | #50 | 批准记录：用户已授权主负责人决定常规交互细节，未逐稿确认视觉；主负责人（`maintainer`）批准最终设计内容 5625803（[批准扩展评论](https://github.com/Jerry2262/mina/pull/50#issuecomment-8246481436)，created_at 2026-12-31T14:30:39+08:00）；独立 Agent context-review 复核 5625803 无阻断（[评论](https://github.com/Jerry2262/mina/pull/50#issuecomment-8246467449)，非 GitHub 审批）。 | front matter 恢复为 `approved`、`design_pr: "#50"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T14:30:39+08:00"`；本 PR 合并后生效。 |
