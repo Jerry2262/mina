@@ -1,9 +1,9 @@
 ---
 issue: 13
-status: changed
+status: approved
 design_pr: "#49"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-31T13:51:23+08:00"
 ---
 
 # #13 UI 全面更新设计：暖纸·克制
@@ -412,3 +412,4 @@ flowchart TD
 | 2026-12-31 | #43 | 批准记录：用户已确认默认角色承接旧单线、等待中切换与原角色归属、单次发送及分级清除方向，日常交互与工程细节授权主负责人决策；本次记录未包含用户亲审新增线框视觉的结论；独立 Agent memory-review 复核无阻断（非 GitHub 审批）；[主负责人批准 983dbfd 设计](https://github.com/Jerry2262/mina/pull/43#issuecomment-8242142928)。 | 设计 PR #43 记录批准结论，front matter 恢复为 `approved`、`design_pr: "#43"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T10:44:06+08:00"`；待 #27 实现完成集成后合并生效。 |
 | 2026-12-31 | #47 | [#45 更新失败反馈](issue-45-update-errors.md) 修改 §3.5、§4.3、§5.3，并同步 §5.7、§6.1、§6.2：更新流程、维护按钮与失败状态改为「非失败状态沿用旧规则，失败状态按 #45」；失败反馈与保留/回退按 #45 扩展；其余状态与交互不变。 | 设计 PR #47 记录批准结论：[主负责人批准 aa3724d](https://github.com/Jerry2262/mina/pull/47#issuecomment-8243823046)；用户已明确授权主负责人决定常规交互细节（未逐稿确认），批准记录不写成用户逐稿确认或确认视觉；`approved_by` 含 `user` 的依据为该授权。独立 Agent design-records 复核无阻断（非 GitHub 审批，见评论 8243814501）。front matter 恢复为 `approved`、`design_pr: "#47"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T12:09:44+08:00"`；合并后生效；历史批准（#15、#34、#41、#43）保留。 |
 | 2026-12-31 | #49 | [#30 个人档案](issue-30-profile.md) 增补 §2.3「入口」、§3.2 信息架构的「更多」菜单、§3.3 菜单项顺序与返回层级、§5.1 中更多菜单可用性：在「设置」后新增「个人档案」次级页；与「设置」同一可用性；保存/返回回对话。 | 设计评审中；front matter 置为 `changed`，待批准后恢复 `approved` 并记录本次设计 PR；合并前仍以 #47 批准版本为准（`maintainer`、`user` 于 `2026-12-31T12:09:44+08:00` 批准）。 |
+| 2026-12-31 | #49 | 批准记录：用户已授权主负责人决定常规交互，未逐稿确认视觉；独立 Agent profile-review 复核最终 SHA 05d1d7a 无阻断（非 GitHub 审批，见评论 8245719104；首轮 46f250a 复核见 8244387545）；[主负责人批准 design 05d1d7a](https://github.com/Jerry2262/mina/pull/49#issuecomment-8245725972)。 | 设计 PR #49 记录批准结论，front matter 更新为 `approved`、`design_pr: "#49"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T13:51:23+08:00"`；合并后生效；历史批准（#15、#34、#41、#43、#47）保留。 |
