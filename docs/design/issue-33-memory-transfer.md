@@ -1,9 +1,9 @@
 ---
 issue: 33
-status: in-review
+status: approved
 design_pr: "#48"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-31T15:04:06+08:00"
 ---
 
 # 把选中的记忆交给另一个角色
@@ -459,3 +459,5 @@ flowchart LR
 - 2026-12-31 · 用户确认与主负责人决定（依据 [#33 评论](https://github.com/Jerry2262/mina/issues/33#issuecomment-8245745801)、[PR #48 评论](https://github.com/Jerry2262/mina/pull/48#issuecomment-8245746264) 及订正 [#33 评论](https://github.com/Jerry2262/mina/issues/33#issuecomment-8245833321)、[PR #48 评论](https://github.com/Jerry2262/mina/pull/48#issuecomment-8245833876)，记录时间 2026-12-31T13:52:29+08:00，维护者根据用户直接选择记录，不是用户亲自 GitHub 评论）：用户确认独立副本与清除联动（源不删副本、目标删副本、全清全删、源更正/删除不反向改写或删除副本）、允许应用内继续转交、不做应用外导出；主负责人按授权决定三类候选、目标为已有其他角色且不在新建流程带入、目标整理不改写/删除副本、目标避开当前链全部角色、保留完整每跳链（角色/时间/必要批次/更正归属）、每次继续转交需用户主动选择/预览/确认且不自动连续传播、迁移不请求不写 #30、自动提取未授权。据此移除“禁止链式/transferable=false/待确认 1–6”，改为转交副本按同一 `transferable` 标准判断可继续转交，`origin` 增加 `original_role_ref`/`transferred_from_ref`/`chain`，`source.label`/#26 显示完整链；去重与 #31 统一为内容+原始归属，保留已有链；#27/#29 增补按链式清除同步；已对齐 #31 PR #51 head 99341dc 与 #32 PR #50 head 5625803 的完整多跳链契约；#26 整理条款补齐与 design-records 终审待完成；仍不批准。
 - 2026-12-31 · 按 memory31-review 阻断同步：`transferable` 仅检查内容字段 `title`/`tags`/`body`，`origin` 的 `*_role_ref`/`batch_id` 是合法内部元数据、不导致 false；继续转交只取当前有效版本，旧 `past` 不冒充当前，`attribution=corrected_transfer` 仅标该跳版本在直接来源角色处经用户更正；`origin.chain` 校验含末跳 `to_role_ref`/`to_role` 为当前持有角色、相邻跳引用与时间一致、每跳 `batch_id` 非空、`attribution` 与更正记录一致、`original_source_verified == source.verified`；原始 `recorded_at` 与当前版本时间/更正记录区分；#27/#29 增量保留清除中间角色不删下游副本、源更正不反向；已对齐 #31 PR #51 head 99341dc 与 #32 已合入 main 5913793；仍不批准。
 - 2026-12-31 · #31 已合入 main（3dda89e，原 PR #51 head `99341dc`，approved_at 2026-12-31T14:27:43+08:00），#32 已合入 main 5913793；#31 的 #26「记忆整理」请求记录条款已包含在批准内容中（#26 最后批准 2026-12-31T14:56:32+08:00）；#33 已 rebase 到最新 main 并保留 #30/#32/#31 对 #27/#29/#26 改动；仍 `in-review`、不批准。
+
+- 2026-12-31 · 批准记录：用户确认独立副本与清除联动（含源更正/删除不反向）、允许应用内继续转交、不做应用外导出（[#33 确认记录](https://github.com/Jerry2262/mina/issues/33#issuecomment-8245745801)、[#48 确认记录](https://github.com/Jerry2262/mina/pull/48#issuecomment-8245746264) 及订正 [#33](https://github.com/Jerry2262/mina/issues/33#issuecomment-8245833321)、[#48](https://github.com/Jerry2262/mina/pull/48#issuecomment-8245833876)；记录时间 2026-12-31T13:52:29+08:00，维护者根据用户直接选择记录，非用户亲自 GitHub 评论）；主负责人按用户常规授权决定三类候选、目标范围/不在新建流程、目标整理不改写/删除、目标避开当前链全部角色、完整每跳链、每次继续转交需用户选择/预览/确认且不自动传播、内容+原始归属去重、迁移不请求不写 #30、自动提取未授权。独立 Agent design-records 终审 3882783 无阻断（非 GitHub 审批，[评论](https://github.com/Jerry2262/mina/pull/48#issuecomment-8247122770)）；[主负责人批准 #33 设计 3882783](https://github.com/Jerry2262/mina/pull/48#issuecomment-8247133827)（created_at 2026-12-31T15:04:06+08:00）。设计 PR #48 记录批准结论，front matter 更新为 `approved`、`design_pr: "#48"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T15:04:06+08:00"`；合并后生效。

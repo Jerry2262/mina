@@ -1,9 +1,9 @@
 ---
 issue: 29
-status: changed
+status: approved
 design_pr: "#48"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-31T15:04:06+08:00"
 ---
 
 # 选一个角色，接着聊
@@ -117,3 +117,5 @@ approved_at: ""
 2026-12-31 · 按 #33 独立复核补充：在途转交按源/目标/其他角色/全部范围处理；本增补须待用户确认与 #31/#32 批准门禁后一并批准。设计 PR #48 评审中，合并前沿用 #43（`maintainer`、`user` 于 `2026-12-31T10:44:06+08:00` 批准）。
 
 2026-12-31 · 用户确认独立副本与清除联动、允许应用内继续转交（依据 #33 评论 8245745801、#48 评论 8245746264 与订正 8245833321、8245833876）；本增补补充链式目标排除当前链角色、A→B→C→D 逐跳清除与在途规则。设计 PR #48 评审中，合并前沿用 #43（`maintainer`、`user` 于 `2026-12-31T10:44:06+08:00` 批准）。
+
+2026-12-31 · 批准记录：主负责人批准 #33 设计 3882783（[批准评论](https://github.com/Jerry2262/mina/pull/48#issuecomment-8247133827)，created_at 2026-12-31T15:04:06+08:00），同时批准本增补；用户已确认独立副本与清除联动、允许应用内继续转交（[#33 确认记录](https://github.com/Jerry2262/mina/issues/33#issuecomment-8245745801)、[#48 确认记录](https://github.com/Jerry2262/mina/pull/48#issuecomment-8245746264) 及订正 8245833321/8245833876）；独立 Agent design-records 终审 3882783 无阻断（[评论](https://github.com/Jerry2262/mina/pull/48#issuecomment-8247122770)，非 GitHub 审批）；front matter 恢复为 `approved`、`design_pr: "#48"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T15:04:06+08:00"`；合并后生效；历史批准保留。
