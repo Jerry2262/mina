@@ -238,19 +238,21 @@ class FakeChatServer:
     def respond_sse_script(self, steps, *, status=200, headers=None,
                            content_type='text/event-stream; charset=utf-8',
                            abort=False):
-        """steps 为 (发送前延迟秒, bytes|str) 序列；延迟可很慢/很长以覆盖 90s idle 与 300s 总时限。"""
+        """steps 为 (发送前延迟秒或放行事件, bytes|str) 序列；事件用于控制旧流何时继续。"""
         if callable(steps):
             steps = steps()
         normalized = []
         for item in steps:
             if (isinstance(item, tuple) and len(item) == 2
-                    and isinstance(item[0], (int, float))):
+                    and isinstance(item[0], (int, float, threading.Event))):
                 wait, chunk = item
             else:
                 wait, chunk = 0.0, item
             if isinstance(chunk, str):
                 chunk = chunk.encode('utf-8')
-            normalized.append((max(0.0, float(wait)), bytes(chunk)))
+            if not isinstance(wait, threading.Event):
+                wait = max(0.0, float(wait))
+            normalized.append((wait, bytes(chunk)))
         with self._cond:
             self._mode = 'sse'
             self._status = status
@@ -408,7 +410,10 @@ class FakeChatServer:
         if method == 'HEAD':
             return
         for wait, chunk in steps:
-            if wait:
+            if isinstance(wait, threading.Event):
+                if not wait.wait(timeout=120):
+                    return
+            elif wait:
                 time.sleep(wait)
             if chunk:
                 handler.wfile.write(chunk)

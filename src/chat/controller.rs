@@ -1,16 +1,23 @@
 //! 单请求状态机：先存后发、设置保存、失败重试、尝试编号与旧结果丢弃。
 //! 同步、无界面依赖；设置与传输由最小网关注入，方便主机测试。
 
+use super::clear::{
+    ClearAction, ClearBlockReason, ClearOutcome, ClearResult, ClearState, ClearStep,
+    CLEAR_GENERATION_INITIAL, CLEAR_REVOKE_TIMEOUT_MS,
+};
 use super::conversation::{self, Conversation, ErrorCode, InputError, Message, Turn, TurnState};
 use super::protocol::{
     self, ReasoningEffortUpdate, RequestConfig, RolePromptUpdate, SaveSettingsError, SettingsError,
     SettingsState, StreamAccumulator, TransportTerminal,
 };
 use super::requests::{
-    AttemptSequence, RequestContent, RequestId, RequestLog, RequestParams, RequestRecord,
-    RequestResult, ServiceCategory, TimelineId,
+    AttemptSequence, RequestContent, RequestId, RequestList, RequestLog, RequestParams,
+    RequestRecord, RequestResult, ServiceCategory, TimelineId,
 };
-use super::store::{LoadOutcome, Store, UnavailableReason};
+use super::store::{
+    ClearFilesOutcome, ClearMarkerState, LoadOutcome, MarkerRemovalOutcome, MarkerWriteOutcome,
+    Store, UnavailableReason,
+};
 
 /// 设置读取/保存网关。实现方负责把 JNI 失败映射为固定状态/错误。
 pub trait SettingsGateway: Send {
@@ -24,9 +31,15 @@ pub trait TransportGateway: Send {
         &mut self,
         request_id: u64,
         attempt_id: u64,
+        clear_generation: u64,
         endpoint_url: &str,
         request_body: &str,
     ) -> Result<(), ()>;
+
+    /// 撤销所有 `generation <= up_to_generation` 的写出许可并释放旧活动槽。
+    /// 返回 true 仅在确认旧代次不能写、已获准的旧写已结束或放弃且旧槽已按身份释放；
+    /// 超时或无法确认返回 false，可幂等重试继续核实。
+    fn revoke_writes(&mut self, up_to_generation: u64, timeout_ms: u64) -> bool;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +90,9 @@ pub struct ChatSnapshot {
     pub timeline_id: u64,
     /// 当前时间线的请求记录集修订号，用于触发按需查询；不包含正文或摘要。
     pub request_revision: u64,
+    pub clear_state: ClearState,
+    /// 进程内清除代次；旧代次命令、查询与快照无效。
+    pub clear_generation: u64,
 }
 
 impl ChatSnapshot {
@@ -88,6 +104,8 @@ impl ChatSnapshot {
             stream: None,
             timeline_id: TimelineId::DEFAULT.get(),
             request_revision: 0,
+            clear_state: ClearState::Ready,
+            clear_generation: CLEAR_GENERATION_INITIAL,
         }
     }
 
@@ -174,9 +192,37 @@ impl ChatSnapshot {
         self.stream.as_ref()
     }
 
+    /// 清除中、未完成或待核实时，对话内容被遮蔽并暂停发送、重试、回看与设置。
+    pub fn clear_locks_chat(&self) -> bool {
+        self.clear_state.locks_chat()
+    }
+
+    /// 清除入口是否可用；未来版或存储读失败时保留存档并禁用。
+    pub fn clear_available(&self) -> bool {
+        self.clear_block_reason().is_none()
+    }
+
+    pub fn clear_block_reason(&self) -> Option<ClearBlockReason> {
+        if self.loading || matches!(&self.conversation, ConversationView::Loading) {
+            return Some(ClearBlockReason::Loading);
+        }
+        if self.clear_state.locks_chat() {
+            return Some(ClearBlockReason::InProgress);
+        }
+        match &self.conversation {
+            ConversationView::Unavailable(UnavailableReason::UnsupportedVersion) => {
+                Some(ClearBlockReason::UnsupportedVersion)
+            }
+            ConversationView::Unavailable(UnavailableReason::Storage) => {
+                Some(ClearBlockReason::Storage)
+            }
+            _ => None,
+        }
+    }
+
     /// 设置入口在读取中与等待回复时禁用；对话不可用或未配置时仍可用。
     pub fn settings_enabled(&self) -> bool {
-        !self.loading && self.pending_attempt().is_none()
+        !self.loading && self.pending_attempt().is_none() && !self.clear_state.locks_chat()
     }
 }
 
@@ -189,6 +235,8 @@ pub enum SendRejection {
     NotConfigured,
     Config,
     NotSaved,
+    Stale,
+    ClearInProgress,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +253,8 @@ pub enum RetryRejection {
     Config,
     NotSaved,
     NothingToRetry,
+    Stale,
+    ClearInProgress,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +292,12 @@ pub struct ChatController {
     timeline_id: TimelineId,
     requests: RequestLog,
     current_request_id: Option<RequestId>,
+    clear_state: ClearState,
+    clear_generation: u64,
+    clear_committed: bool,
+    clear_start_uncertain: bool,
+    clear_epoch_counted: bool,
+    pending_clear_action: Option<ClearAction>,
 }
 
 impl ChatController {
@@ -265,10 +321,17 @@ impl ChatController {
             timeline_id: TimelineId::DEFAULT,
             requests: RequestLog::new(),
             current_request_id: None,
+            clear_state: ClearState::Ready,
+            clear_generation: CLEAR_GENERATION_INITIAL,
+            clear_committed: false,
+            clear_start_uncertain: false,
+            clear_epoch_counted: false,
+            pending_clear_action: None,
         }
     }
 
     /// 首次读取本机对话与设置摘要；只执行一次，不发起网络请求。
+    /// 在读取、隔离、恢复或写入对话前先检查清除标记。
     pub fn load(&mut self) -> ChatSnapshot {
         if !self.loaded {
             self.requests.invalidate_timeline(self.timeline_id);
@@ -277,19 +340,33 @@ impl ChatController {
             self.stream_parser = None;
             self.attempt_stream = false;
             self.settings_state = self.settings.summary();
-            match self.store.load() {
-                LoadOutcome::Loaded {
-                    conversation,
-                    corrupted,
-                } => {
-                    self.conversation = Some(conversation);
+            match self.store.check_clear_marker() {
+                ClearMarkerState::Present => {
+                    self.loaded = true;
+                    self.clear_generation += 1;
+                    self.clear_epoch_counted = true;
+                    self.clear_committed = true;
+                    self.clear_start_uncertain = false;
+                    self.clear_state = ClearState::Clearing;
+                    self.conversation = Some(Conversation::new());
                     self.unavailable = None;
-                    self.corrupted = corrupted;
-                }
-                LoadOutcome::Unavailable(reason) => {
-                    self.conversation = None;
-                    self.unavailable = Some(reason);
                     self.corrupted = false;
+                    let _ = self.run_committed_clear();
+                }
+                ClearMarkerState::Unknown => {
+                    self.loaded = true;
+                    self.clear_state = ClearState::PendingVerification;
+                    self.clear_committed = false;
+                    self.clear_start_uncertain = false;
+                    self.clear_epoch_counted = false;
+                    self.conversation = Some(Conversation::new());
+                    self.unavailable = None;
+                    self.corrupted = false;
+                }
+                ClearMarkerState::Absent => {
+                    self.loaded = true;
+                    self.clear_state = ClearState::Ready;
+                    self.load_conversation();
                 }
             }
             self.loaded = true;
@@ -298,8 +375,14 @@ impl ChatController {
     }
 
     pub fn snapshot(&self) -> ChatSnapshot {
+        let clear_locks = self.clear_state.locks_chat();
         let conversation = if !self.loaded {
             ConversationView::Loading
+        } else if clear_locks {
+            ConversationView::Ready {
+                conversation: Conversation::new(),
+                corrupted: false,
+            }
         } else if let Some(conversation) = &self.conversation {
             ConversationView::Ready {
                 conversation: conversation.clone(),
@@ -312,9 +395,15 @@ impl ChatController {
             loading: !self.loaded,
             settings: self.settings_state.clone(),
             conversation,
-            stream: self.stream.clone(),
+            stream: if clear_locks {
+                None
+            } else {
+                self.stream.clone()
+            },
             timeline_id: self.timeline_id.get(),
             request_revision: self.requests.revision(self.timeline_id),
+            clear_state: self.clear_state,
+            clear_generation: self.clear_generation,
         }
     }
 
@@ -326,11 +415,28 @@ impl ChatController {
         self.requests.revision(self.timeline_id)
     }
 
-    pub fn request_list(&self) -> super::requests::RequestList {
+    pub fn clear_generation(&self) -> u64 {
+        self.clear_generation
+    }
+
+    pub fn clear_state(&self) -> ClearState {
+        self.clear_state
+    }
+
+    pub fn request_list(&self) -> RequestList {
+        if self.clear_state.locks_chat() {
+            return RequestList {
+                has_evicted: false,
+                entries: Vec::new(),
+            };
+        }
         self.requests.list(self.timeline_id)
     }
 
     pub fn request_detail(&self, id: u64) -> Option<&RequestRecord> {
+        if self.clear_state.locks_chat() {
+            return None;
+        }
         self.requests.detail(self.timeline_id, RequestId::new(id))
     }
 
@@ -354,8 +460,23 @@ impl ChatController {
 
     /// 发送新消息：校验 -> 保存用户消息与等待状态 -> 清空由界面负责 -> 发出请求。
     pub fn send_message(&mut self, text: &str) -> SendOutcome {
+        self.send_message_with_generation(text, self.clear_generation)
+    }
+
+    /// 带清除代次的发送；旧代次或清除锁定时拒绝，不保存、不发送。
+    pub fn send_message_with_generation(
+        &mut self,
+        text: &str,
+        clear_generation: u64,
+    ) -> SendOutcome {
         if !self.loaded {
             return SendOutcome::Rejected(SendRejection::Unavailable);
+        }
+        if clear_generation != self.clear_generation {
+            return SendOutcome::Rejected(SendRejection::Stale);
+        }
+        if self.clear_state.locks_chat() {
+            return SendOutcome::Rejected(SendRejection::ClearInProgress);
         }
         let Some(current) = self.conversation.clone() else {
             return SendOutcome::Rejected(SendRejection::Unavailable);
@@ -401,8 +522,19 @@ impl ChatController {
 
     /// 重试最新失败轮次：复用用户消息，写入新的等待状态后再发送。
     pub fn retry(&mut self) -> RetryOutcome {
+        self.retry_with_generation(self.clear_generation)
+    }
+
+    /// 带清除代次的重试；旧代次或清除锁定时拒绝，不保存、不发送。
+    pub fn retry_with_generation(&mut self, clear_generation: u64) -> RetryOutcome {
         if !self.loaded {
             return RetryOutcome::Rejected(RetryRejection::Unavailable);
+        }
+        if clear_generation != self.clear_generation {
+            return RetryOutcome::Rejected(RetryRejection::Stale);
+        }
+        if self.clear_state.locks_chat() {
+            return RetryOutcome::Rejected(RetryRejection::ClearInProgress);
         }
         let Some(current) = self.conversation.clone() else {
             return RetryOutcome::Rejected(RetryRejection::Unavailable);
@@ -439,6 +571,246 @@ impl ChatController {
             self.accept_request(turn_number, attempt_id, sequence, &config, stream_enabled);
         self.dispatch(attempt_id, request_id, &config, stream_enabled);
         RetryOutcome::Accepted { attempt_id }
+    }
+
+    /// 处理清除命令：`Start` 新清除、`Retry` 继续未完成清除、`Recheck` 重新检查待核实。
+    /// 单线程测试辅助；运行时先调用 `clear_begin` 发布 Clearing 快照，再调用 `clear_continue`。
+    pub fn clear(&mut self, action: ClearAction, clear_generation: u64) -> ClearOutcome {
+        match self.clear_begin(action, clear_generation) {
+            ClearStep::Finished(outcome) => outcome,
+            ClearStep::Started => self.clear_continue(),
+        }
+    }
+
+    /// 校验代次与状态并进入 Clearing；开始阻塞工作前由运行时发布中间快照。
+    pub fn clear_begin(&mut self, action: ClearAction, clear_generation: u64) -> ClearStep {
+        if !self.loaded {
+            return ClearStep::Finished(self.clear_outcome(ClearResult::Blocked));
+        }
+        if clear_generation != self.clear_generation {
+            return ClearStep::Finished(self.clear_outcome(ClearResult::Stale));
+        }
+        match action {
+            ClearAction::Start => {
+                if self.clear_state != ClearState::Ready || self.clear_blocked_reason().is_some() {
+                    return ClearStep::Finished(self.clear_outcome(ClearResult::Blocked));
+                }
+                self.clear_generation += 1;
+                self.clear_state = ClearState::Clearing;
+                self.clear_committed = false;
+                self.clear_start_uncertain = true;
+                self.clear_epoch_counted = true;
+                self.pending_clear_action = Some(action);
+                ClearStep::Started
+            }
+            ClearAction::Retry => {
+                if self.clear_state != ClearState::Incomplete {
+                    return ClearStep::Finished(self.clear_outcome(ClearResult::Blocked));
+                }
+                self.clear_state = ClearState::Clearing;
+                self.pending_clear_action = Some(action);
+                ClearStep::Started
+            }
+            ClearAction::Recheck => {
+                if self.clear_state != ClearState::PendingVerification {
+                    return ClearStep::Finished(self.clear_outcome(ClearResult::Blocked));
+                }
+                self.clear_state = ClearState::Clearing;
+                self.pending_clear_action = Some(action);
+                ClearStep::Started
+            }
+        }
+    }
+
+    /// 执行已开始的清除工作并返回最终状态；调用方随后发布最终快照。
+    pub fn clear_continue(&mut self) -> ClearOutcome {
+        let Some(action) = self.pending_clear_action.take() else {
+            return self.clear_outcome(ClearResult::Blocked);
+        };
+        match action {
+            ClearAction::Start => self.continue_start_clear(),
+            ClearAction::Retry | ClearAction::Recheck => self.continue_pending_clear(),
+        }
+    }
+
+    fn continue_start_clear(&mut self) -> ClearOutcome {
+        match self.store.write_clear_marker() {
+            MarkerWriteOutcome::NotWritten => {
+                self.clear_state = ClearState::Ready;
+                self.clear_committed = false;
+                self.clear_start_uncertain = false;
+                self.clear_epoch_counted = false;
+                self.clear_outcome(ClearResult::NotStarted)
+            }
+            MarkerWriteOutcome::Written => {
+                self.clear_committed = true;
+                self.clear_start_uncertain = false;
+                self.clear_epoch_counted = true;
+                self.run_committed_clear()
+            }
+            MarkerWriteOutcome::Unknown => {
+                self.clear_state = ClearState::PendingVerification;
+                self.clear_committed = false;
+                self.clear_start_uncertain = true;
+                self.clear_epoch_counted = true;
+                self.clear_outcome(ClearResult::PendingVerification)
+            }
+        }
+    }
+
+    fn continue_pending_clear(&mut self) -> ClearOutcome {
+        match self.store.check_clear_marker() {
+            ClearMarkerState::Present => {
+                if !self.clear_epoch_counted {
+                    self.clear_generation += 1;
+                    self.clear_epoch_counted = true;
+                }
+                self.clear_committed = true;
+                self.clear_start_uncertain = false;
+                self.run_committed_clear()
+            }
+            ClearMarkerState::Unknown => {
+                self.clear_state = ClearState::PendingVerification;
+                self.clear_outcome(ClearResult::PendingVerification)
+            }
+            ClearMarkerState::Absent => {
+                let committed = self.clear_committed;
+                let uncertain_start = self.clear_start_uncertain;
+                match self.store.has_conversation_files() {
+                    None => {
+                        self.clear_state = ClearState::PendingVerification;
+                        self.clear_outcome(ClearResult::PendingVerification)
+                    }
+                    Some(has_files) => {
+                        if !uncertain_start {
+                            if has_files {
+                                // 标记已确认缺失并同步成功：不再删除，只按现状加载。
+                                self.load_conversation();
+                            } else {
+                                self.conversation = Some(Conversation::new());
+                                self.unavailable = None;
+                                self.corrupted = false;
+                            }
+                        }
+                        self.clear_state = ClearState::Ready;
+                        self.clear_committed = false;
+                        self.clear_start_uncertain = false;
+                        self.clear_epoch_counted = false;
+                        let result = if uncertain_start {
+                            ClearResult::NotStarted
+                        } else if committed {
+                            if has_files {
+                                ClearResult::Restored
+                            } else {
+                                ClearResult::Cleared
+                            }
+                        } else {
+                            ClearResult::Restored
+                        };
+                        self.clear_outcome(result)
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_committed_clear(&mut self) -> ClearOutcome {
+        self.invalidate_for_clear();
+        if !self.transport.revoke_writes(
+            self.clear_generation.saturating_sub(1),
+            CLEAR_REVOKE_TIMEOUT_MS,
+        ) {
+            self.clear_state = ClearState::Incomplete;
+            self.clear_committed = true;
+            self.clear_start_uncertain = false;
+            self.clear_epoch_counted = true;
+            return self.clear_outcome(ClearResult::Incomplete);
+        }
+        if self.store.clear_conversation_files() != ClearFilesOutcome::Cleared {
+            self.clear_state = ClearState::Incomplete;
+            self.clear_committed = true;
+            self.clear_start_uncertain = false;
+            self.clear_epoch_counted = true;
+            return self.clear_outcome(ClearResult::Incomplete);
+        }
+        match self.store.remove_clear_marker() {
+            MarkerRemovalOutcome::RemovedSynced => {
+                self.clear_state = ClearState::Ready;
+                self.conversation = Some(Conversation::new());
+                self.unavailable = None;
+                self.corrupted = false;
+                self.clear_committed = false;
+                self.clear_start_uncertain = false;
+                self.clear_epoch_counted = false;
+                self.clear_outcome(ClearResult::Cleared)
+            }
+            MarkerRemovalOutcome::RemovedUnsynced | MarkerRemovalOutcome::Unknown => {
+                self.clear_state = ClearState::PendingVerification;
+                self.clear_committed = true;
+                self.clear_start_uncertain = false;
+                self.clear_epoch_counted = true;
+                self.clear_outcome(ClearResult::PendingVerification)
+            }
+            MarkerRemovalOutcome::StillPresent => {
+                self.clear_state = ClearState::Incomplete;
+                self.clear_committed = true;
+                self.clear_start_uncertain = false;
+                self.clear_epoch_counted = true;
+                self.clear_outcome(ClearResult::Incomplete)
+            }
+        }
+    }
+
+    fn invalidate_for_clear(&mut self) {
+        self.requests.invalidate_timeline(self.timeline_id);
+        self.current_request_id = None;
+        self.stream = None;
+        self.stream_parser = None;
+        self.attempt_stream = false;
+        self.conversation = Some(Conversation::new());
+        self.unavailable = None;
+        self.corrupted = false;
+    }
+
+    fn load_conversation(&mut self) {
+        match self.store.load() {
+            LoadOutcome::Loaded {
+                conversation,
+                corrupted,
+            } => {
+                self.conversation = Some(conversation);
+                self.unavailable = None;
+                self.corrupted = corrupted;
+            }
+            LoadOutcome::Unavailable(reason) => {
+                self.conversation = None;
+                self.unavailable = Some(reason);
+                self.corrupted = false;
+            }
+        }
+    }
+
+    fn clear_blocked_reason(&self) -> Option<ClearBlockReason> {
+        if !self.loaded {
+            return Some(ClearBlockReason::Loading);
+        }
+        if self.clear_state.locks_chat() {
+            return Some(ClearBlockReason::InProgress);
+        }
+        match self.unavailable {
+            Some(UnavailableReason::UnsupportedVersion) => {
+                Some(ClearBlockReason::UnsupportedVersion)
+            }
+            Some(UnavailableReason::Storage) => Some(ClearBlockReason::Storage),
+            _ => None,
+        }
+    }
+
+    fn clear_outcome(&self, result: ClearResult) -> ClearOutcome {
+        ClearOutcome {
+            clear_generation: self.clear_generation,
+            result,
+        }
     }
 
     /// 处理流式数据回调；按请求标识匹配，只接受当前等待中的尝试，旧/重复/终止后丢弃。
@@ -778,7 +1150,7 @@ impl ChatController {
         reasoning_effort: ReasoningEffortUpdate,
         role_prompt: RolePromptUpdate,
     ) -> SaveSettingsOutcome {
-        if self.has_pending_turn() {
+        if self.has_pending_turn() || self.clear_state.locks_chat() {
             return SaveSettingsOutcome::Busy;
         }
         let validated = match protocol::validate_settings(
@@ -941,7 +1313,13 @@ impl ChatController {
         self.requests.mark_handed(request_id);
         if self
             .transport
-            .send(request_id.get(), attempt_id, &config.endpoint_url, &body)
+            .send(
+                request_id.get(),
+                attempt_id,
+                self.clear_generation,
+                &config.endpoint_url,
+                &body,
+            )
             .is_err()
         {
             self.current_request_id = None;
@@ -1010,6 +1388,7 @@ mod tests {
     use crate::chat::conversation::Role;
     use crate::chat::protocol::{ReasoningEffort, RolePromptUpdate};
     use crate::chat::requests::SendStage;
+    use crate::chat::store::{StoreFaults, CLEAR_MARKER_FILE_NAME};
     use serde_json::Value;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1055,6 +1434,7 @@ mod tests {
     struct SendCall {
         request_id: u64,
         attempt_id: u64,
+        clear_generation: u64,
         endpoint_url: String,
         request_body: String,
     }
@@ -1158,6 +1538,8 @@ mod tests {
     struct TransportFake {
         sends: Vec<SendCall>,
         fail_jni: bool,
+        revoke_calls: Vec<(u64, u64)>,
+        revoke_results: Vec<bool>,
     }
 
     #[derive(Clone)]
@@ -1168,6 +1550,7 @@ mod tests {
             &mut self,
             request_id: u64,
             attempt_id: u64,
+            clear_generation: u64,
             endpoint_url: &str,
             request_body: &str,
         ) -> Result<(), ()> {
@@ -1178,10 +1561,21 @@ mod tests {
             fake.sends.push(SendCall {
                 request_id,
                 attempt_id,
+                clear_generation,
                 endpoint_url: endpoint_url.to_string(),
                 request_body: request_body.to_string(),
             });
             Ok(())
+        }
+
+        fn revoke_writes(&mut self, up_to_generation: u64, timeout_ms: u64) -> bool {
+            let mut fake = self.0.lock().unwrap();
+            fake.revoke_calls.push((up_to_generation, timeout_ms));
+            if fake.revoke_results.is_empty() {
+                true
+            } else {
+                fake.revoke_results.remove(0)
+            }
         }
     }
 
@@ -1255,6 +1649,8 @@ mod tests {
         let transport = TransportHandle(Arc::new(Mutex::new(TransportFake {
             sends: Vec::new(),
             fail_jni: false,
+            revoke_calls: Vec::new(),
+            revoke_results: Vec::new(),
         })));
         let controller = ChatController::new(
             Store::new(store_dir.to_path_buf()),
@@ -1328,6 +1724,18 @@ mod tests {
 
         fn set_fail_jni(&self, fail: bool) {
             self.transport.0.lock().unwrap().fail_jni = fail;
+        }
+
+        fn set_revoke_results(&self, results: Vec<bool>) {
+            self.transport.0.lock().unwrap().revoke_results = results;
+        }
+
+        fn revoke_calls(&self) -> Vec<(u64, u64)> {
+            self.transport.0.lock().unwrap().revoke_calls.clone()
+        }
+
+        fn store(&self) -> &Store {
+            &self.controller.store
         }
 
         fn on_disk(&self) -> Option<Conversation> {
@@ -5374,5 +5782,795 @@ mod tests {
         assert!(harness.controller.current_request_id().is_none());
         assert!(!harness.controller.expire_request(request_id));
         assert!(harness.controller.snapshot().request_revision > before);
+    }
+
+    fn completed_conversation_bytes(user: &str, reply: &str) -> Vec<u8> {
+        let mut conversation = Conversation::new();
+        conversation.begin_new_turn(user).unwrap();
+        conversation.complete_turn(1, reply.to_string()).unwrap();
+        serde_json::to_vec(&conversation).unwrap()
+    }
+
+    #[test]
+    fn clear_availability_matches_loading_empty_unconfigured_and_waiting() {
+        let mut harness = Harness::new(SettingsState::Missing);
+        let loading = harness.controller.snapshot();
+        assert!(!loading.clear_available());
+        assert_eq!(
+            loading.clear_block_reason(),
+            Some(ClearBlockReason::Loading)
+        );
+        assert_eq!(
+            harness.controller.clear(ClearAction::Start, 1).result,
+            ClearResult::Blocked
+        );
+
+        let loaded = harness.controller.load();
+        assert!(loaded.clear_available());
+        assert_eq!(loaded.clear_block_reason(), None);
+        assert!(!loaded.clear_locks_chat());
+        harness.controller.send_message("hi");
+        assert!(harness.controller.snapshot().clear_available());
+    }
+
+    #[test]
+    fn clear_start_hides_old_state_and_removes_only_known_files() {
+        let mut harness = Harness::new(default_settings()).load();
+        assert_eq!(
+            harness.controller.send_message("old question"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        harness
+            .controller
+            .on_result(1, &success_result("old reply"));
+        let old_request_id = harness.last_send().request_id;
+        harness.write_raw("conversation.v1.json.tmp", b"tmp");
+        harness.write_raw("conversation.v1.json.corrupt-1", b"corrupt");
+        harness.write_raw("settings.bin", b"settings");
+        harness.write_raw("notes.txt", b"keep");
+        let revision_before = harness.controller.snapshot().request_revision;
+
+        let step = harness.controller.clear_begin(ClearAction::Start, 1);
+        assert_eq!(step, ClearStep::Started);
+        let mid = harness.controller.snapshot();
+        assert_eq!(mid.clear_state, ClearState::Clearing);
+        assert_eq!(mid.clear_generation, 2);
+        assert!(mid.messages().is_empty());
+        assert!(mid.stream().is_none());
+        assert!(mid.clear_locks_chat());
+        assert!(!mid.clear_available());
+        assert_eq!(mid.clear_block_reason(), Some(ClearBlockReason::InProgress));
+        assert!(!mid.settings_enabled());
+
+        let outcome = harness.controller.clear_continue();
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::Cleared
+            }
+        );
+        let after = harness.controller.snapshot();
+        assert_eq!(after.clear_state, ClearState::Ready);
+        assert_eq!(after.clear_generation, 2);
+        assert!(after.messages().is_empty());
+        assert!(after.clear_available());
+        assert_eq!(after.settings, default_settings());
+        assert!(after.request_revision > revision_before);
+        assert_eq!(harness.revoke_calls(), vec![(1, 5_000)]);
+        assert!(!harness.store_dir.join("conversation.v1.json").exists());
+        assert!(!harness.store_dir.join("conversation.v1.json.tmp").exists());
+        assert!(!harness
+            .store_dir
+            .join("conversation.v1.json.corrupt-1")
+            .exists());
+        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert_eq!(
+            fs::read(harness.store_dir.join("settings.bin")).unwrap(),
+            b"settings"
+        );
+        assert_eq!(
+            fs::read(harness.store_dir.join("notes.txt")).unwrap(),
+            b"keep"
+        );
+        assert!(harness.controller.request_list().entries.is_empty());
+        assert!(harness.controller.request_detail(old_request_id).is_none());
+    }
+
+    #[test]
+    fn clear_not_started_restores_conversation_and_keeps_old_request() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("old");
+        let old_request = harness.controller.current_request_id().unwrap();
+        harness.store().set_faults(StoreFaults {
+            fail_marker_create: true,
+            ..StoreFaults::default()
+        });
+
+        let outcome = harness.controller.clear(ClearAction::Start, 1);
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::NotStarted
+            }
+        );
+        assert_eq!(harness.controller.snapshot().clear_state, ClearState::Ready);
+        assert_eq!(harness.controller.snapshot().clear_generation, 2);
+        assert!(harness.controller.snapshot().is_pending());
+        assert_eq!(harness.controller.current_request_id(), Some(old_request));
+        assert!(harness.revoke_calls().is_empty());
+        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert_eq!(
+            harness.controller.send_message_with_generation("stale", 1),
+            SendOutcome::Rejected(SendRejection::Stale)
+        );
+        assert_eq!(
+            harness.controller.retry_with_generation(1),
+            RetryOutcome::Rejected(RetryRejection::Stale)
+        );
+
+        // 确认未开始：已受理的旧请求仍可按请求标识完成。
+        harness.controller.on_result(1, &success_result("reply"));
+        let snapshot = harness.controller.snapshot();
+        assert!(!snapshot.is_pending());
+        assert_eq!(snapshot.messages().len(), 2);
+        let accepted = harness.controller.send_message_with_generation("new", 2);
+        assert!(matches!(accepted, SendOutcome::Accepted { .. }));
+        assert_eq!(harness.last_send().clear_generation, 2);
+        assert!(harness.controller.request_list().entries.len() >= 2);
+    }
+
+    #[test]
+    fn clear_marker_unknown_rechecks_to_cleared_or_not_started() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("old");
+        harness.controller.on_result(1, &success_result("reply"));
+        harness.store().set_faults(StoreFaults {
+            fail_marker_write_dir_sync: true,
+            ..StoreFaults::default()
+        });
+        let outcome = harness.controller.clear(ClearAction::Start, 1);
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::PendingVerification
+            }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.clear_state, ClearState::PendingVerification);
+        assert!(snapshot.messages().is_empty());
+        assert!(harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert_eq!(
+            harness.controller.send_message_with_generation("x", 2),
+            SendOutcome::Rejected(SendRejection::ClearInProgress)
+        );
+        assert_eq!(
+            harness.controller.send_message_with_generation("x", 1),
+            SendOutcome::Rejected(SendRejection::Stale)
+        );
+        assert!(harness.controller.request_list().entries.is_empty());
+
+        harness.store().clear_faults();
+        let outcome = harness.controller.clear(ClearAction::Recheck, 2);
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::Cleared
+            }
+        );
+        assert_eq!(harness.revoke_calls(), vec![(1, 5_000)]);
+        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert!(!harness.store_dir.join("conversation.v1.json").exists());
+
+        // 标记写入结果未定，而重查时确认标记不存在：恢复原对话且不删除。
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("old");
+        harness.controller.on_result(1, &success_result("reply"));
+        harness.store().set_faults(StoreFaults {
+            fail_marker_write_dir_sync: true,
+            ..StoreFaults::default()
+        });
+        let outcome = harness.controller.clear(ClearAction::Start, 1);
+        assert_eq!(outcome.result, ClearResult::PendingVerification);
+        harness.store().clear_faults();
+        fs::remove_file(harness.store_dir.join(CLEAR_MARKER_FILE_NAME)).unwrap();
+        let outcome = harness.controller.clear(ClearAction::Recheck, 2);
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::NotStarted
+            }
+        );
+        assert_eq!(harness.controller.snapshot().clear_state, ClearState::Ready);
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        assert!(harness.store_dir.join("conversation.v1.json").exists());
+        assert!(harness.revoke_calls().is_empty());
+    }
+
+    #[test]
+    fn clear_incomplete_locks_chat_and_retry_only_continues_confirmed_scope() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.controller.send_message("old");
+        harness.controller.on_result(1, &success_result("reply"));
+        let old_request_id = harness.last_send().request_id;
+        harness.set_revoke_results(vec![false]);
+        let outcome = harness.controller.clear(ClearAction::Start, 1);
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::Incomplete
+            }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.clear_state, ClearState::Incomplete);
+        assert_eq!(snapshot.clear_generation, 2);
+        assert!(snapshot.messages().is_empty());
+        assert!(harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert_eq!(harness.revoke_calls(), vec![(1, 5_000)]);
+        assert_eq!(
+            harness.controller.send_message_with_generation("x", 2),
+            SendOutcome::Rejected(SendRejection::ClearInProgress)
+        );
+        assert_eq!(
+            harness.controller.send_message_with_generation("x", 1),
+            SendOutcome::Rejected(SendRejection::Stale)
+        );
+        assert_eq!(
+            harness.controller.retry_with_generation(2),
+            RetryOutcome::Rejected(RetryRejection::ClearInProgress)
+        );
+        assert_eq!(
+            harness.controller.clear(ClearAction::Start, 2).result,
+            ClearResult::Blocked
+        );
+        assert_eq!(
+            harness.controller.clear(ClearAction::Start, 1).result,
+            ClearResult::Stale
+        );
+        assert_eq!(
+            harness.controller.clear(ClearAction::Recheck, 2).result,
+            ClearResult::Blocked
+        );
+        assert_eq!(
+            harness
+                .controller
+                .save_settings_with_stream_and_effort_and_role(
+                    "https://api.deepseek.com",
+                    "deepseek-flash",
+                    "",
+                    None,
+                    ReasoningEffortUpdate::Omitted,
+                    RolePromptUpdate::Omitted,
+                ),
+            SaveSettingsOutcome::Busy
+        );
+        assert!(harness.controller.request_list().entries.is_empty());
+        assert!(harness.controller.request_detail(old_request_id).is_none());
+
+        let outcome = harness.controller.clear(ClearAction::Retry, 2);
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::Cleared
+            }
+        );
+        assert_eq!(harness.revoke_calls(), vec![(1, 5_000), (1, 5_000)]);
+        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert!(!harness.store_dir.join("conversation.v1.json").exists());
+        assert!(harness.controller.snapshot().clear_available());
+    }
+
+    #[test]
+    fn clear_file_removal_failure_keeps_marker_and_retries() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.write_raw(
+            "conversation.v1.json",
+            &completed_conversation_bytes("old", "reply"),
+        );
+        harness.write_raw("conversation.v1.json.corrupt-1", b"corrupt");
+        harness.store().set_faults(StoreFaults {
+            fail_clear_remove: Some("conversation.v1.json.corrupt-1".to_string()),
+            ..StoreFaults::default()
+        });
+        let outcome = harness.controller.clear(ClearAction::Start, 1);
+        assert_eq!(outcome.result, ClearResult::Incomplete);
+        assert!(harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert!(harness
+            .store_dir
+            .join("conversation.v1.json.corrupt-1")
+            .exists());
+        harness.store().clear_faults();
+        let outcome = harness.controller.clear(ClearAction::Retry, 2);
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::Cleared
+            }
+        );
+        assert!(!harness.store_dir.join("conversation.v1.json").exists());
+        assert!(!harness
+            .store_dir
+            .join("conversation.v1.json.corrupt-1")
+            .exists());
+        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn marker_removed_sync_failure_is_pending_and_never_deletes_new_history() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.write_raw(
+            "conversation.v1.json",
+            &completed_conversation_bytes("old", "reply"),
+        );
+        harness.store().set_faults(StoreFaults {
+            fail_marker_remove_dir_sync: true,
+            ..StoreFaults::default()
+        });
+        let outcome = harness.controller.clear(ClearAction::Start, 1);
+        assert_eq!(outcome.result, ClearResult::PendingVerification);
+        assert_eq!(
+            harness.controller.snapshot().clear_state,
+            ClearState::PendingVerification
+        );
+        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert!(!harness.store_dir.join("conversation.v1.json").exists());
+        assert_eq!(
+            harness.controller.send_message_with_generation("x", 2),
+            SendOutcome::Rejected(SendRejection::ClearInProgress)
+        );
+        harness.store().clear_faults();
+        let outcome = harness.controller.clear(ClearAction::Recheck, 2);
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::Cleared
+            }
+        );
+
+        // 标记已不可见后出现新的对话文件：重新检查只加载现状，绝不按旧意图删除。
+        let mut harness = Harness::new(default_settings()).load();
+        harness.write_raw(
+            "conversation.v1.json",
+            &completed_conversation_bytes("old", "reply"),
+        );
+        harness.store().set_faults(StoreFaults {
+            fail_marker_remove_dir_sync: true,
+            ..StoreFaults::default()
+        });
+        assert_eq!(
+            harness.controller.clear(ClearAction::Start, 1).result,
+            ClearResult::PendingVerification
+        );
+        harness.store().clear_faults();
+        harness.write_raw(
+            "conversation.v1.json",
+            &completed_conversation_bytes("new", "fresh"),
+        );
+        let outcome = harness.controller.clear(ClearAction::Recheck, 2);
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::Restored
+            }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.clear_state, ClearState::Ready);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(snapshot.messages()[0].text, "new");
+        assert!(harness.store_dir.join("conversation.v1.json").exists());
+    }
+
+    #[test]
+    fn startup_marker_recovery_clears_and_keeps_settings() {
+        let mut harness = Harness::new(default_settings());
+        harness.write_raw(
+            "conversation.v1.json",
+            &completed_conversation_bytes("old", "reply"),
+        );
+        harness.write_raw("conversation.v1.json.tmp", b"tmp");
+        harness.write_raw("conversation.v1.json.corrupt-1", b"corrupt");
+        harness.write_raw("settings.bin", b"settings");
+        assert_eq!(
+            harness.store().write_clear_marker(),
+            MarkerWriteOutcome::Written
+        );
+        let snapshot = harness.controller.load();
+        assert_eq!(snapshot.clear_state, ClearState::Ready);
+        assert_eq!(snapshot.clear_generation, 2);
+        assert!(snapshot.messages().is_empty());
+        assert!(snapshot.clear_available());
+        assert_eq!(snapshot.settings, default_settings());
+        assert_eq!(harness.revoke_calls(), vec![(1, 5_000)]);
+        assert!(!harness.store_dir.join("conversation.v1.json").exists());
+        assert!(!harness.store_dir.join("conversation.v1.json.tmp").exists());
+        assert!(!harness
+            .store_dir
+            .join("conversation.v1.json.corrupt-1")
+            .exists());
+        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert_eq!(
+            fs::read(harness.store_dir.join("settings.bin")).unwrap(),
+            b"settings"
+        );
+
+        // 重启恢复时撤销失败：保持未完成并可重试。
+        let mut harness = Harness::new(default_settings());
+        harness.write_raw(
+            "conversation.v1.json",
+            &completed_conversation_bytes("old", "reply"),
+        );
+        assert_eq!(
+            harness.store().write_clear_marker(),
+            MarkerWriteOutcome::Written
+        );
+        harness.set_revoke_results(vec![false]);
+        let snapshot = harness.controller.load();
+        assert_eq!(snapshot.clear_state, ClearState::Incomplete);
+        assert_eq!(snapshot.clear_generation, 2);
+        assert!(harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert!(harness.store_dir.join("conversation.v1.json").exists());
+        let outcome = harness.controller.clear(ClearAction::Retry, 2);
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::Cleared
+            }
+        );
+        assert!(!harness.store_dir.join("conversation.v1.json").exists());
+        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+
+        // 标记优先：即使主文件是不可读的未来版，已确认的清除继续完成。
+        let mut harness = Harness::new(default_settings());
+        harness.write_raw(
+            "conversation.v1.json",
+            br#"{"version":2,"last_attempt_id":1,"messages":[],"future":true}"#,
+        );
+        assert_eq!(
+            harness.store().write_clear_marker(),
+            MarkerWriteOutcome::Written
+        );
+        let snapshot = harness.controller.load();
+        assert_eq!(snapshot.clear_state, ClearState::Ready);
+        assert!(snapshot.messages().is_empty());
+        assert!(!harness.store_dir.join("conversation.v1.json").exists());
+    }
+
+    #[test]
+    fn startup_absent_marker_sync_failure_rechecks_to_restored() {
+        let mut harness = Harness::new(default_settings());
+        harness.write_raw(
+            "conversation.v1.json",
+            &completed_conversation_bytes("old", "reply"),
+        );
+        harness.store().set_faults(StoreFaults {
+            fail_marker_absent_dir_sync: true,
+            ..StoreFaults::default()
+        });
+        let snapshot = harness.controller.load();
+        assert_eq!(snapshot.clear_state, ClearState::PendingVerification);
+        assert_eq!(snapshot.clear_generation, 1);
+        assert!(snapshot.messages().is_empty());
+        assert!(!snapshot.clear_available());
+        assert_eq!(
+            snapshot.clear_block_reason(),
+            Some(ClearBlockReason::InProgress)
+        );
+        harness.store().clear_faults();
+        let outcome = harness.controller.clear(ClearAction::Recheck, 1);
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 1,
+                result: ClearResult::Restored
+            }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.clear_state, ClearState::Ready);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert!(snapshot.clear_available());
+        assert!(harness.store_dir.join("conversation.v1.json").exists());
+        assert!(harness.revoke_calls().is_empty());
+    }
+
+    #[test]
+    fn future_version_storage_failure_and_corruption_gate_clear() {
+        let future = br#"{"version":2,"last_attempt_id":9,"messages":[],"future":true}"#;
+        let mut harness = Harness::new(default_settings());
+        harness.write_raw("conversation.v1.json", future);
+        let snapshot = harness.controller.load();
+        assert!(matches!(
+            &snapshot.conversation,
+            ConversationView::Unavailable(UnavailableReason::UnsupportedVersion)
+        ));
+        assert_eq!(snapshot.clear_state, ClearState::Ready);
+        assert!(!snapshot.clear_available());
+        assert_eq!(
+            snapshot.clear_block_reason(),
+            Some(ClearBlockReason::UnsupportedVersion)
+        );
+        assert_eq!(
+            harness.controller.clear(ClearAction::Start, 1).result,
+            ClearResult::Blocked
+        );
+        assert_eq!(harness.controller.snapshot().clear_generation, 1);
+        assert_eq!(
+            fs::read(harness.store_dir.join("conversation.v1.json")).unwrap(),
+            future
+        );
+        assert!(harness.revoke_calls().is_empty());
+
+        let mut harness = Harness::new(default_settings());
+        fs::create_dir_all(harness.store_dir.join("conversation.v1.json")).unwrap();
+        let snapshot = harness.controller.load();
+        assert!(matches!(
+            &snapshot.conversation,
+            ConversationView::Unavailable(UnavailableReason::Storage)
+        ));
+        assert!(!snapshot.clear_available());
+        assert_eq!(
+            snapshot.clear_block_reason(),
+            Some(ClearBlockReason::Storage)
+        );
+        assert_eq!(
+            harness.controller.clear(ClearAction::Start, 1).result,
+            ClearResult::Blocked
+        );
+        assert!(harness.store_dir.join("conversation.v1.json").is_dir());
+
+        let mut harness = Harness::new(default_settings());
+        harness.write_raw("conversation.v1.json", b"broken");
+        let snapshot = harness.controller.load();
+        assert!(snapshot.corrupted());
+        assert!(snapshot.clear_available());
+        let outcome = harness.controller.clear(ClearAction::Start, 1);
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        let names: Vec<String> = fs::read_dir(&harness.store_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names
+            .iter()
+            .all(|name| !name.starts_with("conversation.v1.json")));
+    }
+
+    #[test]
+    fn clear_while_pending_invalidates_old_callbacks_and_allows_new_attempt() {
+        let mut harness = Harness::new(default_settings()).load();
+        assert_eq!(
+            harness.controller.send_message("old"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let old_request = harness.controller.current_request_id().unwrap();
+        harness
+            .controller
+            .on_request_stream_data(old_request, &stream_content("part"));
+        assert!(harness.controller.snapshot().stream().is_some());
+
+        let outcome = harness.controller.clear(ClearAction::Start, 1);
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert_eq!(harness.revoke_calls(), vec![(1, 5_000)]);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.clear_state, ClearState::Ready);
+        assert_eq!(snapshot.clear_generation, 2);
+        assert!(snapshot.messages().is_empty());
+        assert!(snapshot.stream().is_none());
+        assert!(harness.controller.current_request_id().is_none());
+        assert!(harness.controller.request_list().entries.is_empty());
+        assert!(harness
+            .controller
+            .request_detail(old_request.get())
+            .is_none());
+
+        assert!(!harness.controller.on_request_stage(old_request, "written"));
+        harness
+            .controller
+            .on_request_result(old_request, &success_result("late"));
+        harness
+            .controller
+            .on_request_stream_data(old_request, &stream_content("late"));
+        assert!(!harness.controller.expire_request(old_request));
+        assert_eq!(harness.controller.snapshot().messages().len(), 0);
+        assert_eq!(
+            harness.controller.send_message_with_generation("stale", 1),
+            SendOutcome::Rejected(SendRejection::Stale)
+        );
+
+        let accepted = harness.controller.send_message_with_generation("new", 2);
+        assert_eq!(accepted, SendOutcome::Accepted { attempt_id: 1 });
+        let new_request = harness.controller.current_request_id().unwrap();
+        assert_ne!(new_request, old_request);
+        let send = harness.last_send();
+        assert_eq!(send.clear_generation, 2);
+        assert_eq!(send.request_id, new_request.get());
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![("user".to_string(), "new".to_string())]
+        );
+        harness
+            .controller
+            .on_request_result(old_request, &success_result("late again"));
+        assert!(harness.controller.snapshot().is_pending());
+        harness
+            .controller
+            .on_result(1, &success_result("new reply"));
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        assert!(harness
+            .controller
+            .request_detail(old_request.get())
+            .is_none());
+    }
+
+    #[test]
+    fn clear_can_restart_after_success_and_rejects_stale_generation() {
+        let mut harness = Harness::new(default_settings()).load();
+        assert_eq!(
+            harness.controller.clear(ClearAction::Start, 1),
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::Cleared
+            }
+        );
+        assert_eq!(
+            harness.controller.clear(ClearAction::Start, 1),
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::Stale
+            }
+        );
+        assert_eq!(harness.controller.snapshot().clear_generation, 2);
+        assert_eq!(
+            harness.controller.clear(ClearAction::Start, 2),
+            ClearOutcome {
+                clear_generation: 3,
+                result: ClearResult::Cleared
+            }
+        );
+        assert_eq!(harness.controller.snapshot().clear_generation, 3);
+        assert_eq!(
+            harness.controller.clear(ClearAction::Retry, 3).result,
+            ClearResult::Blocked
+        );
+        assert_eq!(
+            harness.controller.clear(ClearAction::Recheck, 3).result,
+            ClearResult::Blocked
+        );
+        assert_eq!(harness.revoke_calls(), vec![(1, 5_000), (2, 5_000)]);
+    }
+
+    #[test]
+    fn clear_preserves_role_settings_and_next_request_has_no_old_history() {
+        let settings =
+            ok_settings_with_role("https://api.deepseek.com", "deepseek-flash", "保留设定");
+        let mut harness = Harness::new(settings.clone()).load();
+        harness.controller.send_message("old");
+        harness
+            .controller
+            .on_result(1, &success_result("old reply"));
+        let outcome = harness.controller.clear(ClearAction::Start, 1);
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert_eq!(harness.controller.snapshot().settings, settings);
+        let accepted = harness.controller.send_message_with_generation("new", 2);
+        assert!(matches!(accepted, SendOutcome::Accepted { .. }));
+        let send = harness.last_send();
+        assert_eq!(send.clear_generation, 2);
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![
+                ("system".to_string(), "保留设定".to_string()),
+                ("user".to_string(), "new".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn restart_after_marker_invisible_sync_failure_stays_locked_until_sync() {
+        let mut harness = Harness::new(default_settings()).load();
+        harness.write_raw(
+            "conversation.v1.json",
+            &completed_conversation_bytes("old", "reply"),
+        );
+        harness.store().set_faults(StoreFaults {
+            fail_marker_remove_dir_sync: true,
+            ..StoreFaults::default()
+        });
+        assert_eq!(
+            harness.controller.clear(ClearAction::Start, 1).result,
+            ClearResult::PendingVerification
+        );
+        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert!(!harness.store_dir.join("conversation.v1.json").exists());
+
+        let (mut restarted, _settings, transport) = harness.reopen(default_settings());
+        restarted.store.set_faults(StoreFaults {
+            fail_marker_absent_dir_sync: true,
+            ..StoreFaults::default()
+        });
+        let snapshot = restarted.load();
+        assert_eq!(snapshot.clear_state, ClearState::PendingVerification);
+        assert_eq!(snapshot.clear_generation, 1);
+        assert!(snapshot.messages().is_empty());
+        assert!(!snapshot.clear_available());
+        assert_eq!(
+            restarted.send_message_with_generation("blocked", 1),
+            SendOutcome::Rejected(SendRejection::ClearInProgress)
+        );
+        restarted.store.clear_faults();
+        let outcome = restarted.clear(ClearAction::Recheck, 1);
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 1,
+                result: ClearResult::Restored
+            }
+        );
+        let snapshot = restarted.snapshot();
+        assert_eq!(snapshot.clear_state, ClearState::Ready);
+        assert!(snapshot.clear_available());
+        assert!(snapshot.messages().is_empty());
+        let accepted = restarted.send_message_with_generation("new", 1);
+        assert!(matches!(accepted, SendOutcome::Accepted { .. }));
+        let sends = transport.0.lock().unwrap().sends.clone();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].clear_generation, 1);
+    }
+
+    #[test]
+    fn startup_marker_present_sync_failure_rechecks_with_new_generation() {
+        let mut harness = Harness::new(default_settings());
+        harness.write_raw(
+            "conversation.v1.json",
+            &completed_conversation_bytes("old", "reply"),
+        );
+        assert_eq!(
+            harness.store().write_clear_marker(),
+            MarkerWriteOutcome::Written
+        );
+        harness.store().set_faults(StoreFaults {
+            fail_marker_present_dir_sync: true,
+            ..StoreFaults::default()
+        });
+        let snapshot = harness.controller.load();
+        assert_eq!(snapshot.clear_state, ClearState::PendingVerification);
+        assert_eq!(snapshot.clear_generation, 1);
+        assert!(snapshot.messages().is_empty());
+        harness.store().clear_faults();
+        let outcome = harness.controller.clear(ClearAction::Recheck, 1);
+        assert_eq!(
+            outcome,
+            ClearOutcome {
+                clear_generation: 2,
+                result: ClearResult::Cleared
+            }
+        );
+        assert_eq!(harness.revoke_calls(), vec![(1, 5_000)]);
+        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert!(!harness.store_dir.join("conversation.v1.json").exists());
+    }
+
+    #[test]
+    fn unreadable_chat_directory_is_pending_not_absent() {
+        let mut harness = Harness::new(default_settings());
+        fs::write(&harness.store_dir, b"not a directory").unwrap();
+        let snapshot = harness.controller.load();
+        assert_eq!(snapshot.clear_state, ClearState::PendingVerification);
+        assert!(!snapshot.clear_available());
+        assert!(snapshot.messages().is_empty());
+        assert_eq!(
+            harness.controller.clear(ClearAction::Start, 1).result,
+            ClearResult::Blocked
+        );
+        let outcome = harness.controller.clear(ClearAction::Recheck, 1);
+        assert_eq!(outcome.result, ClearResult::PendingVerification);
+        assert_eq!(fs::read(&harness.store_dir).unwrap(), b"not a directory");
     }
 }

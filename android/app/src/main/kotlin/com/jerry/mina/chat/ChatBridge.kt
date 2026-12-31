@@ -26,10 +26,17 @@ class ChatBridge(context: Context) {
         "{\"ok\":false,\"error\":\"storage\"}"
     }
 
-    fun send(requestId: Long, attemptId: Long, endpointUrl: String, requestBody: String) {
+    fun send(
+        requestId: Long,
+        attemptId: Long,
+        clearGeneration: Long,
+        endpointUrl: String,
+        requestBody: String,
+    ) {
         transport.send(
             requestId = requestId,
             attemptId = attemptId,
+            clearGeneration = clearGeneration,
             endpointUrl = endpointUrl,
             requestBody = requestBody,
             onStage = { id, stage ->
@@ -55,6 +62,14 @@ class ChatBridge(context: Context) {
             },
         )
     }
+
+    /** 兼容旧调用：默认清除代次 1。 */
+    fun send(requestId: Long, attemptId: Long, endpointUrl: String, requestBody: String) {
+        send(requestId, attemptId, CHAT_DEFAULT_CLEAR_GENERATION, endpointUrl, requestBody)
+    }
+
+    fun revokeWrites(upToGeneration: Long, timeoutMs: Long): Boolean =
+        transport.revokeWrites(upToGeneration, timeoutMs)
 
     external fun nativeOnStage(requestId: Long, stage: String)
     external fun nativeOnStreamData(requestId: Long, data: String)

@@ -1074,7 +1074,7 @@ def validate_materials(chat_dir):
             '同步（--force 可重新生成）')
 
 
-def execute(apk, out, serial, avd, chat_dir):
+def execute(apk, out, serial, avd, chat_dir, run_class=ChatRun):
     started = time.monotonic()
     digest = sha256(apk)
     (out / 'apk.sha256').write_text(f'{digest}  {apk.name}\n')
@@ -1110,8 +1110,8 @@ def execute(apk, out, serial, avd, chat_dir):
                 for server in (server_a, server_b):
                     session.adb('reverse', f'tcp:{server.port}', f'tcp:{server.port}')
                     reversed_ports.append(server.port)
-                run = ChatRun(session, server_a, server_b, out, keys, models,
-                              old_save_hash)
+                run = run_class(session, server_a, server_b, out, keys, models,
+                                old_save_hash)
                 scenarios = run.run()
                 session.collect_logs()
                 session.verify_clean()
@@ -1139,8 +1139,8 @@ def execute(apk, out, serial, avd, chat_dir):
           f'耗时 {time.monotonic() - started:.1f}s', flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(run_class=ChatRun, description=__doc__, prefix='chat-'):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument('apk', type=Path)
     parser.add_argument('--test-chat', type=Path, default=None,
                         help='测试 CA/服务器证书目录（默认 MINA_TEST_CHAT 或 .local/test-chat）')
@@ -1175,8 +1175,8 @@ def main():
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f'等待模拟器锁超时：{lock.name}')
                 time.sleep(1)
-        out = Path(tempfile.mkdtemp(prefix='chat-', dir=artifacts))
-        execute(args.apk, out, serial, avd, chat_dir)
+        out = Path(tempfile.mkdtemp(prefix=prefix, dir=artifacts))
+        execute(args.apk, out, serial, avd, chat_dir, run_class)
 
 
 if __name__ == '__main__':

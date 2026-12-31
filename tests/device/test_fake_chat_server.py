@@ -14,6 +14,7 @@ import os
 import secrets
 import ssl
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -229,6 +230,43 @@ class FakeChatServerTests(unittest.TestCase):
         self.assertLess(first_elapsed, 0.30)
         self.assertEqual(head + rest, b''.join(script))
         self.assertGreaterEqual(total_elapsed, 0.30)
+        self.assert_clean_request(stream=True)
+
+    def test_sse_script_event_gate_blocks_until_released(self):
+        script = sc.typical_sse_script(
+            self.model, ('before-gate', 'after-gate'), finish_reason='stop',
+            include_usage=False, include_role=False)
+        first, later = script[0], b''.join(script[1:])
+        gate = threading.Event()
+        self.server.expect(stream=True)
+        self.server.respond_sse_script([(0.0, first), (gate, later)])
+        payload = json.dumps(self.body(True)).encode('utf-8')
+        conn = http.client.HTTPSConnection(
+            '127.0.0.1', self.server.port,
+            context=ssl._create_unverified_context(), timeout=10)
+        self.addCleanup(conn.close)
+        conn.request('POST', '/v1/chat/completions', payload, {
+            'Authorization': f'Bearer {self.key}',
+            'Content-Type': 'application/json',
+            'Accept': 'text/event-stream, application/json',
+        })
+        response = conn.getresponse()
+        self.assertEqual(response.read(len(first)), first)
+        received = {}
+
+        def read_rest():
+            received['body'] = response.read()
+
+        worker = threading.Thread(target=read_rest)
+        worker.start()
+        worker.join(0.4)
+        self.assertTrue(worker.is_alive(), '事件未放行时后续分块不应提前到达')
+        with self.assertRaises(TimeoutError):
+            self.server.wait_for_request_completed(0, timeout=0.1)
+        gate.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), '放行后后续分块未及时到达')
+        self.assertEqual(first + received['body'], b''.join(script))
         self.assert_clean_request(stream=True)
 
     def test_aborted_stream_is_incomplete_not_full(self):

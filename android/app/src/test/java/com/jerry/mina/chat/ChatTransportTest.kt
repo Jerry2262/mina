@@ -52,6 +52,7 @@ class ChatTransportTest {
         maxSseFrameBytes: Int = CHAT_MAX_SSE_FRAME_BYTES,
         maxSseEvents: Int = CHAT_MAX_SSE_EVENTS,
         maxSseBytes: Int = CHAT_MAX_SSE_BYTES,
+        beforeWriteAuthorization: (Long) -> Unit = {},
     ): ChatTransport = ChatTransport(
         settingsSnapshot = snapshot,
         connectionOpener = opener,
@@ -64,6 +65,7 @@ class ChatTransportTest {
         maxSseFrameBytes = maxSseFrameBytes,
         maxSseEvents = maxSseEvents,
         maxSseBytes = maxSseBytes,
+        beforeWriteAuthorization = beforeWriteAuthorization,
     ).also { transport = it }
 
     private fun okBody(json: String): String {
@@ -1352,6 +1354,382 @@ class ChatTransportTest {
         assertEquals(1, recorder.count())
         assertTrue(connection.disconnectCount.get() >= 1)
     }
+
+    @Test
+    fun revokedGenerationSendIsRejectedWithPreWriteInterrupted() {
+        var opened = 0
+        val normal = FakeConnection(URL(endpoint), body = "{\"ok\":true}".toByteArray())
+        val t = newTransport(opener = {
+            opened++
+            normal
+        })
+        assertTrue(t.revokeWrites(1, 100))
+
+        val rejected = Recorder()
+        t.send(
+            201,
+            1,
+            1,
+            endpoint,
+            "{\"model\":\"SECRET-REVOKED-BODY\"}",
+            rejected::onStage,
+            rejected::onStreamData,
+            rejected::callback,
+        )
+        val result = rejected.awaitOne()
+        assertEquals(201L, result.id)
+        assertError(result.json, "interrupted")
+        assertFalse(result.json.contains("SECRET-REVOKED-BODY"))
+        assertEquals(listOf("pre_write"), rejected.stageAll().map { it.stage })
+        assertTrue(rejected.stageAll().all { it.id == 201L })
+        assertEquals(0, opened)
+
+        val fresh = Recorder()
+        t.send(202, 2, 2, endpoint, "{}", fresh::onStage, fresh::onStreamData, fresh::callback)
+        val freshResult = fresh.awaitOne()
+        assertEquals(202L, freshResult.id)
+        assertEquals("{\"ok\":true}", okBody(freshResult.json))
+        assertEquals(listOf("written", "response"), fresh.stageAll().map { it.stage })
+        assertEquals(1, opened)
+    }
+
+    @Test
+    fun revokeBeforeWritePermissionReportsPreWriteAndBlocksLateWrite() {
+        val permissionEntered = CountDownLatch(1)
+        val permissionGate = CountDownLatch(1)
+        val oldCloseEntered = CountDownLatch(1)
+        val oldConnection = FakeConnection(URL(endpoint), closeEntered = oldCloseEntered)
+        val newConnection = FakeConnection(URL(endpoint), body = "{\"new\":true}".toByteArray())
+        val connections = listOf(oldConnection, newConnection).iterator()
+        val t = newTransport(
+            opener = { connections.next() },
+            beforeWriteAuthorization = { id ->
+                if (id == 211L) {
+                    permissionEntered.countDown()
+                    permissionGate.await()
+                }
+            },
+        )
+        val oldRecorder = Recorder()
+        t.send(
+            211,
+            1,
+            1,
+            endpoint,
+            "{\"model\":\"old-secret\"}",
+            oldRecorder::onStage,
+            oldRecorder::onStreamData,
+            oldRecorder::callback,
+        )
+        assertTrue(permissionEntered.await(5, TimeUnit.SECONDS))
+
+        assertTrue(t.revokeWrites(1, 1_000))
+        val oldResult = oldRecorder.awaitOne(3_000)
+        assertEquals(211L, oldResult.id)
+        assertError(oldResult.json, "interrupted")
+        assertFalse(oldResult.json.contains("old-secret"))
+        assertEquals(listOf("pre_write"), oldRecorder.stageAll().map { it.stage })
+        assertTrue(oldRecorder.stageAll().all { it.id == 211L })
+        assertTrue(oldConnection.outputBytes.isEmpty())
+
+        val newRecorder = Recorder()
+        t.send(212, 2, 2, endpoint, "{}", newRecorder::onStage, newRecorder::onStreamData, newRecorder::callback)
+        val newResult = newRecorder.awaitOne(3_000)
+        assertEquals(212L, newResult.id)
+        assertEquals("{\"new\":true}", okBody(newResult.json))
+        assertEquals(listOf("written", "response"), newRecorder.stageAll().map { it.stage })
+
+        permissionGate.countDown()
+        assertTrue(oldCloseEntered.await(5, TimeUnit.SECONDS))
+        Thread.sleep(50)
+        assertTrue(oldConnection.outputBytes.isEmpty())
+        assertEquals(1, oldRecorder.count())
+        assertEquals(1, oldConnection.outputClosed.get())
+    }
+
+    @Test
+    fun revokeDuringAuthorizedWriteTimesOutUntilWriteEnds() {
+        val writeGate = CountDownLatch(1)
+        val writeEntered = CountDownLatch(1)
+        val closeEntered = CountDownLatch(1)
+        val connection = FakeConnection(
+            URL(endpoint),
+            body = "{\"ok\":true}".toByteArray(),
+            writeGate = writeGate,
+            writeEntered = writeEntered,
+            closeEntered = closeEntered,
+        )
+        val t = newTransport(opener = { connection }, totalTimeoutMs = 5_000)
+        val recorder = Recorder()
+        t.send(
+            221,
+            1,
+            1,
+            endpoint,
+            "{\"model\":\"old-write\"}",
+            recorder::onStage,
+            recorder::onStreamData,
+            recorder::callback,
+        )
+        assertTrue(writeEntered.await(5, TimeUnit.SECONDS))
+
+        val started = System.nanoTime()
+        assertFalse(t.revokeWrites(1, 200))
+        val revokeElapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("revoke returned too early: $revokeElapsedMs ms", revokeElapsedMs >= 100)
+        assertEquals(0, recorder.count())
+
+        writeGate.countDown()
+        assertTrue(closeEntered.await(5, TimeUnit.SECONDS))
+        val result = recorder.awaitOne(3_000)
+        assertEquals(221L, result.id)
+        assertError(result.json, "interrupted")
+        assertFalse(result.json.contains("old-write"))
+        assertEquals(listOf("written"), recorder.stageAll().map { it.stage })
+        assertEquals("{\"model\":\"old-write\"}", connection.outputBytes.toString(Charsets.UTF_8))
+        assertTrue(t.revokeWrites(1, 1_000))
+        assertEquals(1, recorder.count())
+    }
+
+    @Test
+    fun revokeDisconnectsAuthorizedWriteAndWaitsForAbandon() {
+        val writeGate = CountDownLatch(1)
+        val writeEntered = CountDownLatch(1)
+        val connection = FakeConnection(
+            URL(endpoint),
+            writeGate = writeGate,
+            releaseWriteGateOnDisconnect = true,
+            writeFailsAfterGate = true,
+            writeEntered = writeEntered,
+        )
+        val t = newTransport(opener = { connection }, totalTimeoutMs = 5_000)
+        val recorder = Recorder()
+        t.send(231, 1, 1, endpoint, "{}", recorder::onStage, recorder::onStreamData, recorder::callback)
+        assertTrue(writeEntered.await(5, TimeUnit.SECONDS))
+
+        assertTrue(t.revokeWrites(1, 1_000))
+        val result = recorder.awaitOne(3_000)
+        assertEquals(231L, result.id)
+        assertError(result.json, "interrupted")
+        assertTrue(recorder.stageAll().isEmpty())
+        assertTrue(connection.outputBytes.isEmpty())
+        assertEquals(1, recorder.count())
+        assertTrue(connection.disconnectCount.get() >= 1)
+        assertTrue(t.revokeWrites(1, 1_000))
+    }
+
+    @Test
+    fun timeoutWhileAcquiringOutputStreamAndRevokeBlocksOldWrite() {
+        val outputGate = CountDownLatch(1)
+        val outputEntered = CountDownLatch(1)
+        val oldCloseEntered = CountDownLatch(1)
+        val oldConnection = FakeConnection(
+            URL(endpoint),
+            outputStreamGate = outputGate,
+            outputStreamEntered = outputEntered,
+            closeEntered = oldCloseEntered,
+        )
+        val newConnection = FakeConnection(URL(endpoint), body = "{\"new\":true}".toByteArray())
+        val connections = listOf(oldConnection, newConnection).iterator()
+        val t = newTransport(opener = { connections.next() }, totalTimeoutMs = 1_000)
+        val oldRecorder = Recorder()
+        t.send(
+            241,
+            1,
+            1,
+            endpoint,
+            "{\"model\":\"old-secret\"}",
+            oldRecorder::onStage,
+            oldRecorder::onStreamData,
+            oldRecorder::callback,
+        )
+        assertTrue(outputEntered.await(5, TimeUnit.SECONDS))
+
+        val timeoutResult = oldRecorder.awaitOne(3_000)
+        assertEquals(241L, timeoutResult.id)
+        assertError(timeoutResult.json, "timeout")
+        assertTrue(oldRecorder.stageAll().isEmpty())
+
+        assertTrue(t.revokeWrites(1, 1_000))
+        val newRecorder = Recorder()
+        t.send(242, 2, 2, endpoint, "{}", newRecorder::onStage, newRecorder::onStreamData, newRecorder::callback)
+        val newResult = newRecorder.awaitOne(3_000)
+        assertEquals(242L, newResult.id)
+        assertEquals("{\"new\":true}", okBody(newResult.json))
+
+        outputGate.countDown()
+        assertTrue(oldCloseEntered.await(5, TimeUnit.SECONDS))
+        Thread.sleep(50)
+        assertTrue(oldConnection.outputBytes.isEmpty())
+        assertEquals(1, oldRecorder.count())
+        assertTrue(oldRecorder.stageAll().isEmpty())
+        assertEquals(1, oldConnection.outputClosed.get())
+    }
+
+    @Test
+    fun timeoutAfterOutputStreamBeforePermissionAndRevokeBlocksOldWrite() {
+        val permissionEntered = CountDownLatch(1)
+        val permissionGate = CountDownLatch(1)
+        val oldCloseEntered = CountDownLatch(1)
+        val oldConnection = FakeConnection(URL(endpoint), closeEntered = oldCloseEntered)
+        val newConnection = FakeConnection(URL(endpoint), body = "{\"new\":true}".toByteArray())
+        val connections = listOf(oldConnection, newConnection).iterator()
+        val t = newTransport(
+            opener = { connections.next() },
+            totalTimeoutMs = 1_000,
+            beforeWriteAuthorization = { id ->
+                if (id == 251L) {
+                    permissionEntered.countDown()
+                    permissionGate.await()
+                }
+            },
+        )
+        val oldRecorder = Recorder()
+        t.send(
+            251,
+            1,
+            1,
+            endpoint,
+            "{\"model\":\"old-secret\"}",
+            oldRecorder::onStage,
+            oldRecorder::onStreamData,
+            oldRecorder::callback,
+        )
+        assertTrue(permissionEntered.await(5, TimeUnit.SECONDS))
+
+        val timeoutResult = oldRecorder.awaitOne(3_000)
+        assertEquals(251L, timeoutResult.id)
+        assertError(timeoutResult.json, "timeout")
+        assertTrue(oldRecorder.stageAll().isEmpty())
+
+        assertTrue(t.revokeWrites(1, 1_000))
+        val newRecorder = Recorder()
+        t.send(252, 2, 2, endpoint, "{}", newRecorder::onStage, newRecorder::onStreamData, newRecorder::callback)
+        val newResult = newRecorder.awaitOne(3_000)
+        assertEquals(252L, newResult.id)
+        assertEquals("{\"new\":true}", okBody(newResult.json))
+
+        permissionGate.countDown()
+        assertTrue(oldCloseEntered.await(5, TimeUnit.SECONDS))
+        Thread.sleep(50)
+        assertTrue(oldConnection.outputBytes.isEmpty())
+        assertEquals(1, oldRecorder.count())
+        assertTrue(oldRecorder.stageAll().isEmpty())
+    }
+
+    @Test
+    fun revokeDuringStreamingResponseDoesNotWaitForServer() {
+        val responseGate = CountDownLatch(1)
+        val inputEntered = CountDownLatch(1)
+        val connection = FakeConnection(
+            URL(endpoint),
+            body = "data: x\n\ndata: [DONE]\n\n".toByteArray(),
+            contentType = "text/event-stream",
+            responseGate = responseGate,
+            inputEntered = inputEntered,
+        )
+        val t = newTransport(opener = { connection }, streamTotalTimeoutMs = 5_000)
+        val recorder = Recorder()
+        t.send(
+            271,
+            1,
+            1,
+            endpoint,
+            "{\"stream\":true}",
+            recorder::onStage,
+            recorder::onStreamData,
+            recorder::callback,
+        )
+        assertTrue(inputEntered.await(5, TimeUnit.SECONDS))
+        assertEquals(listOf("written", "response"), recorder.stageAll().map { it.stage })
+
+        val started = System.nanoTime()
+        assertTrue(t.revokeWrites(1, 1_000))
+        val revokeElapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("revoke waited for response: $revokeElapsedMs ms", revokeElapsedMs < 500)
+        val result = recorder.awaitOne(3_000)
+        assertEquals(271L, result.id)
+        assertError(result.json, "interrupted")
+        assertEquals(listOf("written", "response"), recorder.stageAll().map { it.stage })
+        assertEquals(0, recorder.dataCount())
+
+        responseGate.countDown()
+        Thread.sleep(100)
+        assertEquals(1, recorder.count())
+        assertEquals(0, recorder.dataCount())
+    }
+
+    @Test
+    fun staleAttemptDoesNotReleaseNewSlotOrAffectNewGeneration() {
+        val outputGate = CountDownLatch(1)
+        val outputEntered = CountDownLatch(1)
+        val oldCloseEntered = CountDownLatch(1)
+        val oldConnection = FakeConnection(
+            URL(endpoint),
+            outputStreamGate = outputGate,
+            outputStreamEntered = outputEntered,
+            closeEntered = oldCloseEntered,
+        )
+        val responseGate = CountDownLatch(1)
+        val inputEntered = CountDownLatch(1)
+        val newConnection = FakeConnection(
+            URL(endpoint),
+            body = "data: [DONE]\n\n".toByteArray(),
+            contentType = "text/event-stream",
+            responseGate = responseGate,
+            inputEntered = inputEntered,
+        )
+        val opens = AtomicInteger()
+        val connections = listOf(oldConnection, newConnection).iterator()
+        val t = newTransport(
+            opener = {
+                opens.incrementAndGet()
+                connections.next()
+            },
+            totalTimeoutMs = 300,
+            streamTotalTimeoutMs = 5_000,
+        )
+        val oldRecorder = Recorder()
+        t.send(261, 1, 1, endpoint, "{}", oldRecorder::onStage, oldRecorder::onStreamData, oldRecorder::callback)
+        assertTrue(outputEntered.await(5, TimeUnit.SECONDS))
+        val oldTimeout = oldRecorder.awaitOne(3_000)
+        assertError(oldTimeout.json, "timeout")
+
+        val newRecorder = Recorder()
+        t.send(
+            262,
+            2,
+            2,
+            endpoint,
+            "{\"stream\":true}",
+            newRecorder::onStage,
+            newRecorder::onStreamData,
+            newRecorder::callback,
+        )
+        assertTrue(inputEntered.await(5, TimeUnit.SECONDS))
+        assertEquals(listOf("written", "response"), newRecorder.stageAll().map { it.stage })
+
+        assertTrue(t.revokeWrites(1, 1_000))
+        outputGate.countDown()
+        assertTrue(oldCloseEntered.await(5, TimeUnit.SECONDS))
+        Thread.sleep(50)
+
+        val busyRecorder = Recorder()
+        t.send(263, 3, 2, endpoint, "{}", busyRecorder::onStage, busyRecorder::onStreamData, busyRecorder::callback)
+        val busy = busyRecorder.awaitOne(3_000)
+        assertEquals(263L, busy.id)
+        assertError(busy.json, "busy")
+        assertEquals(listOf("pre_write"), busyRecorder.stageAll().map { it.stage })
+        assertEquals(2, opens.get())
+
+        responseGate.countDown()
+        val newResult = newRecorder.awaitOne(3_000)
+        assertEquals(262L, newResult.id)
+        assertOkWithoutBody(newResult.json)
+        assertEquals(1, oldRecorder.count())
+        assertEquals(listOf("written", "response"), newRecorder.stageAll().map { it.stage })
+        assertTrue(oldConnection.outputBytes.isEmpty())
+    }
 }
 
 private data class Callback(val id: Long, val json: String, val thread: String)
@@ -1426,6 +1804,8 @@ private class FakeConnection(
     private val closeEntered: CountDownLatch? = null,
     private val writeError: Throwable? = null,
     private val closeError: Throwable? = null,
+    private val outputStreamGate: CountDownLatch? = null,
+    private val outputStreamEntered: CountDownLatch? = null,
 ) : HttpsURLConnection(url) {
     private val headers = mutableMapOf<String, String>()
     private val output = ByteArrayOutputStream()
@@ -1498,6 +1878,8 @@ private class FakeConnection(
     override fun getOutputStream(): OutputStream {
         methodSeen = requestMethod
         doOutputSeen = doOutput
+        outputStreamEntered?.countDown()
+        outputStreamGate?.await()
         return object : OutputStream() {
             private var waitedForWrite = false
             private var closed = false
