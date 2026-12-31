@@ -15,6 +15,11 @@ pub const MAX_REQUESTS_PER_TIMELINE: usize = 10;
 /// 进程内请求标识分配器；失效、淘汰或新建日志都不复用旧标识。
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 
+/// 进程内单调递增且不复用的请求标识；对话尝试与记忆整理共用同一分配器。
+pub fn allocate_request_id() -> RequestId {
+    RequestId(NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed) + 1)
+}
+
 /// 角色时间线标识；当前单角色固定为 0。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TimelineId(u64);
@@ -348,7 +353,7 @@ impl RequestLog {
         if !params.reasoning_applicable() {
             params.reasoning_effort = None;
         }
-        let id = RequestId(NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed) + 1);
+        let id = allocate_request_id();
         let state = self
             .timelines
             .entry(timeline)

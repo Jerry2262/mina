@@ -4,6 +4,11 @@ pub mod clear;
 pub mod clear_ui;
 pub mod controller;
 pub mod conversation;
+pub mod memory;
+pub mod memory_extract;
+pub mod memory_organize;
+pub mod memory_store;
+pub mod memory_ui;
 pub mod profile_ui;
 pub mod protocol;
 pub mod requests;
@@ -15,9 +20,31 @@ pub use self::clear::{
     ClearState,
 };
 pub use self::controller::{
-    ChatSnapshot, ProfileReadOutcome, ProfileSaveOutcome, ProfileSaveRejection,
-    RecheckRolesOutcome, RetryOutcome, RetryRejection, RoleSaveOutcome, RoleSaveRejection,
-    SendOutcome, SendRejection, SwitchOutcome, SwitchRejection,
+    ChatSnapshot, MemoryAvailability, MemoryDetailOutcome, MemoryOrganizeFailure,
+    MemoryOrganizePreview, MemoryOrganizePreviewOutcome, MemoryOrganizeStartOutcome,
+    MemoryOrganizeStartRejection, MemoryProposalDiscardOutcome, MemoryProposalEntryView,
+    MemoryProposalItemOp, MemoryProposalItemView, MemoryProposalOldEntry, MemoryProposalOutcome,
+    MemoryProposalSaveOutcome, MemoryProposalSaveRejection, MemoryProposalView,
+    MemoryRecheckOutcome, MemoryResolution, MemoryScopeToken, MemoryView, MemoryViewOutcome,
+    MemoryWriteOutcome, MemoryWriteRejection, ProfileReadOutcome, ProfileSaveOutcome,
+    ProfileSaveRejection, RecheckRolesOutcome, RetryOutcome, RetryRejection, RoleSaveOutcome,
+    RoleSaveRejection, SendOutcome, SendRejection, SwitchOutcome, SwitchRejection,
+};
+pub use self::memory::{
+    MemoryEntry, MemoryEntrySummary, MemoryEntryView, MemoryError, MemoryKind, MemoryLinks,
+    MemoryProposalDraft, MemoryScope, MemorySnapshot, MemorySource, MemorySourceKind, MemoryState,
+    MemoryTopicView, ProposedEntry, SourceRef, UserCorrectionAction,
+};
+pub use self::memory_extract::{
+    MemoryExtractionDetailView, MemoryExtractionList, MemoryExtractionListView,
+    MemoryExtractionLog, MemoryExtractionRecordView, MemoryExtractionResult,
+    MemoryExtractionSource, MemoryExtractionStage, MemoryExtractionSummary,
+};
+pub use self::memory_organize::{
+    OrganizeComposition, OrganizeError, OrganizeParseError, OrganizePlan, OrganizeTurn,
+};
+pub use self::memory_store::{
+    MemoryClearOutcome, MemoryCommit, MemoryLoad, MemoryStore, MemoryUnavailableReason,
 };
 pub use self::protocol::{
     Avatar, ProfileError, ProfileRead, ReasoningEffort, RoleSaveDraft, RoleSummary,
@@ -957,7 +984,7 @@ mod android;
 mod ui;
 
 #[cfg(target_os = "android")]
-pub use ui::{ChatPage, ProfilePage, RecentRequestsPage, SettingsPage};
+pub use ui::{ChatPage, MemoryPage, ProfilePage, RecentRequestsPage, SettingsPage};
 
 #[cfg(target_os = "android")]
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1014,6 +1041,58 @@ enum Command {
     SaveProfile {
         text: String,
         reply: oneshot::Sender<ProfileSaveOutcome>,
+    },
+    MemoryView {
+        token: MemoryScopeToken,
+        reply: oneshot::Sender<MemoryViewOutcome>,
+    },
+    MemoryDetail {
+        token: MemoryScopeToken,
+        ids: Vec<String>,
+        reply: oneshot::Sender<MemoryDetailOutcome>,
+    },
+    MemoryCorrect {
+        token: MemoryScopeToken,
+        entry_id: String,
+        action: UserCorrectionAction,
+        new_text: Option<String>,
+        end_time: Option<String>,
+        reply: oneshot::Sender<MemoryWriteOutcome>,
+    },
+    MemoryRecheck {
+        token: MemoryScopeToken,
+        reply: oneshot::Sender<MemoryRecheckOutcome>,
+    },
+    MemoryOrganizePreview {
+        token: MemoryScopeToken,
+        reply: oneshot::Sender<MemoryOrganizePreviewOutcome>,
+    },
+    MemoryOrganizeStart {
+        token: MemoryScopeToken,
+        preview_id: u64,
+        reply: oneshot::Sender<MemoryOrganizeStartOutcome>,
+    },
+    MemoryProposal {
+        token: MemoryScopeToken,
+        reply: oneshot::Sender<MemoryProposalOutcome>,
+    },
+    MemoryProposalSave {
+        token: MemoryScopeToken,
+        selected: Vec<usize>,
+        reply: oneshot::Sender<MemoryProposalSaveOutcome>,
+    },
+    MemoryProposalDiscard {
+        token: MemoryScopeToken,
+        reply: oneshot::Sender<MemoryProposalDiscardOutcome>,
+    },
+    MemoryExtractionList {
+        token: RequestScopeToken,
+        reply: oneshot::Sender<MemoryExtractionListView>,
+    },
+    MemoryExtractionDetail {
+        id: u64,
+        token: RequestScopeToken,
+        reply: oneshot::Sender<MemoryExtractionDetailView>,
     },
     Clear {
         action: ClearAction,
@@ -1122,6 +1201,7 @@ fn worker_loop(
 ) {
     let mut controller = ChatController::new(
         store,
+        MemoryStore::new(crate::platform::no_backup_dir().join("memory")),
         Box::new(android::AndroidSettingsGateway),
         Box::new(android::AndroidTransportGateway),
     );
@@ -1222,6 +1302,82 @@ fn worker_loop(
                     publish_snapshot(&hub, &mut last_sent, &controller);
                 }
                 let _ = reply.send(outcome);
+            }
+            Command::MemoryView { token, reply } => {
+                let outcome = controller.request_memory_view(token);
+                let _ = reply.send(outcome);
+            }
+            Command::MemoryDetail { token, ids, reply } => {
+                let outcome = controller.request_memory_detail(token, ids);
+                let _ = reply.send(outcome);
+            }
+            Command::MemoryCorrect {
+                token,
+                entry_id,
+                action,
+                new_text,
+                end_time,
+                reply,
+            } => {
+                let outcome =
+                    controller.request_memory_correct(token, entry_id, action, new_text, end_time);
+                if controller.snapshot() != last_sent {
+                    publish_snapshot(&hub, &mut last_sent, &controller);
+                }
+                let _ = reply.send(outcome);
+            }
+            Command::MemoryRecheck { token, reply } => {
+                let outcome = controller.request_memory_recheck(token);
+                if controller.snapshot() != last_sent {
+                    publish_snapshot(&hub, &mut last_sent, &controller);
+                }
+                let _ = reply.send(outcome);
+            }
+            Command::MemoryOrganizePreview { token, reply } => {
+                let outcome = controller.request_memory_organize_preview(token);
+                let _ = reply.send(outcome);
+            }
+            Command::MemoryOrganizeStart {
+                token,
+                preview_id,
+                reply,
+            } => {
+                let outcome = controller.request_memory_organize_start(token, preview_id);
+                if let MemoryOrganizeStartOutcome::Started { request_id } = outcome {
+                    schedule_expiry(cmd_tx.clone(), request_id, false);
+                }
+                if controller.snapshot() != last_sent {
+                    publish_snapshot(&hub, &mut last_sent, &controller);
+                }
+                let _ = reply.send(outcome);
+            }
+            Command::MemoryProposal { token, reply } => {
+                let outcome = controller.request_memory_proposal(token);
+                let _ = reply.send(outcome);
+            }
+            Command::MemoryProposalSave {
+                token,
+                selected,
+                reply,
+            } => {
+                let outcome = controller.request_memory_proposal_save(token, selected);
+                if controller.snapshot() != last_sent {
+                    publish_snapshot(&hub, &mut last_sent, &controller);
+                }
+                let _ = reply.send(outcome);
+            }
+            Command::MemoryProposalDiscard { token, reply } => {
+                let outcome = controller.request_memory_proposal_discard(token);
+                if controller.snapshot() != last_sent {
+                    publish_snapshot(&hub, &mut last_sent, &controller);
+                }
+                let _ = reply.send(outcome);
+            }
+            Command::MemoryExtractionList { token, reply } => {
+                let _ = reply.send(controller.request_memory_extraction_list(token));
+            }
+            Command::MemoryExtractionDetail { id, token, reply } => {
+                let _ = reply.send(controller.request_memory_extraction_detail(id, token));
             }
             Command::Clear {
                 action,
@@ -1500,6 +1656,229 @@ pub fn request_save_profile(text: String) -> oneshot::Receiver<ProfileSaveOutcom
         }
         None => {
             let _ = reply.send(ProfileSaveOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_view(token: MemoryScopeToken) -> oneshot::Receiver<MemoryViewOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::MemoryView { token, reply });
+        }
+        None => {
+            let _ = reply.send(MemoryViewOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_detail(
+    token: MemoryScopeToken,
+    ids: Vec<String>,
+) -> oneshot::Receiver<MemoryDetailOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime
+                .cmd_tx
+                .send(Command::MemoryDetail { token, ids, reply });
+        }
+        None => {
+            let _ = reply.send(MemoryDetailOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_correct(
+    token: MemoryScopeToken,
+    entry_id: String,
+    action: UserCorrectionAction,
+    new_text: Option<String>,
+    end_time: Option<String>,
+) -> oneshot::Receiver<MemoryWriteOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::MemoryCorrect {
+                token,
+                entry_id,
+                action,
+                new_text,
+                end_time,
+                reply,
+            });
+        }
+        None => {
+            let _ = reply.send(MemoryWriteOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_recheck(token: MemoryScopeToken) -> oneshot::Receiver<MemoryRecheckOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::MemoryRecheck { token, reply });
+        }
+        None => {
+            let _ = reply.send(MemoryRecheckOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_organize_preview(
+    token: MemoryScopeToken,
+) -> oneshot::Receiver<MemoryOrganizePreviewOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime
+                .cmd_tx
+                .send(Command::MemoryOrganizePreview { token, reply });
+        }
+        None => {
+            let _ = reply.send(MemoryOrganizePreviewOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_organize_start(
+    token: MemoryScopeToken,
+    preview_id: u64,
+) -> oneshot::Receiver<MemoryOrganizeStartOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::MemoryOrganizeStart {
+                token,
+                preview_id,
+                reply,
+            });
+        }
+        None => {
+            let _ = reply.send(MemoryOrganizeStartOutcome::Rejected(
+                MemoryOrganizeStartRejection::Busy,
+            ));
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_proposal(
+    token: MemoryScopeToken,
+) -> oneshot::Receiver<MemoryProposalOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime
+                .cmd_tx
+                .send(Command::MemoryProposal { token, reply });
+        }
+        None => {
+            let _ = reply.send(MemoryProposalOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_proposal_save(
+    token: MemoryScopeToken,
+    selected: Vec<usize>,
+) -> oneshot::Receiver<MemoryProposalSaveOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::MemoryProposalSave {
+                token,
+                selected,
+                reply,
+            });
+        }
+        None => {
+            let _ = reply.send(MemoryProposalSaveOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_proposal_discard(
+    token: MemoryScopeToken,
+) -> oneshot::Receiver<MemoryProposalDiscardOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime
+                .cmd_tx
+                .send(Command::MemoryProposalDiscard { token, reply });
+        }
+        None => {
+            let _ = reply.send(MemoryProposalDiscardOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_extraction_list(
+    token: RequestScopeToken,
+) -> oneshot::Receiver<MemoryExtractionListView> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime
+                .cmd_tx
+                .send(Command::MemoryExtractionList { token, reply });
+        }
+        None => {
+            let _ = reply.send(MemoryExtractionListView {
+                role_id: token.role_id,
+                timeline_generation: token.timeline_generation,
+                clear_generation: token.clear_generation,
+                memory_extraction_revision: 0,
+                list: Vec::new(),
+                has_evicted: false,
+            });
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_extraction_detail(
+    id: u64,
+    token: RequestScopeToken,
+) -> oneshot::Receiver<MemoryExtractionDetailView> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime
+                .cmd_tx
+                .send(Command::MemoryExtractionDetail { id, token, reply });
+        }
+        None => {
+            let _ = reply.send(MemoryExtractionDetailView {
+                role_id: token.role_id,
+                timeline_generation: token.timeline_generation,
+                clear_generation: token.clear_generation,
+                memory_extraction_revision: 0,
+                id,
+                record: None,
+            });
         }
     }
     rx

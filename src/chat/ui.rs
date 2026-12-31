@@ -12,14 +12,22 @@ use super::controller::{
     SendRejection, StreamProjectionState,
 };
 use super::conversation::{Role, Turn};
+use super::memory_extract::{
+    self, MemoryExtractionRecordView, MemoryExtractionResult, MemoryExtractionStage,
+    MemoryExtractionSummary,
+};
 use super::recent::{self, Selection};
-use super::requests::{RequestList, RequestRecord, RequestResult, RequestScopeToken};
+use super::requests::{
+    HandoverState, RequestList, RequestRecord, RequestResult, RequestScopeToken,
+};
 use super::store::UnavailableReason;
 
 mod settings;
 pub use settings::SettingsPage;
 mod profile;
 pub use profile::ProfilePage;
+mod memory;
+pub use memory::MemoryPage;
 
 const STYLE_CSS: &str = include_str!("style.css");
 /// 仅在用户位于底部时跟随最新内容；跟随状态只由底部位置或用户实际向上滚动改变，
@@ -280,7 +288,7 @@ fn action_gate(snapshot: &ChatSnapshot, has_draft: bool, sending: bool) -> Actio
         sending,
         pending: snapshot.is_pending(),
         role_loading: snapshot.role_loading,
-        in_flight: snapshot.in_flight_role_id.is_some(),
+        in_flight: snapshot.in_flight_role_id.is_some() || snapshot.organizing_role_id.is_some(),
         settings_ok: !snapshot.settings.requires_recheck() && !snapshot.settings.is_newer(),
         configured: snapshot.settings.is_configured(),
     }
@@ -291,6 +299,7 @@ fn input_editable(snapshot: &ChatSnapshot) -> bool {
         && !snapshot.role_loading
         && !snapshot.clear_locks_chat()
         && snapshot.in_flight_role_id.is_none()
+        && snapshot.organizing_role_id.is_none()
         && !snapshot.settings.requires_recheck()
         && !snapshot.settings.is_newer()
         && snapshot.settings.is_configured()
@@ -503,10 +512,19 @@ pub fn ChatPage(
     let configured = snap.settings.is_configured();
     let phase = snap.phase();
     let pending = snap.is_pending();
-    let processing = matches!(phase, ChatPhase::Waiting | ChatPhase::Streaming);
-    let in_flight = snap.in_flight_role_id.is_some();
-    let other_busy_prompt = if snap.loading || snap.role_loading {
+    let organizing_role_id = snap.organizing_role_id;
+    let organizing = organizing_role_id.is_some();
+    let processing = matches!(phase, ChatPhase::Waiting | ChatPhase::Streaming) && !organizing;
+    let in_flight = snap.in_flight_role_id.is_some() || organizing;
+    let busy_prompt = if snap.loading || snap.role_loading {
         None
+    } else if let Some(id) = organizing_role_id {
+        let name = snap
+            .settings
+            .role(id)
+            .map(|role| role.name.clone())
+            .unwrap_or_else(|| "其他角色".to_string());
+        Some(format!("正在整理{name}的记忆，结束后可发送"))
     } else {
         snap.in_flight_role_id
             .filter(|id| *id != role_id)
@@ -519,10 +537,11 @@ pub fn ChatPage(
                 format!("{name}正在等回复，结束后可发送")
             })
     };
-    let settings_enabled = snap.settings_enabled() && !sending() && !snap.clear_locks_chat();
+    let settings_enabled =
+        snap.settings_enabled() && !sending() && !snap.clear_locks_chat() && !organizing;
     let messages = snap.messages();
     let stream_projection = snap.stream();
-    let streaming_text = if phase == ChatPhase::Streaming {
+    let streaming_text = if phase == ChatPhase::Streaming && !organizing {
         stream_projection
             .filter(|projection| {
                 projection.state == StreamProjectionState::Streaming && !projection.text.is_empty()
@@ -783,7 +802,7 @@ pub fn ChatPage(
                         }
                     }
                 }
-                if let Some(prompt) = other_busy_prompt.as_ref() {
+                if let Some(prompt) = busy_prompt.as_ref() {
                     if !input_visible {
                         div {
                             class: "chat-busy-prompt",
@@ -798,7 +817,7 @@ pub fn ChatPage(
             if input_visible {
                 div {
                     class: "chat-input-area",
-                    if let Some(prompt) = other_busy_prompt.as_ref() {
+                    if let Some(prompt) = busy_prompt.as_ref() {
                         div {
                             class: "chat-busy-prompt",
                             role: "status",
@@ -964,6 +983,22 @@ enum RequestListState {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecentTab {
+    Dialogue,
+    Memory,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum MemoryExtractionListState {
+    Loading,
+    Ready {
+        entries: Vec<MemoryExtractionSummary>,
+        has_evicted: bool,
+    },
+    Unavailable,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct TurnOption {
     turn_number: u64,
@@ -1033,9 +1068,12 @@ fn chevron_up() -> Element {
 pub fn RecentRequestsPage(
     snapshot: Signal<ChatSnapshot>,
     layer_open: Signal<bool>,
+    memory_detail_open: Signal<bool>,
     on_close: EventHandler<()>,
 ) -> Element {
     let mut layer_open = layer_open;
+    let mut memory_detail_open = memory_detail_open;
+    let mut tab = use_signal(|| RecentTab::Dialogue);
     let mut list_state = use_signal(|| RequestListState::Loading);
     let mut list_applied = use_signal(|| Option::<(RequestScopeToken, u64)>::None);
     let mut selected = use_signal(|| Option::<Selection>::None);
@@ -1046,10 +1084,21 @@ pub fn RecentRequestsPage(
     let mut title_ref = use_signal(|| Option::<Rc<MountedData>>::None);
     let layer_was_open = use_hook(|| Rc::new(RefCell::new(false)));
     let last_token = use_hook(|| Rc::new(Cell::new(Option::<RequestScopeToken>::None)));
+    let previous_memory_detail = use_hook(|| Rc::new(Cell::new(false)));
 
     let window = dioxus::mobile::use_window();
     use_effect(move || {
         let _ = window.webview.evaluate_script(BLUR_INPUT_JS);
+    });
+    use_effect(move || {
+        let open = memory_detail_open();
+        let was = previous_memory_detail.get();
+        if open != was {
+            previous_memory_detail.set(open);
+            if let Some(title) = title_ref() {
+                focus_element(title);
+            }
+        }
     });
 
     let current_token = use_memo(move || {
@@ -1782,21 +1831,60 @@ pub fn RecentRequestsPage(
         }
     };
 
+    let tab_value = tab();
+    let memory_detail_open_value = memory_detail_open();
+    let title_text = if memory_detail_open_value {
+        "记忆整理"
+    } else {
+        "最近请求"
+    };
+    let back_label = if memory_detail_open_value {
+        "返回记忆整理列表"
+    } else {
+        "返回对话"
+    };
+    let dialogue_selected = if tab_value == RecentTab::Dialogue {
+        "true"
+    } else {
+        "false"
+    };
+    let memory_selected = if tab_value == RecentTab::Memory {
+        "true"
+    } else {
+        "false"
+    };
+    let dialogue_tab_class = if tab_value == RecentTab::Dialogue {
+        "request-tab request-tab-selected"
+    } else {
+        "request-tab"
+    };
+    let memory_tab_class = if tab_value == RecentTab::Memory {
+        "request-tab request-tab-selected"
+    } else {
+        "request-tab"
+    };
+
     rsx! {
         div {
             class: "request-root",
             onkeydown: move |event| {
-                if layer_open() && event.key() == Key::Escape {
-                    layer_open.set(false);
+                if event.key() == Key::Escape {
+                    if memory_detail_open() {
+                        memory_detail_open.set(false);
+                    } else if layer_open() {
+                        layer_open.set(false);
+                    }
                 }
             },
             div { class: "request-top-bar",
                 button {
                     class: "icon-button request-back",
-                    aria_label: "返回对话",
+                    aria_label: "{back_label}",
                     onmounted: move |event| focus_element(event.data()),
                     onclick: move |_| {
-                        if layer_open() {
+                        if memory_detail_open() {
+                            memory_detail_open.set(false);
+                        } else if layer_open() {
                             layer_open.set(false);
                         } else {
                             on_close.call(());
@@ -1808,12 +1896,619 @@ pub fn RecentRequestsPage(
                     class: "page-title request-title",
                     "tabindex": "-1",
                     onmounted: move |event| title_ref.set(Some(event.data())),
-                    "最近请求"
+                    "{title_text}"
+                }
+            }
+            if !memory_detail_open_value {
+                div {
+                    class: "request-tabs",
+                    role: "tablist",
+                    aria_label: "最近请求类型",
+                    button {
+                        class: "{dialogue_tab_class}",
+                        r#type: "button",
+                        role: "tab",
+                        aria_selected: "{dialogue_selected}",
+                        onclick: move |_| {
+                            if layer_open() {
+                                layer_open.set(false);
+                            }
+                            memory_detail_open.set(false);
+                            tab.set(RecentTab::Dialogue);
+                        },
+                        "对话"
+                    }
+                    button {
+                        class: "{memory_tab_class}",
+                        r#type: "button",
+                        role: "tab",
+                        aria_selected: "{memory_selected}",
+                        onclick: move |_| {
+                            if layer_open() {
+                                layer_open.set(false);
+                            }
+                            memory_detail_open.set(false);
+                            tab.set(RecentTab::Memory);
+                        },
+                        "记忆整理"
+                    }
                 }
             }
             div { class: "request-scroll",
-                p { class: "request-retention", "{retention}" }
-                {body_node}
+                if tab_value == RecentTab::Memory || memory_detail_open_value {
+                    MemoryExtractionPanel {
+                        snapshot: snapshot,
+                        memory_detail_open: memory_detail_open,
+                    }
+                } else {
+                    p { class: "request-retention", "{retention}" }
+                    {body_node}
+                }
+            }
+        }
+    }
+}
+
+fn memory_extraction_badge_class(result: Option<MemoryExtractionResult>) -> &'static str {
+    match result {
+        Some(MemoryExtractionResult::ProposalGenerated) => {
+            "request-memory-badge request-memory-badge-success"
+        }
+        Some(MemoryExtractionResult::Failed(_)) | Some(MemoryExtractionResult::Invalid) => {
+            "request-memory-badge request-memory-badge-error"
+        }
+        None => "request-memory-badge request-memory-badge-pending",
+    }
+}
+
+fn memory_extraction_badge_label(
+    stage: MemoryExtractionStage,
+    written: bool,
+    result: Option<MemoryExtractionResult>,
+) -> &'static str {
+    match result {
+        Some(_) => memory_extract::result_text(result),
+        None => memory_extract::stage_text(stage, written).0,
+    }
+}
+
+fn memory_extraction_stage_line(
+    stage: MemoryExtractionStage,
+    written: bool,
+    result: Option<MemoryExtractionResult>,
+) -> String {
+    let (stage_label, stage_note) = memory_extract::stage_text(stage, written);
+    let result_label = memory_extract::result_text(result);
+    match stage_note {
+        Some(note) => format!("发送：{stage_label}（{note}） · 结果：{result_label}"),
+        None => format!("发送：{stage_label} · 结果：{result_label}"),
+    }
+}
+
+fn memory_extraction_content_status(record: &MemoryExtractionRecordView) -> &'static str {
+    if record.body.is_none() {
+        "不可用"
+    } else if record.handover == HandoverState::Handed
+        && !record.pre_write_rejected
+        && record.stage != MemoryExtractionStage::NotSent
+    {
+        "已发送"
+    } else {
+        "未发送"
+    }
+}
+
+fn memory_extraction_card_node(
+    summary: MemoryExtractionSummary,
+    mut memory_detail_open: Signal<bool>,
+    mut selected_id: Signal<Option<u64>>,
+    mut detail: Signal<Option<MemoryExtractionRecordView>>,
+    mut detail_unavailable: Signal<Option<u64>>,
+    mut body_expanded: Signal<bool>,
+) -> Element {
+    let id = summary.id.get();
+    let kind = memory_extract::kind_label();
+    let range = memory_extract::range_text(summary.first_turn, summary.last_turn);
+    let badge_label = memory_extraction_badge_label(summary.stage, summary.written, summary.result);
+    let badge_class = memory_extraction_badge_class(summary.result);
+    let stage_line = memory_extraction_stage_line(summary.stage, summary.written, summary.result);
+    let source_line = format!(
+        "来源：{} 轮对话 + 核心记忆全文/索引摘要",
+        summary.turn_count
+    );
+    let meta_line = format!("受理顺序 #{} · 非流式", summary.accepted_order);
+    let hint = match summary.result {
+        Some(MemoryExtractionResult::ProposalGenerated) => Some("提案待记忆页确认保存"),
+        Some(MemoryExtractionResult::Failed(_)) | Some(MemoryExtractionResult::Invalid) => {
+            Some("记忆没有改变，可回记忆页重试")
+        }
+        None => None,
+    };
+    rsx! {
+        button {
+            key: "{id}",
+            class: "request-memory-card",
+            r#type: "button",
+            onclick: move |_| {
+                memory_detail_open.set(true);
+                selected_id.set(Some(id));
+                detail.set(None);
+                detail_unavailable.set(None);
+                body_expanded.set(false);
+            },
+            div { class: "request-memory-card-head",
+                span { class: "request-memory-card-title", "{kind} · {range}" }
+                span { class: "{badge_class}", "{badge_label}" }
+            }
+            div { class: "request-memory-meta", "{meta_line}" }
+            div { class: "request-memory-source", "{source_line}" }
+            div { class: "request-memory-stage", "{stage_line}" }
+            if let Some(hint) = hint {
+                div { class: "request-memory-hint", "{hint}" }
+            }
+        }
+    }
+}
+
+fn memory_extraction_detail_node(
+    record: &MemoryExtractionRecordView,
+    mut body_expanded: Signal<bool>,
+) -> Element {
+    let kind = memory_extract::kind_label();
+    let range = memory_extract::range_text(record.source.first_turn, record.source.last_turn);
+    let dialogue_label = format!("{range}对话");
+    let service_label = memory_extract::service_label(record.service);
+    let model = if record.model.trim().is_empty() {
+        "无法确认"
+    } else {
+        record.model.trim()
+    };
+    let (stage_label, stage_note) = memory_extract::stage_text(record.stage, record.written);
+    let stage_value = match stage_note {
+        Some(note) => format!("{stage_label}（{note}）"),
+        None => stage_label.to_string(),
+    };
+    let result_label = memory_extract::result_text(record.result);
+    let content_status = memory_extraction_content_status(record);
+    let body_available = record.body.is_some();
+    let dialogue_status = if body_available {
+        format!("{} 轮", record.source.turn_count)
+    } else {
+        "不可用".to_string()
+    };
+    let remaining = (record.source.remaining_turns > 0)
+        .then(|| format!("另有 {} 轮待下次整理", record.source.remaining_turns));
+    let stage_unknown = matches!(record.stage, MemoryExtractionStage::Unknown);
+    let result_failed = matches!(
+        record.result,
+        Some(MemoryExtractionResult::Failed(_)) | Some(MemoryExtractionResult::Invalid)
+    );
+    let result_proposal = matches!(
+        record.result,
+        Some(MemoryExtractionResult::ProposalGenerated)
+    );
+    let result_none = record.result.is_none();
+    let hint = if result_proposal {
+        Some("已生成提案，请在记忆页确认保存；保存前不会写入记忆。")
+    } else if result_failed {
+        Some("记忆没有改变，可回记忆页重试。")
+    } else if result_none {
+        Some("整理仍在进行；阶段与结果以最新证据为准。")
+    } else {
+        None
+    };
+    let hint_class = if result_failed {
+        "request-memory-failure"
+    } else {
+        "request-memory-hint"
+    };
+    let body_open = body_expanded();
+    let body_expanded_attr = if body_open { "true" } else { "false" };
+    let expand_label = if body_open {
+        "收起完整请求体"
+    } else {
+        "展开查看完整请求体"
+    };
+    let body = record.body.as_deref();
+    let top_line = format!("{range} · {kind}请求，不属于聊天轮次");
+    let service_line = format!("{service_label} · {model}");
+    let order_line = format!("#{} · 非流式 · 当前角色时间线", record.accepted_order);
+    rsx! {
+        div { class: "request-memory-detail",
+            p { class: "request-memory-range", "{top_line}" }
+            div { class: "request-evidence", role: "status", aria_live: "polite",
+                div { class: "request-evidence-row",
+                    span { class: "request-evidence-label", "服务类别" }
+                    span { class: "request-evidence-value", "{service_line}" }
+                }
+                div { class: "request-evidence-row",
+                    span { class: "request-evidence-label", "受理顺序" }
+                    span { class: "request-evidence-value", "{order_line}" }
+                }
+            }
+            div { class: "request-evidence", role: "status", aria_live: "polite",
+                div { class: "request-evidence-row",
+                    span { class: "request-evidence-label", "阶段" }
+                    span { class: "request-evidence-value", "{stage_value}" }
+                }
+                div { class: "request-evidence-row",
+                    span { class: "request-evidence-label", "结果" }
+                    span { class: "request-evidence-value", "{result_label}" }
+                }
+            }
+            if stage_unknown {
+                div { class: "request-memory-warning", role: "status",
+                    "未收到可证实的阶段证据；按最强可证实状态显示，不推断已发出、已写出或收到响应。"
+                }
+            }
+            if let Some(hint) = hint {
+                div { class: "{hint_class}", role: "status", "{hint}" }
+            }
+            div { class: "request-section",
+                div { class: "request-section-head",
+                    h2 { class: "request-section-title", "请求内容" }
+                    span { class: "request-section-hint", "按请求顺序" }
+                }
+                p { class: "request-memory-note", "完整请求体顶部含当前时间；以下分节与最终请求体一致。" }
+                div { class: "request-row request-row-static",
+                    span { class: "request-row-label", "固定整理指令" }
+                    span { class: "request-row-status", "{content_status}" }
+                }
+                div { class: "request-row request-row-static",
+                    span { class: "request-row-label", "{dialogue_label}" }
+                    span { class: "request-row-status", "{dialogue_status}" }
+                }
+                div { class: "request-row request-row-static",
+                    span { class: "request-row-label", "当前核心记忆全文" }
+                    span { class: "request-row-status", "{content_status}" }
+                }
+                div { class: "request-row request-row-static",
+                    span { class: "request-row-label", "二层索引摘要" }
+                    span { class: "request-row-status", "{content_status}" }
+                }
+                div { class: "request-row request-row-static",
+                    span { class: "request-row-label", "已纠正与已过去约束" }
+                    span { class: "request-row-status", "{content_status}" }
+                }
+                div { class: "request-row request-row-static",
+                    span { class: "request-row-label", "已移除来源锚点约束" }
+                    span { class: "request-row-status", "{content_status}" }
+                }
+                if let Some(remaining) = remaining {
+                    div { class: "request-memory-note", "{remaining}" }
+                }
+                if let Some(body_text) = body {
+                    button {
+                        class: "request-section-row request-section-row-button request-memory-expand",
+                        r#type: "button",
+                        aria_expanded: "{body_expanded_attr}",
+                        aria_controls: "request-memory-body",
+                        onclick: move |_| body_expanded.set(!body_open),
+                        span { class: "request-section-title", "{expand_label}" }
+                        span { class: "request-section-status", "最终请求体" }
+                        span { class: "request-chevron", aria_hidden: "true",
+                            if body_open {
+                                {chevron_up()}
+                            } else {
+                                {chevron_down()}
+                            }
+                        }
+                    }
+                    if body_open {
+                        div {
+                            class: "request-row-content request-memory-body",
+                            id: "request-memory-body",
+                            "{body_text}"
+                        }
+                    }
+                } else {
+                    div { class: "request-row request-row-static",
+                        span { class: "request-row-label", "完整请求体" }
+                        span { class: "request-row-status", "不可用" }
+                    }
+                }
+            }
+            div { class: "request-memory-notes",
+                p { class: "request-memory-note", "只保留在本次运行内存，不写入聊天历史、日志或诊断；进程结束、清除本机历史或角色时间线失效后不可用。" }
+                p { class: "request-memory-note", "不显示其他角色/时间线数据；内部角色引用与批次不展示；不显示完整地址或密钥。" }
+                p { class: "request-memory-note", "查看只读：不重发、不改变记忆、不推进整理范围。" }
+            }
+        }
+    }
+}
+
+#[component]
+fn MemoryExtractionPanel(
+    snapshot: Signal<ChatSnapshot>,
+    memory_detail_open: Signal<bool>,
+) -> Element {
+    let mut memory_detail_open = memory_detail_open;
+    let mut list_state = use_signal(|| MemoryExtractionListState::Loading);
+    let mut list_applied = use_signal(|| Option::<(RequestScopeToken, u64)>::None);
+    let mut selected_id = use_signal(|| Option::<u64>::None);
+    let mut detail = use_signal(|| Option::<MemoryExtractionRecordView>::None);
+    let mut detail_unavailable = use_signal(|| Option::<u64>::None);
+    let mut body_expanded = use_signal(|| false);
+    let last_token = use_hook(|| Rc::new(Cell::new(Option::<RequestScopeToken>::None)));
+    let token = use_memo(move || {
+        let snap = snapshot();
+        RequestScopeToken {
+            role_id: snap.selected_role_id,
+            timeline_generation: snap.timeline_generation,
+            clear_generation: snap.clear_generation,
+        }
+    });
+    let revision = use_memo(move || snapshot().memory_extraction_revision);
+    let unavailable = use_memo(move || requests_unavailable(&snapshot()));
+
+    use_effect(move || {
+        let token = token();
+        let revision = revision();
+        let is_unavailable = unavailable();
+        if last_token.get() != Some(token) {
+            last_token.set(Some(token));
+            list_state.set(MemoryExtractionListState::Loading);
+            list_applied.set(None);
+            selected_id.set(None);
+            detail.set(None);
+            detail_unavailable.set(None);
+            body_expanded.set(false);
+            memory_detail_open.set(false);
+        }
+        if is_unavailable {
+            list_state.set(MemoryExtractionListState::Unavailable);
+            selected_id.set(None);
+            detail.set(None);
+            detail_unavailable.set(None);
+            body_expanded.set(false);
+            memory_detail_open.set(false);
+            return;
+        }
+        let mut list_state = list_state;
+        let mut list_applied = list_applied;
+        let mut selected_id = selected_id;
+        let mut detail = detail;
+        let mut detail_unavailable = detail_unavailable;
+        let mut body_expanded = body_expanded;
+        let mut memory_detail_open = memory_detail_open;
+        spawn(async move {
+            let response = super::request_memory_extraction_list(token).await;
+            let (current_token, current_revision, current_unavailable) = {
+                let snap = snapshot.peek();
+                (
+                    RequestScopeToken {
+                        role_id: snap.selected_role_id,
+                        timeline_generation: snap.timeline_generation,
+                        clear_generation: snap.clear_generation,
+                    },
+                    snap.memory_extraction_revision,
+                    requests_unavailable(&snap),
+                )
+            };
+            if current_unavailable || current_token != token || current_revision != revision {
+                return;
+            }
+            if let Some((applied_token, applied_revision)) = *list_applied.peek() {
+                if applied_token == token && applied_revision > revision {
+                    return;
+                }
+            }
+            match response {
+                Ok(view) => {
+                    if view.role_id != token.role_id
+                        || view.timeline_generation != token.timeline_generation
+                        || view.clear_generation != token.clear_generation
+                    {
+                        return;
+                    }
+                    if view.memory_extraction_revision < revision {
+                        return;
+                    }
+                    if let Some((applied_token, applied_revision)) = *list_applied.peek() {
+                        if applied_token == token
+                            && applied_revision > view.memory_extraction_revision
+                        {
+                            return;
+                        }
+                    }
+                    list_applied.set(Some((token, view.memory_extraction_revision)));
+                    let mut entries = view.list;
+                    entries.sort_by(|a, b| b.accepted_order.cmp(&a.accepted_order));
+                    let has_evicted = view.has_evicted;
+                    let selected_now = *selected_id.peek();
+                    if let Some(id) = selected_now {
+                        if !entries.iter().any(|summary| summary.id.get() == id) {
+                            selected_id.set(None);
+                            detail.set(None);
+                            detail_unavailable.set(None);
+                            body_expanded.set(false);
+                            memory_detail_open.set(false);
+                        }
+                    }
+                    list_state.set(MemoryExtractionListState::Ready {
+                        entries,
+                        has_evicted,
+                    });
+                }
+                Err(_) => {
+                    list_state.set(MemoryExtractionListState::Unavailable);
+                    selected_id.set(None);
+                    detail.set(None);
+                    detail_unavailable.set(None);
+                    body_expanded.set(false);
+                    memory_detail_open.set(false);
+                }
+            }
+        });
+    });
+
+    use_effect(move || {
+        if !memory_detail_open() && selected_id.peek().is_some() {
+            selected_id.set(None);
+            detail.set(None);
+            detail_unavailable.set(None);
+            body_expanded.set(false);
+        }
+    });
+
+    use_effect(move || {
+        let Some(id) = selected_id() else {
+            return;
+        };
+        if !memory_detail_open() || unavailable() {
+            return;
+        }
+        let token = token();
+        let revision = revision();
+        let mut detail = detail;
+        let mut detail_unavailable = detail_unavailable;
+        spawn(async move {
+            let response = super::request_memory_extraction_detail(id, token).await;
+            if *selected_id.peek() != Some(id) || !memory_detail_open() {
+                return;
+            }
+            let (current_token, current_revision, current_unavailable) = {
+                let snap = snapshot.peek();
+                (
+                    RequestScopeToken {
+                        role_id: snap.selected_role_id,
+                        timeline_generation: snap.timeline_generation,
+                        clear_generation: snap.clear_generation,
+                    },
+                    snap.memory_extraction_revision,
+                    requests_unavailable(&snap),
+                )
+            };
+            if current_unavailable || current_token != token || current_revision != revision {
+                return;
+            }
+            match response {
+                Ok(view) => {
+                    if view.id != id
+                        || view.role_id != token.role_id
+                        || view.timeline_generation != token.timeline_generation
+                        || view.clear_generation != token.clear_generation
+                    {
+                        return;
+                    }
+                    if view.memory_extraction_revision < revision {
+                        return;
+                    }
+                    if let Some((applied_token, applied_revision)) = *list_applied.peek() {
+                        if applied_token == token
+                            && applied_revision > view.memory_extraction_revision
+                        {
+                            return;
+                        }
+                    }
+                    match view.record {
+                        Some(record) => {
+                            if record.id.get() != id {
+                                return;
+                            }
+                            detail.set(Some(record));
+                            detail_unavailable.set(None);
+                        }
+                        None => {
+                            detail.set(None);
+                            detail_unavailable.set(Some(id));
+                        }
+                    }
+                }
+                Err(_) => {
+                    detail.set(None);
+                    detail_unavailable.set(Some(id));
+                }
+            }
+        });
+    });
+
+    let detail_open_now = memory_detail_open();
+    let selected_now = selected_id();
+    let detail_now = detail();
+    let detail_unavailable_now = detail_unavailable();
+    let list_snapshot = list_state();
+    let (list_loading, list_unavailable, list_empty, has_evicted, cards): (
+        bool,
+        bool,
+        bool,
+        bool,
+        Vec<Element>,
+    ) = match list_snapshot {
+        MemoryExtractionListState::Loading => (true, false, false, false, Vec::new()),
+        MemoryExtractionListState::Unavailable => (false, true, false, false, Vec::new()),
+        MemoryExtractionListState::Ready {
+            entries,
+            has_evicted,
+        } => {
+            let empty = entries.is_empty();
+            let cards = entries
+                .into_iter()
+                .map(|summary| {
+                    memory_extraction_card_node(
+                        summary,
+                        memory_detail_open,
+                        selected_id,
+                        detail,
+                        detail_unavailable,
+                        body_expanded,
+                    )
+                })
+                .collect();
+            (false, false, empty, has_evicted, cards)
+        }
+    };
+    let retention_line = memory_extract::retention_text();
+    let empty_text = memory_extract::list_empty_text();
+    let retention_text = memory_extract::list_retention_text();
+    let evicted_text = memory_extract::list_evicted_text();
+
+    rsx! {
+        div { class: "request-memory-view",
+            if detail_open_now && selected_now.is_some() {
+                if let Some(record) = detail_now.as_ref() {
+                    {memory_extraction_detail_node(record, body_expanded)}
+                } else if detail_unavailable_now == selected_now {
+                    div { class: "request-state-block", role: "status", aria_live: "polite",
+                        p { class: "request-state-message", "详情不可用" }
+                    }
+                } else {
+                    div { class: "request-state-block", role: "status", aria_live: "polite",
+                        p { class: "request-state-message", "正在读取最近请求…" }
+                    }
+                }
+            } else {
+                p { class: "request-retention", "{retention_line}" }
+                p { class: "request-memory-note", "与对话轮次分开显示；不占对话轮次号/尝试号" }
+                if list_loading {
+                    div { class: "request-state-block", role: "status", aria_live: "polite",
+                        p { class: "request-state-message", "正在读取最近请求…" }
+                    }
+                } else if list_unavailable {
+                    div { class: "request-state-block", role: "status", aria_live: "polite",
+                        p { class: "request-state-message", "详情不可用" }
+                    }
+                } else if list_empty {
+                    if has_evicted {
+                        div { class: "request-evicted-hint", role: "status", aria_live: "polite", "{evicted_text}" }
+                    }
+                    div { class: "request-state-block", role: "status",
+                        p { class: "request-state-title", "{empty_text}" }
+                        p { class: "request-state-helper", "{retention_text}" }
+                    }
+                } else {
+                    if has_evicted {
+                        div { class: "request-evicted-hint", role: "status", aria_live: "polite", "{evicted_text}" }
+                    }
+                    for card in cards.into_iter() {
+                        {card}
+                    }
+                }
+                div { class: "request-memory-notes",
+                    p { class: "request-memory-note", "记录只在本次运行内存，不写入聊天历史、日志或诊断；进程结束、清除本机历史或角色时间线失效后不可用。" }
+                    p { class: "request-memory-note", "对话视图保留既有轮次与尝试；记忆整理视图只显示当前角色时间线的记录，不显示其他角色。" }
+                    p { class: "request-memory-note", "查看只读：不重发、不改变记忆、不推进整理范围。" }
+                }
             }
         }
     }
