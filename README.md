@@ -6,6 +6,7 @@ mina 是作者个人自用、长期使用的 Android 生活伴侣 AI Agent，独
 
 ## 入口
 
+- Rust：使用 rustup 和 Python 3.11+，在仓库根目录执行 `source scripts/env.sh`，再运行 `rustup toolchain install "$RUSTUP_TOOLCHAIN" --no-self-update --profile minimal --target aarch64-linux-android -c rustfmt,clippy` 安装项目工具链和 Android 目标。升级时只改 [rust-toolchain.toml](rust-toolchain.toml) 的 `channel` 为完整版本号，重新加载环境、安装并验证主机测试与 Android 构建；CI 和发布共用此配置。
 - 本地检查与 Android 验证：在仓库根目录运行 `bash scripts/check.sh`（无参数显示用法）：
   - `fast`：主机 Rust 测试；
   - `apk`：构建、校验并冻结 release 候选；

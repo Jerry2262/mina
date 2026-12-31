@@ -14,8 +14,15 @@ runs:
       id: rust
       shell: bash
       run: |
-        rustup target add aarch64-linux-android
-        echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+        unset RUSTUP_TOOLCHAIN
+        version=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+        rustup toolchain install --no-self-update
+        compiler=$(rustc --version)
+        echo "$compiler"
+        [[ $compiler == "rustc $version "* ]] || { echo "Expected rustc $version" >&2; exit 1; }
+        rustup target list --installed | grep -Fx aarch64-linux-android
+        echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
     - name: Reuse downloaded dependencies
       uses: actions/cache@v6
       with:

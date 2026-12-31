@@ -17,7 +17,6 @@ export MINA_ARTIFACTS="${_minadir}/.local/artifacts"
 # 调试包聊天验收的本地测试 CA/服务器证书/私钥；只在忽略目录，公开 CA 另存调试资源。
 export MINA_TEST_CHAT="${MINA_TEST_CHAT:-${_minadir}/.local/test-chat}"
 export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-17-openjdk-amd64}"
-export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 
 # 自动化与人工操作使用独立 AVD 和端口；可用环境变量覆盖，但两者必须互不相同。
 export MINA_AVD="${MINA_AVD:-mina_api34}"
@@ -33,3 +32,8 @@ mina_require_avd_isolation() {
 }
 
 export PATH="${HOME}/.cargo/bin:${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/emulator:${ANDROID_HOME}/cmdline-tools/latest/bin:${PATH}"
+
+# 目录级 rustup override 优先于工具链文件；主机和 Gradle 子进程都显式使用项目版本。
+unset RUSTC CARGO_BUILD_RUSTC
+RUSTUP_TOOLCHAIN=$(python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["toolchain"]["channel"])' < "$_minadir/rust-toolchain.toml") || return 1
+export RUSTUP_TOOLCHAIN
