@@ -1,15 +1,14 @@
 package com.jerry.mina.update
 
-import org.json.JSONException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.IOException
 
 class UpdateStatusTest {
     private val update = Update("0.1.3", 103, 2L * 1024 * 1024, "a".repeat(64))
+    private val failed = UpdateFailure(UpdateStage.DOWNLOAD, FailureCause.NETWORK, RetryAction.DOWNLOAD)
 
     @Test fun statusTextCoversEveryStageAndControls() {
         assertEquals("尚未检查更新", UpdateText.status(UpdateStatus.Idle))
@@ -48,15 +47,18 @@ class UpdateStatusTest {
             UpdateText.status(UpdateStatus.Installing(update)),
         )
         assertEquals(
-            "固定失败原因",
-            UpdateText.status(UpdateStatus.Failed("固定失败原因", RetryAction.DOWNLOAD)),
+            "下载未完成\n无法连接下载地址或连接超时。未安装新版本，当前版本仍可使用；" +
+                "没有保留下载进度或已验证的安装包。请检查网络后重新下载。",
+            UpdateText.status(UpdateStatus.Failed(failed)),
         )
     }
 
     @Test fun dialogAndButtonTextsStayStable() {
         assertEquals("检查更新", UpdateText.CHECK)
         assertEquals("下载", UpdateText.DOWNLOAD)
-        assertEquals("重试", UpdateText.RETRY)
+        assertEquals("重新检查", UpdateText.RECHECK)
+        assertEquals("重新下载", UpdateText.REDOWNLOAD)
+        assertEquals("继续安装", UpdateText.CONTINUE_INSTALL)
         assertEquals("安装包验证通过", UpdateText.READY_DIALOG_TITLE)
         assertEquals("即将打开系统安装器。", UpdateText.READY_DIALOG_MESSAGE_INSTALL)
         assertEquals(
@@ -66,16 +68,6 @@ class UpdateStatusTest {
         assertEquals("安装", UpdateText.BUTTON_INSTALL)
         assertEquals("去设置", UpdateText.BUTTON_SETTINGS)
         assertEquals("取消", UpdateText.BUTTON_CANCEL)
-        assertEquals("未授权安装，可重新授权后继续", UpdateText.PERMISSION_DENIED)
-        assertEquals("安装尚未完成，可重新确认安装", UpdateText.INSTALL_NOT_COMPLETED)
-        assertEquals(
-            "无法打开系统设置，请手动允许 mina 安装应用后重试",
-            UpdateText.SETTINGS_OPEN_FAILED,
-        )
-        assertEquals(
-            "无法打开系统安装器，请检查安装权限后重试",
-            UpdateText.INSTALLER_OPEN_FAILED,
-        )
     }
 
     @Test fun formatBytesUsesReadableUnits() {
@@ -138,44 +130,12 @@ class UpdateStatusTest {
         assertTrue(installing.canCheck)
         assertFalse(installing.isWorking)
 
-        val failed = UpdateStatus.Failed("固定失败原因", RetryAction.DOWNLOAD)
-        assertTrue(failed.canCheck)
-        assertTrue(failed.canRetry)
-        assertFalse(failed.canDownload)
-        assertEquals(RetryAction.DOWNLOAD, failed.retryAction)
-    }
-
-    @Test fun failureMessagesUseFixedCategories() {
-        assertEquals("暂未找到已发布的更新文件", UpdateFailure.message(NoRelease()))
-        assertEquals(
-            "更新信息或安装包校验失败，已停止更新",
-            UpdateFailure.message(IllegalArgumentException()),
-        )
-        assertEquals(
-            "更新信息或安装包校验失败，已停止更新",
-            UpdateFailure.message(JSONException("bad json")),
-        )
-        assertEquals(
-            "更新失败，请检查网络和剩余存储空间后重试",
-            UpdateFailure.message(IOException("network")),
-        )
-        assertEquals(
-            "更新失败，请检查网络和剩余存储空间后重试",
-            UpdateFailure.message(RuntimeException("unexpected")),
-        )
-    }
-
-    @Test fun returnedInstallStatesStayActionableWithoutRedownload() {
-        val permissionDenied = UpdateStatus.Failed(UpdateText.PERMISSION_DENIED, RetryAction.INSTALL)
-        assertTrue(permissionDenied.canCheck)
-        assertTrue(permissionDenied.canRetry)
-        assertEquals(RetryAction.INSTALL, permissionDenied.retryAction)
-        assertEquals("未授权安装，可重新授权后继续", UpdateText.status(permissionDenied))
-
-        val installNotCompleted = UpdateStatus.Failed(UpdateText.INSTALL_NOT_COMPLETED, RetryAction.INSTALL)
-        assertTrue(installNotCompleted.canCheck)
-        assertTrue(installNotCompleted.canRetry)
-        assertEquals(RetryAction.INSTALL, installNotCompleted.retryAction)
-        assertEquals("安装尚未完成，可重新确认安装", UpdateText.status(installNotCompleted))
+        val failedStatus = UpdateStatus.Failed(UpdateFailure(UpdateStage.DOWNLOAD, FailureCause.VERIFY, RetryAction.DOWNLOAD))
+        assertTrue(failedStatus.canCheck)
+        assertTrue(failedStatus.canRetry)
+        assertFalse(failedStatus.canDownload)
+        assertFalse(failedStatus.isWorking)
+        assertFalse(failedStatus.indeterminate)
+        assertEquals(RetryAction.DOWNLOAD, failedStatus.retryAction)
     }
 }

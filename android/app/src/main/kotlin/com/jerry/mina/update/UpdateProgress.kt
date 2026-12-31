@@ -13,6 +13,22 @@ internal data class DownloadProgress(val downloaded: Long, val total: Long) {
     val percent: Int get() = ((downloaded * 100) / total).toInt().coerceIn(0, 100)
 }
 
+/** 同一时刻只允许一个更新任务；忙时重复点击在 begin() 被拒绝，任务结束或失败后释放。 */
+internal class UpdateGate {
+    var busy: Boolean = false
+        private set
+
+    fun begin(): Boolean {
+        if (busy) return false
+        busy = true
+        return true
+    }
+
+    fun end() {
+        busy = false
+    }
+}
+
 /**
  * 下载进度节流：只在真实字节增长且满足间隔时发布，最终字节必须发布；
  * 旧尝试、回退和重复字节一律丢弃。

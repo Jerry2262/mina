@@ -2,7 +2,12 @@ package com.jerry.mina
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Typeface
 import android.os.Bundle
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -13,6 +18,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import com.jerry.mina.diagnostics.Diagnostics
+import com.jerry.mina.update.FailureCopy
 import com.jerry.mina.update.UpdateStatus
 import com.jerry.mina.update.UpdateText
 import com.jerry.mina.update.Updates
@@ -28,7 +34,7 @@ class MaintenanceActivity : Activity() {
     private lateinit var progressBar: ProgressBar
     private lateinit var checkButton: Button
     private lateinit var downloadButton: Button
-    private lateinit var retryButton: Button
+    private lateinit var failureButton: Button
     private lateinit var exportFeedback: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -118,10 +124,10 @@ class MaintenanceActivity : Activity() {
             visibility = View.GONE
         }
         content.addView(downloadButton, actionButtonParams(topMargin = 16))
-        retryButton = actionButton(UpdateText.RETRY) { updates.retry() }.apply {
+        failureButton = actionButton(UpdateText.RECHECK) { updates.retry() }.apply {
             visibility = View.GONE
         }
-        content.addView(retryButton, actionButtonParams(topMargin = 16))
+        content.addView(failureButton, actionButtonParams(topMargin = 16))
         checkButton = actionButton(UpdateText.CHECK) { updates.check() }
         content.addView(checkButton, actionButtonParams(topMargin = 16))
 
@@ -179,8 +185,14 @@ class MaintenanceActivity : Activity() {
 
     private fun render(status: UpdateStatus) {
         if (!::statusView.isInitialized) return
-        statusView.text = UpdateText.status(status)
-        statusView.setTextColor(getColor(if (status is UpdateStatus.Failed) R.color.mina_error else R.color.mina_ink))
+        val copy = (status as? UpdateStatus.Failed)?.failure?.let(UpdateText::failure)
+        if (copy != null) {
+            renderFailure(copy)
+            failureButton.text = copy.primaryLabel
+        } else {
+            statusView.text = UpdateText.status(status)
+            statusView.setTextColor(getColor(R.color.mina_ink))
+        }
         when {
             status.indeterminate -> {
                 progressBar.visibility = View.VISIBLE
@@ -195,19 +207,47 @@ class MaintenanceActivity : Activity() {
             else -> progressBar.visibility = View.GONE
         }
         val download = status.canDownload
-        val retry = status.canRetry
+        val failed = status.canRetry
         val check = status.canCheck
+        // 非失败状态沿用既有按钮显示规则（进行中仍显示禁用的“检查更新”）；失败状态按设计显示或隐藏。
+        val showCheck = if (copy != null) copy.showCheck else true
         downloadButton.visibility = if (download) View.VISIBLE else View.GONE
-        retryButton.visibility = if (retry) View.VISIBLE else View.GONE
+        failureButton.visibility = if (failed) View.VISIBLE else View.GONE
+        checkButton.visibility = if (showCheck) View.VISIBLE else View.GONE
         setButtonEnabled(downloadButton, download)
-        setButtonEnabled(retryButton, retry)
+        setButtonEnabled(failureButton, failed)
         setButtonEnabled(checkButton, check)
         styleButton(downloadButton, ButtonStyle.PRIMARY)
-        styleButton(retryButton, ButtonStyle.PRIMARY)
-        styleButton(checkButton, if (check && !download && !retry) ButtonStyle.PRIMARY else ButtonStyle.SECONDARY)
+        styleButton(failureButton, ButtonStyle.PRIMARY)
+        styleButton(checkButton, if (check && !download && !failed) ButtonStyle.PRIMARY else ButtonStyle.SECONDARY)
         (checkButton.layoutParams as? LinearLayout.LayoutParams)?.let {
-            it.topMargin = dp(if (download || retry) 12 else 16)
+            it.topMargin = dp(if (download || failed) 12 else 16)
         }
+    }
+
+    private fun renderFailure(copy: FailureCopy) {
+        // 标题与说明在同一个状态节点中：一个 live region 节点只播报一次，标题单独用错误色。
+        val text = SpannableStringBuilder()
+        val titleStart = text.length
+        text.append(copy.title)
+        text.setSpan(
+            ForegroundColorSpan(getColor(R.color.mina_error)),
+            titleStart,
+            text.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        text.setSpan(StyleSpan(Typeface.BOLD), titleStart, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        text.append("\n")
+        val descriptionStart = text.length
+        text.append(copy.description)
+        text.setSpan(
+            ForegroundColorSpan(getColor(R.color.mina_ink)),
+            descriptionStart,
+            text.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        statusView.text = text
+        statusView.setTextColor(getColor(R.color.mina_ink))
     }
 
     private fun actionButton(label: String, style: ButtonStyle = ButtonStyle.PRIMARY, action: () -> Unit): Button =
