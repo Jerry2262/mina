@@ -110,4 +110,4 @@ approved_at: ""
 
 2026-12-31 · 批准记录：用户已授权主负责人决定常规交互细节（未逐稿确认视觉）；主负责人（`maintainer`）批准 #31 设计内容 b4bbbcd（[批准评论](https://github.com/Jerry2262/mina/pull/51#issuecomment-8246425208)，created_at 2026-12-31T14:27:43+08:00）；独立 Agent memory31-review 复核 b4bbbcd 无阻断（[评论](https://github.com/Jerry2262/mina/pull/51#issuecomment-8246417602)，非 GitHub 审批）；front matter 更新为 `approved`、`design_pr: "#51"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T14:27:43+08:00"`；合并后生效；历史批准（#41、#43、#49）保留。
 
-2026-12-31 · [#33](issue-33-memory-transfer.md) 增补 §7 与 §7.1：迁移副本归目标角色；清除源角色不删除其他角色已收到的副本，清除目标角色删除其收到的副本，清除全部角色全部删除；清除确认说明；迟到结果与重建不复活。设计 PR 评审中，合并前沿用 #43（`maintainer`、`user` 于 `2026-12-31T10:44:06+08:00` 批准）。
+2026-12-31 · [#33](issue-33-memory-transfer.md) 增补 §7 与 §7.1：迁移副本归目标角色；清除源角色不删除其他角色已收到的副本，清除目标角色删除其收到的副本，清除全部角色全部删除；清除确认说明；迟到结果与重建不复活。设计 PR #48 评审中，合并前沿用 #43（`maintainer`、`user` 于 `2026-12-31T10:44:06+08:00` 批准）。
