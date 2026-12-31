@@ -1,7 +1,7 @@
 ---
 issue: 27
 status: changed
-design_pr: "#N30"
+design_pr: "#49"
 approved_by: []
 approved_at: ""
 ---
@@ -88,4 +88,4 @@ approved_at: ""
 
 2026-12-31 · 批准记录：用户已确认默认角色承接旧单线、等待中切换与原角色归属、单次发送及分级清除方向（清除默认当前角色，全部另选并确认），日常交互与工程细节授权主负责人决策；独立 Agent memory-review 复核无阻断（非 GitHub 审批）；[主负责人批准 983dbfd 设计](https://github.com/Jerry2262/mina/pull/43#issuecomment-8242142928)。设计 PR #43 记录批准结论，front matter 恢复为 `approved`、`design_pr: "#43"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T10:44:06+08:00"`；待 #27 实现完成集成后合并生效。
 
-2026-12-31 · [#30 个人档案](issue-30-profile.md)：保留项增加用户手填个人档案；清空档案与清除本机历史互相独立，清空档案不删聊天、清除历史不清档案，确认说明须列出该保留项。设计 PR #N30 评审中，合并前沿用 #43（`maintainer`、`user` 于 `2026-12-31T10:44:06+08:00` 批准）。
+2026-12-31 · [#30 个人档案](issue-30-profile.md)：保留项增加用户手填个人档案；清空档案与清除本机历史互相独立，清空档案不删聊天、清除历史不清档案，确认说明须列出该保留项。设计 PR #49 评审中，合并前沿用 #43（`maintainer`、`user` 于 `2026-12-31T10:44:06+08:00` 批准）。
