@@ -8,9 +8,8 @@ use super::clear::{
     ClearAction, ClearBlockReason, ClearOutcome, ClearResult, ClearScope, ClearScopeKind,
     ClearState, ClearStep, CLEAR_GENERATION_INITIAL, CLEAR_REVOKE_TIMEOUT_MS,
 };
-use super::conversation::{
-    self, Conversation, ErrorCode, InputError, Message, ProfileSelection, Turn, TurnState,
-};
+use super::context_selection::{self, TransferProjection};
+use super::conversation::{self, Conversation, ErrorCode, InputError, Message, Turn, TurnState};
 use super::memory::{
     self, MemoryEntryView, MemoryKind, MemoryProposalDraft, MemorySnapshot, MemoryTopicView,
     SourceRef, UserCorrectionAction,
@@ -738,6 +737,14 @@ struct LockedRequest {
     stream_enabled: bool,
     role_prompt: String,
     profile: String,
+}
+
+/// #33 接入 seam：当前角色已确认的原生记忆快照与转交投影。
+/// #32 只读取这里给出的投影；转交存储与校验由 #33 在后续扩展，
+/// 扩展时保持 select/protocol/RequestContent 语义不变。
+struct SelectionMemory<'a> {
+    native: Option<&'a MemorySnapshot>,
+    transfers: Vec<TransferProjection<'a>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1853,6 +1860,25 @@ impl ChatController {
                 .roles
                 .get(&self.selected_role_id)
                 .map_or(0, |state| state.memory.memory_revision),
+        }
+    }
+
+    /// #33 接入 seam：只有 Ready 才提供原生快照；Unavailable/Unverified 传 None。
+    /// 当前没有转交区存储，transfers 恒为空；#33 扩展时须逐条保留 Option
+    /// （`copies.iter().map(|c| c.projection(role_id)).collect::<Vec<_>>()`），
+    /// 不得 filter_map：None 表示该条来源无法确认，由 context_selection 记入
+    /// `Omitted::Memory { count } / Reason::Unverified`，供 #26 显示来源无法确认。
+    /// memory 整体不可用（native=None）时 #32 不读转交区、不选相关历史、
+    /// 不记 Memory 未选入；#33 接入必须保持该行为与 select/protocol/RequestContent 语义不变。
+    fn selection_memory(&self, role_id: u64) -> SelectionMemory<'_> {
+        let native = self.roles.get(&role_id).and_then(|state| {
+            (state.memory.availability == MemoryAvailability::Ready)
+                .then(|| state.memory.snapshot.as_ref())
+                .flatten()
+        });
+        SelectionMemory {
+            native,
+            transfers: Vec::new(),
         }
     }
 
@@ -3089,36 +3115,37 @@ impl ChatController {
         request_id: RequestId,
         locked: &LockedRequest,
     ) {
-        let plan = self
+        let memory = self.selection_memory(role_id);
+        let selection = self
             .roles
             .get(&role_id)
             .and_then(|state| state.conversation.as_ref())
-            .and_then(|conversation| conversation.context_plan_with_profile(&locked.profile));
-        let Some(plan) = plan else {
+            .and_then(|conversation| {
+                context_selection::select(
+                    conversation,
+                    &locked.profile,
+                    memory.native,
+                    &memory.transfers,
+                )
+            });
+        let Some(selection) = selection else {
             self.active_request = None;
             self.requests
                 .mark_result(request_id, RequestResult::Failed(ErrorCode::Internal));
             self.fail_attempt_role(role_id, attempt_id, ErrorCode::Internal);
             return;
         };
-        if let Some(content) =
-            RequestContent::from_plan(&locked.role_prompt, &locked.profile, &plan)
-        {
+        if let Some(content) = RequestContent::from_selection(&locked.role_prompt, &selection) {
             self.requests.attach_content(request_id, content);
         }
-        let profile = if plan.profile == ProfileSelection::Included {
-            Some(locked.profile.as_str())
-        } else {
-            None
-        };
-        let body = match protocol::build_request_body(
+        let body = match protocol::build_request_body_with_references(
             &locked.config.base_url,
             &locked.config.model,
-            &plan.context_messages(),
+            &selection.selected,
             locked.stream_enabled,
             locked.reasoning_effort,
             &locked.role_prompt,
-            profile,
+            selection.references(),
         ) {
             Ok(body) => body,
             Err(code) => {
@@ -4668,6 +4695,60 @@ mod tests {
                 time: "现在".to_string(),
                 participants: vec!["你".to_string()],
                 tags: vec!["测试".to_string()],
+                source_turns: vec![turn],
+            },
+        };
+        let snapshot = memory::apply_proposal_selection(
+            &MemorySnapshot::empty(),
+            &[draft],
+            &[0],
+            &[turn],
+            &anchors,
+            &memory_organize::source_label(&[turn]),
+            "2026-12-31T12:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(
+            harness.memory_store().commit(role_id, &snapshot),
+            MemoryCommit::Committed { memory_revision: 1 }
+        );
+        snapshot
+    }
+
+    fn seed_context_memory_entry(
+        harness: &Harness,
+        role_id: u64,
+        title: &str,
+        body: &str,
+        tags: Vec<String>,
+        turn: u64,
+        user: &str,
+        reply: &str,
+    ) -> MemorySnapshot {
+        let fingerprint = memory::turn_fingerprint(user, reply);
+        let anchors = BTreeMap::from([(
+            turn,
+            vec![
+                SourceRef {
+                    turn_number: turn,
+                    message_id: turn * 2 - 1,
+                    fingerprint,
+                },
+                SourceRef {
+                    turn_number: turn,
+                    message_id: turn * 2,
+                    fingerprint,
+                },
+            ],
+        )]);
+        let draft = MemoryProposalDraft::Add {
+            entry: memory::ProposedEntry {
+                title: title.to_string(),
+                body: body.to_string(),
+                kind: MemoryKind::UserStatement,
+                time: "现在".to_string(),
+                participants: vec!["你".to_string()],
+                tags,
                 source_turns: vec![turn],
             },
         };
@@ -6428,7 +6509,7 @@ mod tests {
         assert_eq!(record.result, None);
         let content = record.content.as_ref().unwrap();
         assert_eq!(content.system.as_deref(), Some("设定一"));
-        assert_eq!(content.history.len(), 2);
+        assert_eq!(content.recent.len(), 2);
         assert_eq!(content.current_input.content, "second");
         assert_eq!(content.current_input.turn_number, 2);
         assert!(harness.controller.on_request_stage(request_id, "written"));
@@ -9080,11 +9161,16 @@ mod tests {
         assert!(!format!("{content:?}").contains(&profile));
         assert_eq!(
             content.unselected,
-            vec![crate::chat::conversation::UnselectedTurns {
-                first_turn: 1,
-                last_turn: 1,
-                reason: crate::chat::conversation::UnselectedReason::BudgetStop,
-            }]
+            vec![
+                crate::chat::requests::UnselectedItem {
+                    source: crate::chat::context_selection::Omitted::Profile,
+                    reason: crate::chat::context_selection::Reason::Budget,
+                },
+                crate::chat::requests::UnselectedItem {
+                    source: crate::chat::context_selection::Omitted::Recent { first: 1, last: 1 },
+                    reason: crate::chat::context_selection::Reason::BudgetStop,
+                }
+            ]
         );
         assert_eq!(record.body.as_deref(), Some(send.request_body.as_str()));
     }
@@ -10520,5 +10606,406 @@ mod tests {
             .request_memory_extraction_detail(request_id, cleared.controller.request_scope_token(),)
             .record
             .is_none());
+    }
+
+    #[test]
+    fn context_six_sources_request_body_matches_content() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut harness, "旧原文 饮品", "答一");
+        send_complete(&mut harness, "饮品 old2", "\n答二\t");
+        send_complete(&mut harness, "屏障", &"长".repeat(3600));
+        send_complete(&mut harness, "近日", "新回复");
+        assert_eq!(
+            harness.controller.send_message("未完成"),
+            SendOutcome::Accepted { attempt_id: 5 }
+        );
+        let failed = harness.last_send();
+        harness.controller.on_request_result(
+            RequestId::new(failed.request_id),
+            &error_result("interrupted"),
+        );
+        seed_context_memory_entry(
+            &harness,
+            1,
+            "乌龙茶",
+            "先前的记忆",
+            vec!["饮品".to_string()],
+            1,
+            "旧原文 饮品",
+            "答一",
+        );
+        let token = harness.controller.memory_scope_token();
+        assert!(matches!(
+            harness.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::Rechecked {
+                memory_availability: MemoryAvailability::Ready,
+                memory_revision: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            harness
+                .controller
+                .request_save_profile(" 档案 ".to_string()),
+            ProfileSaveOutcome::Saved
+        );
+        assert_eq!(
+            harness.controller.send_message("  旧原文 饮品  "),
+            SendOutcome::Accepted { attempt_id: 6 }
+        );
+        let send = harness.last_send();
+        let record = harness.controller.request_detail(send.request_id).unwrap();
+        let content = record.content.as_ref().unwrap();
+        assert_eq!(content.system.as_deref(), Some("设定一"));
+        assert_eq!(content.profile.as_deref(), Some("档案"));
+        assert_eq!(content.memory.len(), 1);
+        assert!(content.memory[0].contains("先前的记忆"));
+        assert_eq!(content.memory_status, context_selection::Status::Included);
+        assert_eq!(
+            content
+                .related_history
+                .iter()
+                .map(|entry| entry.turn_number)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(content.history_status, context_selection::Status::Included);
+        assert!(!content.recent.is_empty());
+        assert_eq!(content.current_input.content, "  旧原文 饮品  ");
+        assert_eq!(content.current_input.turn_number, 6);
+        assert!(content.unselected.iter().any(|item| {
+            item.source == context_selection::Omitted::Recent { first: 5, last: 5 }
+                && item.reason == context_selection::Reason::IncompleteReply
+        }));
+        assert!(!content.over_budget);
+        assert_eq!(content.budget.limit, conversation::MAX_CONTEXT_CHARS);
+        let mut expected_used = content
+            .profile
+            .as_ref()
+            .map_or(0, |profile| profile.chars().count())
+            + content
+                .memory
+                .iter()
+                .map(|block| block.chars().count())
+                .sum::<usize>()
+            + content
+                .recent
+                .iter()
+                .map(|m| m.content.chars().count())
+                .sum::<usize>()
+            + content.current_input.content.chars().count();
+        if !content.related_history.is_empty() {
+            expected_used += "【相关历史】".chars().count()
+                + content
+                    .related_history
+                    .iter()
+                    .map(|entry| entry.quote.chars().count())
+                    .sum::<usize>();
+        }
+        assert_eq!(content.budget.used, expected_used);
+        assert!(
+            content.budget.used + content.system.as_ref().map_or(0, |s| s.chars().count())
+                <= content.budget.limit
+        );
+
+        let body: Value = serde_json::from_str(&send.request_body).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let mut expected: Vec<(String, String)> =
+            vec![("system".to_string(), "设定一".to_string())];
+        if let Some(profile) = &content.profile {
+            expected.push(("system".to_string(), profile.clone()));
+        }
+        if !content.memory.is_empty() {
+            expected.push(("system".to_string(), content.memory.join("\n\n")));
+        }
+        if !content.related_history.is_empty() {
+            let mut history = "【相关历史】".to_string();
+            for entry in &content.related_history {
+                history.push_str(&entry.quote);
+            }
+            expected.push(("system".to_string(), history));
+        }
+        for message in &content.recent {
+            expected.push((message.role.as_str().to_string(), message.content.clone()));
+        }
+        expected.push((
+            content.current_input.role.as_str().to_string(),
+            content.current_input.content.clone(),
+        ));
+        let actual: Vec<(String, String)> = messages
+            .iter()
+            .map(|message| {
+                (
+                    message["role"].as_str().unwrap().to_string(),
+                    message["content"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn context_budget_omissions_set_over_budget_for_profile_and_recent() {
+        let mut profile = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut profile, &"u".repeat(1000), &"a".repeat(2500));
+        assert_eq!(
+            profile.controller.request_save_profile("p".repeat(1000)),
+            ProfileSaveOutcome::Saved
+        );
+        assert_eq!(
+            profile.controller.send_message(&"c".repeat(2000)),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let send = profile.last_send();
+        let record = profile.controller.request_detail(send.request_id).unwrap();
+        let content = record.content.as_ref().unwrap();
+        assert_eq!(content.profile, None);
+        assert!(content.profile_excluded);
+        assert!(content.over_budget);
+        assert!(content
+            .unselected
+            .contains(&crate::chat::requests::UnselectedItem {
+                source: context_selection::Omitted::Profile,
+                reason: context_selection::Reason::Budget,
+            }));
+        assert_eq!(content.recent.len(), 2);
+        assert_eq!(content.budget.used, 5500);
+        assert!(!send.request_body.contains(&"p".repeat(1000)));
+        let list = profile.controller.request_list();
+        assert_eq!(list.entries.len(), 2);
+        assert!(list.entries[0].over_budget);
+        assert!(!list.entries[1].over_budget);
+
+        let mut recent = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut recent, &"u".repeat(2000), &"a".repeat(4001));
+        assert_eq!(
+            recent.controller.send_message(&"n".repeat(2000)),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let send = recent.last_send();
+        let record = recent.controller.request_detail(send.request_id).unwrap();
+        let content = record.content.as_ref().unwrap();
+        assert!(content.recent.is_empty());
+        assert!(content.over_budget);
+        assert_eq!(content.budget.used, 2000);
+        assert!(content
+            .unselected
+            .contains(&crate::chat::requests::UnselectedItem {
+                source: context_selection::Omitted::Recent { first: 1, last: 1 },
+                reason: context_selection::Reason::BudgetStop,
+            }));
+        assert_eq!(content.current_input.content, "n".repeat(2000));
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![
+                ("system".to_string(), "设定一".to_string()),
+                ("user".to_string(), "n".repeat(2000))
+            ]
+        );
+        assert!(recent.controller.request_list().entries[0].over_budget);
+    }
+
+    #[test]
+    fn context_memory_unavailable_and_unverified_send_recent_only() {
+        let unavailable = Harness::new(default_state(1, 1));
+        unavailable
+            .controller
+            .memory_store
+            .set_faults(MemoryStoreFaults {
+                fail_load_read: true,
+                fail_recheck_sync: true,
+                ..MemoryStoreFaults::default()
+            });
+        let mut unavailable = unavailable.load();
+        assert_eq!(
+            unavailable.controller.snapshot().memory_availability,
+            MemoryAvailability::Unavailable
+        );
+        send_complete(&mut unavailable, "hi", "hello");
+        assert_eq!(
+            unavailable.controller.send_message("next"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let send = unavailable.last_send();
+        let record = unavailable
+            .controller
+            .request_detail(send.request_id)
+            .unwrap();
+        let content = record.content.as_ref().unwrap();
+        assert_eq!(
+            content.memory_status,
+            context_selection::Status::MemoryUnavailable
+        );
+        assert_eq!(
+            content.history_status,
+            context_selection::Status::MemoryUnavailable
+        );
+        assert!(content.memory.is_empty());
+        assert!(content.related_history.is_empty());
+        assert_eq!(content.recent.len(), 2);
+        assert_eq!(content.current_input.content, "next");
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![
+                ("system".to_string(), "设定一".to_string()),
+                ("user".to_string(), "hi".to_string()),
+                ("assistant".to_string(), "hello".to_string()),
+                ("user".to_string(), "next".to_string())
+            ]
+        );
+        assert!(!content.over_budget);
+
+        let mut unverified = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut unverified, "hi", "hello");
+        let seeded = seed_context_memory_entry(
+            &unverified,
+            1,
+            "乌龙茶",
+            "先前的记忆",
+            vec!["饮品".to_string()],
+            1,
+            "hi",
+            "hello",
+        );
+        let token = unverified.controller.memory_scope_token();
+        assert!(matches!(
+            unverified.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::Rechecked {
+                memory_availability: MemoryAvailability::Ready,
+                memory_revision: 1,
+                ..
+            }
+        ));
+        let token = unverified.controller.memory_scope_token();
+        let entry_id = seeded.entries[0].id.clone();
+        unverified.set_memory_faults(MemoryStoreFaults {
+            fail_role_dir_sync: true,
+            fail_recheck_sync: true,
+            ..MemoryStoreFaults::default()
+        });
+        assert_eq!(
+            unverified.controller.request_memory_correct(
+                token,
+                entry_id,
+                UserCorrectionAction::Mistaken,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::PendingVerification
+        );
+        assert_eq!(
+            unverified.controller.snapshot().memory_availability,
+            MemoryAvailability::Unverified
+        );
+        assert_eq!(
+            unverified.controller.send_message("next"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let send = unverified.last_send();
+        let content = unverified
+            .controller
+            .request_detail(send.request_id)
+            .unwrap()
+            .content
+            .clone()
+            .unwrap();
+        assert_eq!(
+            content.memory_status,
+            context_selection::Status::MemoryUnavailable
+        );
+        assert_eq!(
+            content.history_status,
+            context_selection::Status::MemoryUnavailable
+        );
+        assert!(content.memory.is_empty());
+        assert!(content.related_history.is_empty());
+        assert_eq!(content.recent.len(), 2);
+        assert!(!send.request_body.contains("先前的记忆"));
+        assert!(!content.over_budget);
+    }
+
+    #[test]
+    fn retry_reselects_memory_and_keeps_old_record_unchanged() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut harness, "hi", "hello");
+        let seeded = seed_context_memory_entry(
+            &harness,
+            1,
+            "乌龙茶",
+            "先前的记忆",
+            vec!["饮品".to_string()],
+            1,
+            "hi",
+            "hello",
+        );
+        let token = harness.controller.memory_scope_token();
+        assert!(matches!(
+            harness.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::Rechecked {
+                memory_availability: MemoryAvailability::Ready,
+                memory_revision: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            harness.controller.send_message("饮品"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let old_send = harness.last_send();
+        let old_record = harness
+            .controller
+            .request_detail(old_send.request_id)
+            .unwrap();
+        let old_memory = old_record.content.as_ref().unwrap().memory.clone();
+        assert!(!old_memory.is_empty());
+        assert!(old_memory.join("\n").contains("先前的记忆"));
+        assert!(old_send.request_body.contains("先前的记忆"));
+        let token = harness.controller.memory_scope_token();
+        assert_eq!(
+            harness.controller.request_memory_correct(
+                token,
+                seeded.entries[0].id.clone(),
+                UserCorrectionAction::Changed,
+                Some("现在喜欢喝绿茶饮品".to_string()),
+                Some("2026-12-31".to_string())
+            ),
+            MemoryWriteOutcome::Updated { memory_revision: 2 }
+        );
+        let during = harness
+            .controller
+            .request_detail(old_send.request_id)
+            .unwrap();
+        assert_eq!(during.content.as_ref().unwrap().memory, old_memory);
+        assert_eq!(during.body.as_deref(), Some(old_send.request_body.as_str()));
+        assert!(harness.controller.snapshot().is_pending());
+        harness
+            .controller
+            .on_request_result(RequestId::new(old_send.request_id), &error_result("auth"));
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 3 }
+        );
+        let new_send = harness.last_send();
+        let new_record = harness
+            .controller
+            .request_detail(new_send.request_id)
+            .unwrap();
+        let new_content = new_record.content.as_ref().unwrap();
+        assert_ne!(new_content.memory, old_memory);
+        assert!(new_content.memory.join("\n").contains("现在喜欢喝绿茶饮品"));
+        assert!(!old_memory.join("\n").contains("现在喜欢喝绿茶饮品"));
+        assert!(new_send.request_body.contains("现在喜欢喝绿茶饮品"));
+        assert!(!old_send.request_body.contains("现在喜欢喝绿茶饮品"));
+        let old_again = harness
+            .controller
+            .request_detail(old_send.request_id)
+            .unwrap();
+        assert_eq!(old_again.content.as_ref().unwrap().memory, old_memory);
+        assert_eq!(
+            old_again.body.as_deref(),
+            Some(old_send.request_body.as_str())
+        );
+        assert_eq!(new_send.attempt_id, 3);
+        assert_eq!(harness.controller.snapshot().messages().len(), 3);
     }
 }

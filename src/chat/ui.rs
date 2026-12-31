@@ -7,6 +7,7 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 
 use super::clear_ui::{retry_allowed, send_allowed, ActionGate};
+use super::context_selection::{Omitted, Status};
 use super::controller::{
     ChatPhase, ChatSnapshot, ConversationView, RetryOutcome, RetryRejection, SendOutcome,
     SendRejection, StreamProjectionState,
@@ -948,7 +949,9 @@ pub fn ChatPage(
 struct ExpandedSections {
     role: bool,
     profile: bool,
-    history: bool,
+    memory: bool,
+    related_history: bool,
+    recent: bool,
     input: bool,
     unselected: bool,
 }
@@ -957,7 +960,9 @@ struct ExpandedSections {
 enum ExpandedField {
     Role,
     Profile,
-    History,
+    Memory,
+    RelatedHistory,
+    Recent,
     Input,
     Unselected,
 }
@@ -967,7 +972,9 @@ fn toggle_expanded(mut expanded: Signal<ExpandedSections>, field: ExpandedField)
     match field {
         ExpandedField::Role => next.role = !next.role,
         ExpandedField::Profile => next.profile = !next.profile,
-        ExpandedField::History => next.history = !next.history,
+        ExpandedField::Memory => next.memory = !next.memory,
+        ExpandedField::RelatedHistory => next.related_history = !next.related_history,
+        ExpandedField::Recent => next.recent = !next.recent,
         ExpandedField::Input => next.input = !next.input,
         ExpandedField::Unselected => next.unselected = !next.unselected,
     }
@@ -1004,6 +1011,7 @@ struct TurnOption {
     selected: bool,
     first: bool,
     latest: Option<Selection>,
+    latest_over_budget: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1011,6 +1019,7 @@ struct AttemptButton {
     selection: Selection,
     selected: bool,
     available: bool,
+    over_budget: bool,
     class: &'static str,
     label: String,
 }
@@ -1340,6 +1349,10 @@ pub fn RecentRequestsPage(
                 .is_some_and(|selection| selection.turn_number == group.turn_number),
             first: index == 0,
             latest: group.attempts.last().map(recent::selection_for),
+            latest_over_budget: group
+                .attempts
+                .last()
+                .is_some_and(|summary| summary.over_budget),
         })
         .collect();
     let attempt_buttons: Vec<AttemptButton> = recent::attempt_options(&groups, selected_value)
@@ -1352,10 +1365,12 @@ pub fn RecentRequestsPage(
             },
             selected: option.selected,
             available: option.available,
+            over_budget: option.over_budget,
             class: attempt_button_class(option.selected, option.available),
             label: recent::attempt_label(option.sequence),
         })
         .collect();
+    let budget_omission_marker = recent::budget_omission_marker();
 
     let body_node: Element = if list_loading {
         rsx! {
@@ -1407,36 +1422,49 @@ pub fn RecentRequestsPage(
             let profile_kind = content.map(recent::profile_source);
             let profile_included =
                 matches!(profile_kind, Some(recent::ProfileSourceKind::Included));
-            let profile_excluded = matches!(
-                profile_kind,
-                Some(recent::ProfileSourceKind::ExcludedBudget)
-            );
-            let show_profile_row = matches!(
-                profile_kind,
-                Some(recent::ProfileSourceKind::NotSet | recent::ProfileSourceKind::Included)
-            );
+            let profile_omitted = content.is_some_and(|content| {
+                content
+                    .unselected
+                    .iter()
+                    .any(|item| matches!(item.source, Omitted::Profile))
+            });
+            let show_profile_row = !profile_omitted
+                && matches!(
+                    profile_kind,
+                    Some(recent::ProfileSourceKind::NotSet | recent::ProfileSourceKind::Included)
+                );
             let profile_label = recent::profile_source_label();
-            let profile_excluded_reason = recent::profile_excluded_reason();
-            let has_history = content.is_some_and(|content| !content.history.is_empty());
-            let history_status = content
-                .map(|content| recent::history_status(&content.history))
+            let memory_status = content
+                .map(recent::memory_source_status)
                 .unwrap_or_default();
-            let has_history_unselected =
-                content.is_some_and(|content| !content.unselected.is_empty());
-            let has_unselected = profile_excluded || has_history_unselected;
-            let history_unselected_status = content
-                .map(|content| recent::unselected_status(&content.unselected))
+            let memory_included = content.is_some_and(|content| {
+                content.memory_status == Status::Included && !content.memory.is_empty()
+            });
+            let memory_entries: Vec<&str> = content
+                .map(|content| content.memory.iter().map(String::as_str).collect())
                 .unwrap_or_default();
-            let unselected_status = if profile_excluded && has_history_unselected {
-                format!("{profile_excluded_reason}；{history_unselected_status}")
-            } else if profile_excluded {
-                profile_excluded_reason.to_string()
-            } else {
-                history_unselected_status
-            };
-            let history_turns: Vec<(u64, Vec<(&'static str, String)>)> = content
+            let related_status = content
+                .map(recent::history_source_status)
+                .unwrap_or_default();
+            let related_included = content.is_some_and(|content| {
+                content.history_status == Status::Included && !content.related_history.is_empty()
+            });
+            let related_entries: Vec<(u64, &str)> = content
                 .map(|content| {
-                    recent::history_turns(&content.history)
+                    content
+                        .related_history
+                        .iter()
+                        .map(|entry| (entry.turn_number, entry.quote.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let recent_status = content
+                .map(recent::recent_source_status)
+                .unwrap_or_default();
+            let recent_included = content.is_some_and(|content| !content.recent.is_empty());
+            let recent_turns: Vec<(u64, Vec<(&'static str, String)>)> = content
+                .map(|content| {
+                    recent::history_turns(&content.recent)
                         .into_iter()
                         .map(|turn| {
                             (
@@ -1455,6 +1483,10 @@ pub fn RecentRequestsPage(
                         .collect()
                 })
                 .unwrap_or_default();
+            let has_unselected = content.is_some_and(|content| !content.unselected.is_empty());
+            let over_budget = content.is_some_and(|content| content.over_budget);
+            let show_budget = content.is_some_and(recent::has_budget_omission);
+            let budget_summary = content.map(recent::budget_summary).unwrap_or_default();
             let unselected_rows: Vec<(String, &'static str)> = content
                 .map(|content| {
                     content
@@ -1462,8 +1494,8 @@ pub fn RecentRequestsPage(
                         .iter()
                         .map(|entry| {
                             (
-                                recent::range_label(entry.first_turn, entry.last_turn),
-                                recent::unselected_reason_text(entry.reason),
+                                recent::unselected_item_label(entry),
+                                recent::unselected_reason(entry.source, entry.reason),
                             )
                         })
                         .collect()
@@ -1475,7 +1507,17 @@ pub fn RecentRequestsPage(
             } else {
                 "false"
             };
-            let history_expanded = if expanded_value.history {
+            let memory_expanded = if expanded_value.memory {
+                "true"
+            } else {
+                "false"
+            };
+            let related_expanded = if expanded_value.related_history {
+                "true"
+            } else {
+                "false"
+            };
+            let recent_expanded = if expanded_value.recent {
                 "true"
             } else {
                 "false"
@@ -1532,7 +1574,7 @@ pub fn RecentRequestsPage(
                                     onclick: move |_| {
                                         toggle_expanded(expanded, ExpandedField::Role);
                                     },
-                                    span { class: "request-row-label", "角色设定" }
+                                    span { class: "request-row-label", "角色设定（system）" }
                                     span { class: "request-row-status", "已选入" }
                                     span { class: "request-chevron", aria_hidden: "true",
                                         if expanded_value.role {
@@ -1551,7 +1593,7 @@ pub fn RecentRequestsPage(
                                 }
                             } else {
                                 div { class: "request-row request-row-static",
-                                    span { class: "request-row-label", "角色设定" }
+                                    span { class: "request-row-label", "角色设定（system）" }
                                     span { class: "request-row-status", "未设置" }
                                 }
                             }
@@ -1589,30 +1631,109 @@ pub fn RecentRequestsPage(
                                     }
                                 }
                             }
-                            if has_history {
+                            if memory_included {
                                 button {
                                     class: "request-row request-row-button",
                                     r#type: "button",
-                                    aria_expanded: "{history_expanded}",
-                                    aria_controls: "request-history-content",
+                                    aria_expanded: "{memory_expanded}",
+                                    aria_controls: "request-role-memory-content",
                                     onclick: move |_| {
-                                        toggle_expanded(expanded, ExpandedField::History);
+                                        toggle_expanded(expanded, ExpandedField::Memory);
                                     },
-                                    span { class: "request-row-label", "历史对话" }
-                                    span { class: "request-row-status", "{history_status}" }
+                                    span { class: "request-row-label", "角色记忆（system）" }
+                                    span { class: "request-row-status", "{memory_status}" }
                                     span { class: "request-chevron", aria_hidden: "true",
-                                        if expanded_value.history {
+                                        if expanded_value.memory {
                                             {chevron_up()}
                                         } else {
                                             {chevron_down()}
                                         }
                                     }
                                 }
-                                if expanded_value.history {
+                                if expanded_value.memory {
+                                    div {
+                                        class: "request-row-content request-role-memory",
+                                        id: "request-role-memory-content",
+                                        for (index, block) in memory_entries.iter().enumerate() {
+                                            div {
+                                                key: "{index}",
+                                                class: "request-role-memory-entry",
+                                                "{block}"
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                div { class: "request-row request-row-static",
+                                    span { class: "request-row-label", "角色记忆（system）" }
+                                    span { class: "request-row-status", "{memory_status}" }
+                                }
+                            }
+                            if related_included {
+                                button {
+                                    class: "request-row request-row-button",
+                                    r#type: "button",
+                                    aria_expanded: "{related_expanded}",
+                                    aria_controls: "request-related-history-content",
+                                    onclick: move |_| {
+                                        toggle_expanded(expanded, ExpandedField::RelatedHistory);
+                                    },
+                                    span { class: "request-row-label", "相关历史（system）" }
+                                    span { class: "request-row-status", "{related_status}" }
+                                    span { class: "request-chevron", aria_hidden: "true",
+                                        if expanded_value.related_history {
+                                            {chevron_up()}
+                                        } else {
+                                            {chevron_down()}
+                                        }
+                                    }
+                                }
+                                if expanded_value.related_history {
+                                    div {
+                                        class: "request-row-content request-related-history",
+                                        id: "request-related-history-content",
+                                        for (turn_number, quote) in related_entries.iter() {
+                                            div {
+                                                key: "{turn_number}",
+                                                class: "request-related-history-turn",
+                                                div {
+                                                    class: "request-related-history-quote",
+                                                    "{quote}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                div { class: "request-row request-row-static",
+                                    span { class: "request-row-label", "相关历史（system）" }
+                                    span { class: "request-row-status", "{related_status}" }
+                                }
+                            }
+                            if recent_included {
+                                button {
+                                    class: "request-row request-row-button",
+                                    r#type: "button",
+                                    aria_expanded: "{recent_expanded}",
+                                    aria_controls: "request-recent-content",
+                                    onclick: move |_| {
+                                        toggle_expanded(expanded, ExpandedField::Recent);
+                                    },
+                                    span { class: "request-row-label", "近期对话" }
+                                    span { class: "request-row-status", "{recent_status}" }
+                                    span { class: "request-chevron", aria_hidden: "true",
+                                        if expanded_value.recent {
+                                            {chevron_up()}
+                                        } else {
+                                            {chevron_down()}
+                                        }
+                                    }
+                                }
+                                if expanded_value.recent {
                                     div {
                                         class: "request-row-content request-history",
-                                        id: "request-history-content",
-                                        for (turn_number, messages) in history_turns.iter() {
+                                        id: "request-recent-content",
+                                        for (turn_number, messages) in recent_turns.iter() {
                                             div {
                                                 key: "{turn_number}",
                                                 class: "request-history-turn",
@@ -1632,8 +1753,8 @@ pub fn RecentRequestsPage(
                                 }
                             } else {
                                 div { class: "request-row request-row-static",
-                                    span { class: "request-row-label", "历史对话" }
-                                    span { class: "request-row-status", "无历史" }
+                                    span { class: "request-row-label", "近期对话" }
+                                    span { class: "request-row-status", "{recent_status}" }
                                 }
                             }
                             button {
@@ -1644,7 +1765,7 @@ pub fn RecentRequestsPage(
                                 onclick: move |_| {
                                     toggle_expanded(expanded, ExpandedField::Input);
                                 },
-                                span { class: "request-row-label", "本次输入" }
+                                span { class: "request-row-label", "本次输入（user）" }
                                 span { class: "request-row-status", "已选入" }
                                 span { class: "request-chevron", aria_hidden: "true",
                                     if expanded_value.input {
@@ -1672,6 +1793,12 @@ pub fn RecentRequestsPage(
                     }
                     if content.is_some() {
                         div { class: "request-section request-unselected",
+                            if show_budget {
+                                div { class: "request-budget-summary", role: "status", aria_live: "polite",
+                                    p { class: "request-budget-title", "本次有内容因预算未带入" }
+                                    p { class: "request-budget-detail", "{budget_summary}" }
+                                }
+                            }
                             if has_unselected {
                                 button {
                                     class: "request-section-row request-section-row-button",
@@ -1682,12 +1809,16 @@ pub fn RecentRequestsPage(
                                         toggle_expanded(expanded, ExpandedField::Unselected);
                                     },
                                     span { class: "request-section-title", "未选入" }
-                                    span { class: "request-section-status", "{unselected_status}" }
-                                    span { class: "request-chevron", aria_hidden: "true",
-                                        if expanded_value.unselected {
-                                            {chevron_up()}
-                                        } else {
-                                            {chevron_down()}
+                                    span { class: "request-section-actions",
+                                        if over_budget {
+                                            span { class: "request-section-badge", "{budget_omission_marker}" }
+                                        }
+                                        span { class: "request-chevron", aria_hidden: "true",
+                                            if expanded_value.unselected {
+                                                {chevron_up()}
+                                            } else {
+                                                {chevron_down()}
+                                            }
                                         }
                                     }
                                 }
@@ -1695,17 +1826,11 @@ pub fn RecentRequestsPage(
                                     div {
                                         class: "request-unselected-content",
                                         id: "request-unselected-content",
-                                        if profile_excluded {
-                                            div { class: "request-unselected-row request-unselected-row-profile",
-                                                span { class: "request-unselected-range", "{profile_label}" }
-                                                span { class: "request-unselected-reason", "{profile_excluded_reason}" }
-                                            }
-                                        }
-                                        for (range, reason) in unselected_rows.iter() {
+                                        for (index, (label, reason)) in unselected_rows.iter().enumerate() {
                                             div {
-                                                key: "{range}",
+                                                key: "{index}",
                                                 class: "request-unselected-row",
-                                                span { class: "request-unselected-range", "{range}" }
+                                                span { class: "request-unselected-range", "{label}" }
                                                 span { class: "request-unselected-reason", "{reason}" }
                                             }
                                         }
@@ -1796,7 +1921,12 @@ pub fn RecentRequestsPage(
                                     layer_open.set(false);
                                 },
                                 span { class: "request-turn-dot", aria_hidden: "true" }
-                                span { class: "request-turn-option-label", "{option.label}" }
+                                span { class: "request-turn-option-body",
+                                    span { class: "request-turn-option-label", "{option.label}" }
+                                    if option.latest_over_budget {
+                                        span { class: "request-turn-marker", "{budget_omission_marker}" }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1818,7 +1948,10 @@ pub fn RecentRequestsPage(
                         onclick: move |_| {
                             selected.set(Some(option.selection));
                         },
-                        "{option.label}"
+                        span { class: "request-attempt-label", "{option.label}" }
+                        if option.over_budget {
+                            span { class: "request-attempt-marker", "{budget_omission_marker}" }
+                        }
                         if !option.available {
                             span { class: "sr-only", "，详情不可用" }
                         }

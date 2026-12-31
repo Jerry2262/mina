@@ -4,9 +4,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::conversation::{
-    ContextPlan, ErrorCode, PlannedMessage, ProfileSelection, UnselectedTurns,
-};
+use super::context_selection::{Omitted, Reason, Selection, Status};
+use super::conversation::{ErrorCode, PlannedMessage, MAX_CONTEXT_CHARS};
 use super::protocol::{self, ReasoningEffort};
 
 /// 每个角色时间线保留的最近尝试上限（含进行中与失败）。
@@ -101,44 +100,85 @@ impl RequestParams {
     }
 }
 
-/// 请求正文的组成与未选入原因；系统文本与历史正文均来自当次选取/设置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextBudget {
+    pub limit: usize,
+    pub used: usize,
+    pub remaining: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelatedHistory {
+    pub turn_number: u64,
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnselectedItem {
+    pub source: Omitted,
+    pub reason: Reason,
+}
+
+/// 请求正文的六来源组成、状态与未选入原因；正文均来自同一次选取的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestContent {
-    /// 角色设定（system）；None 表示未设置，不占消息序号。
     pub system: Option<String>,
-    /// 实际进入请求的共享档案文本（trim 后非空）；未选入或未设置时为 None。
     pub profile: Option<String>,
-    /// 已保存档案非空但预算未选入；此时不保存未发送的档案正文。
     pub profile_excluded: bool,
-    /// 历史对话（按轮次从旧到新，含角色与轮次号）。
-    pub history: Vec<PlannedMessage>,
-    /// 本次输入（当前轮用户消息）。
+    pub memory: Vec<String>,
+    pub memory_status: Status,
+    pub related_history: Vec<RelatedHistory>,
+    pub history_status: Status,
+    pub recent: Vec<PlannedMessage>,
     pub current_input: PlannedMessage,
-    /// 未选入轮次范围及原因。
-    pub unselected: Vec<UnselectedTurns>,
+    pub unselected: Vec<UnselectedItem>,
+    pub budget: ContextBudget,
+    pub over_budget: bool,
 }
 
 impl RequestContent {
-    /// 由同一次上下文选取与当时角色设定生成；角色文本按请求构造规则裁剪，空白视为未设置。
-    pub fn from_plan(role_prompt: &str, profile: &str, plan: &ContextPlan) -> Option<Self> {
-        let (current_input, history) = plan.selected.split_last()?;
+    /// 由同一次 Selection 与当时角色设定生成；只保存实际选入文本与状态，不保留未选入正文。
+    pub fn from_selection(role_prompt: &str, selection: &Selection) -> Option<Self> {
+        let (current_input, recent) = selection.selected.split_last()?;
         let role_prompt = role_prompt.trim();
-        let (profile, profile_excluded) = match plan.profile {
-            ProfileSelection::Included => (Some(profile.trim().to_string()), false),
-            ProfileSelection::ExcludedBudget => (None, true),
-            ProfileSelection::NotSet => (None, false),
-        };
+        let profile_excluded = selection.omitted.iter().any(|(source, reason)| {
+            matches!(source, Omitted::Profile) && *reason == Reason::Budget
+        });
         Some(Self {
             system: if role_prompt.is_empty() {
                 None
             } else {
                 Some(role_prompt.to_string())
             },
-            profile,
+            profile: selection.profile.clone(),
             profile_excluded,
-            history: history.to_vec(),
+            memory: selection.memory.clone(),
+            memory_status: selection.memory_status,
+            related_history: selection
+                .history
+                .iter()
+                .map(|(turn_number, quote)| RelatedHistory {
+                    turn_number: *turn_number,
+                    quote: quote.clone(),
+                })
+                .collect(),
+            history_status: selection.history_status,
+            recent: recent.to_vec(),
             current_input: current_input.clone(),
-            unselected: plan.unselected.clone(),
+            unselected: selection
+                .omitted
+                .iter()
+                .map(|(source, reason)| UnselectedItem {
+                    source: *source,
+                    reason: *reason,
+                })
+                .collect(),
+            budget: ContextBudget {
+                limit: MAX_CONTEXT_CHARS,
+                used: selection.used,
+                remaining: MAX_CONTEXT_CHARS.saturating_sub(selection.used),
+            },
+            over_budget: selection.over_budget(),
         })
     }
 }
@@ -281,6 +321,8 @@ pub struct RequestSummary {
     pub snippet: Option<String>,
     pub stage: SendStage,
     pub result: Option<RequestResult>,
+    /// 本次尝试存在预算未选入内容；仅由受理时记录的组成派生，不进入快照正文。
+    pub over_budget: bool,
 }
 
 impl RequestSummary {
@@ -296,6 +338,10 @@ impl RequestSummary {
                 .map(|content| content.current_input.content.clone()),
             stage: record.send_stage(),
             result: record.result,
+            over_budget: record
+                .content
+                .as_ref()
+                .is_some_and(|content| content.over_budget),
         }
     }
 }
@@ -535,7 +581,8 @@ impl Default for RequestLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::conversation::{Conversation, Role, UnselectedReason};
+    use crate::chat::context_selection::{Omitted, Reason, Selection, Status};
+    use crate::chat::conversation::{Conversation, Role};
 
     fn params(
         model: &str,
@@ -565,7 +612,11 @@ mod tests {
             system: Some("角色设定".to_string()),
             profile: None,
             profile_excluded: false,
-            history: vec![PlannedMessage {
+            memory: Vec::new(),
+            memory_status: Status::Empty,
+            related_history: Vec::new(),
+            history_status: Status::Empty,
+            recent: vec![PlannedMessage {
                 role: Role::User,
                 content: "u1".to_string(),
                 turn_number: 1,
@@ -575,11 +626,16 @@ mod tests {
                 content: "now".to_string(),
                 turn_number: 3,
             },
-            unselected: vec![UnselectedTurns {
-                first_turn: 2,
-                last_turn: 2,
-                reason: UnselectedReason::IncompleteReply,
+            unselected: vec![UnselectedItem {
+                source: Omitted::Recent { first: 2, last: 2 },
+                reason: Reason::IncompleteReply,
             }],
+            budget: ContextBudget {
+                limit: MAX_CONTEXT_CHARS,
+                used: 0,
+                remaining: MAX_CONTEXT_CHARS,
+            },
+            over_budget: false,
         }
     }
 
@@ -723,86 +779,265 @@ mod tests {
         assert_eq!(conversation.begin_new_turn("failed"), Ok(2));
         conversation.fail_turn(2, ErrorCode::Timeout).unwrap();
         assert_eq!(conversation.begin_new_turn("now"), Ok(3));
-        let plan = conversation.context_plan().unwrap();
-        let content = RequestContent::from_plan("  角色设定  ", "", &plan).unwrap();
+        let selection = crate::chat::context_selection::select(&conversation, "", None, &[])
+            .expect("selection");
+        let content = RequestContent::from_selection("  角色设定  ", &selection).unwrap();
         assert_eq!(content.system.as_deref(), Some("角色设定"));
         assert_eq!(content.profile, None);
         assert!(!content.profile_excluded);
-        assert_eq!(content.history.len(), 2);
-        assert_eq!(content.history[0].content, "u1");
-        assert_eq!(content.history[0].turn_number, 1);
-        assert_eq!(content.history[1].role, Role::Assistant);
-        assert_eq!(content.history[1].turn_number, 1);
+        assert_eq!(content.memory_status, Status::MemoryUnavailable);
+        assert_eq!(content.history_status, Status::MemoryUnavailable);
+        assert_eq!(content.recent.len(), 2);
+        assert_eq!(content.recent[0].content, "u1");
+        assert_eq!(content.recent[0].turn_number, 1);
+        assert_eq!(content.recent[1].role, Role::Assistant);
+        assert_eq!(content.recent[1].turn_number, 1);
         assert_eq!(content.current_input.content, "now");
         assert_eq!(content.current_input.turn_number, 3);
         assert_eq!(
             content.unselected,
-            vec![UnselectedTurns {
-                first_turn: 2,
-                last_turn: 2,
-                reason: UnselectedReason::IncompleteReply,
+            vec![UnselectedItem {
+                source: Omitted::Recent { first: 2, last: 2 },
+                reason: Reason::IncompleteReply,
             }]
         );
+        assert_eq!(content.budget.limit, MAX_CONTEXT_CHARS);
+        assert_eq!(content.budget.used, selection.used);
+        assert_eq!(
+            content.budget.remaining,
+            MAX_CONTEXT_CHARS.saturating_sub(selection.used)
+        );
+        assert!(!content.over_budget);
 
-        let no_role = RequestContent::from_plan("  \n ", "", &plan).unwrap();
+        let no_role = RequestContent::from_selection("  \n ", &selection).unwrap();
         assert_eq!(no_role.system, None);
         assert_eq!(no_role.profile, None);
         assert!(!no_role.profile_excluded);
-        assert_eq!(no_role.history, content.history);
+        assert_eq!(no_role.recent, content.recent);
         assert_eq!(no_role.current_input, content.current_input);
         assert_eq!(no_role.unselected, content.unselected);
     }
 
     #[test]
     fn request_content_profile_included_excluded_and_not_set_sources() {
-        let mut conversation = Conversation::new();
-        assert_eq!(conversation.begin_new_turn(&"u".repeat(5)), Ok(1));
-        conversation.complete_turn(1, "a".repeat(5)).unwrap();
-        assert_eq!(conversation.begin_new_turn(&"u".repeat(2000)), Ok(2));
-        conversation.complete_turn(2, "a".repeat(3990)).unwrap();
-        assert_eq!(conversation.begin_new_turn("now"), Ok(3));
-
-        let profile = "p".repeat(7);
-        let plan = conversation.context_plan_with_profile(&profile).unwrap();
-        let content = RequestContent::from_plan("  角色  ", &profile, &plan).unwrap();
+        let selected = vec![
+            PlannedMessage {
+                role: Role::User,
+                content: "u1".to_string(),
+                turn_number: 1,
+            },
+            PlannedMessage {
+                role: Role::Assistant,
+                content: "a1".to_string(),
+                turn_number: 1,
+            },
+            PlannedMessage {
+                role: Role::User,
+                content: "now".to_string(),
+                turn_number: 2,
+            },
+        ];
+        let base = Selection {
+            profile: None,
+            memory: Vec::new(),
+            memory_status: Status::Empty,
+            history: Vec::new(),
+            history_status: Status::Empty,
+            selected: selected.clone(),
+            used: 10,
+            omitted: Vec::new(),
+        };
+        let profile = "档案原文".to_string();
+        let included = Selection {
+            profile: Some(profile.clone()),
+            used: 30,
+            ..base.clone()
+        };
+        let content = RequestContent::from_selection("  角色  ", &included).unwrap();
         assert_eq!(content.system.as_deref(), Some("角色"));
         assert_eq!(content.profile.as_deref(), Some(profile.as_str()));
         assert!(!content.profile_excluded);
-        assert_eq!(content.history.len(), 2);
+        assert_eq!(content.recent.len(), 2);
         assert_eq!(content.current_input.content, "now");
-        assert_eq!(
-            content.unselected,
-            vec![UnselectedTurns {
-                first_turn: 1,
-                last_turn: 1,
-                reason: UnselectedReason::BudgetStop,
-            }]
-        );
+        assert_eq!(content.budget.used, 30);
+        assert_eq!(content.budget.remaining, MAX_CONTEXT_CHARS - 30);
+        assert!(content.unselected.is_empty());
+        assert!(!content.over_budget);
 
-        let excluded_profile = "p".repeat(8);
-        let plan = conversation
-            .context_plan_with_profile(&excluded_profile)
-            .unwrap();
-        let content = RequestContent::from_plan("角色", &excluded_profile, &plan).unwrap();
+        let excluded = Selection {
+            omitted: vec![(Omitted::Profile, Reason::Budget)],
+            ..base.clone()
+        };
+        let content = RequestContent::from_selection("角色", &excluded).unwrap();
         assert_eq!(content.profile, None);
         assert!(content.profile_excluded);
-        assert!(!format!("{content:?}").contains(&excluded_profile));
-        assert_eq!(content.history.len(), 2);
+        assert!(content.over_budget);
+        assert!(!format!("{content:?}").contains("档案原文"));
+        assert_eq!(content.recent.len(), 2);
 
-        let empty_plan = conversation.context_plan().unwrap();
-        let content = RequestContent::from_plan("角色", "", &empty_plan).unwrap();
+        let content = RequestContent::from_selection("角色", &base).unwrap();
         assert_eq!(content.profile, None);
         assert!(!content.profile_excluded);
         assert_eq!(content.system.as_deref(), Some("角色"));
+        assert!(!content.over_budget);
 
-        let trimmed_plan = conversation
-            .context_plan_with_profile(&format!("  {profile}  "))
-            .unwrap();
-        let content =
-            RequestContent::from_plan("  \n", &format!("  {profile}  "), &trimmed_plan).unwrap();
+        let trimmed = Selection {
+            profile: Some(profile.clone()),
+            ..base
+        };
+        let content = RequestContent::from_selection("  \n", &trimmed).unwrap();
         assert_eq!(content.system, None);
         assert_eq!(content.profile.as_deref(), Some(profile.as_str()));
         assert!(!content.profile_excluded);
+    }
+
+    #[test]
+    fn request_content_from_selection_maps_six_sources_statuses_and_budget() {
+        let selection = Selection {
+            profile: Some("共享档案".to_string()),
+            memory: vec!["记忆块一".to_string(), "记忆块二".to_string()],
+            memory_status: Status::Included,
+            history: vec![
+                (2, "第 2 轮旧原文".to_string()),
+                (4, "第 4 轮旧原文".to_string()),
+            ],
+            history_status: Status::Included,
+            selected: vec![
+                PlannedMessage {
+                    role: Role::User,
+                    content: "u4".to_string(),
+                    turn_number: 4,
+                },
+                PlannedMessage {
+                    role: Role::Assistant,
+                    content: "a4".to_string(),
+                    turn_number: 4,
+                },
+                PlannedMessage {
+                    role: Role::User,
+                    content: "now".to_string(),
+                    turn_number: 5,
+                },
+            ],
+            used: 2500,
+            omitted: vec![
+                (Omitted::Memory { count: 2 }, Reason::Budget),
+                (Omitted::History { turn: 3 }, Reason::Corrected),
+                (
+                    Omitted::Recent { first: 1, last: 2 },
+                    Reason::IncompleteReply,
+                ),
+            ],
+        };
+        let content = RequestContent::from_selection("角色设定", &selection).unwrap();
+        assert_eq!(content.system.as_deref(), Some("角色设定"));
+        assert_eq!(content.profile.as_deref(), Some("共享档案"));
+        assert!(!content.profile_excluded);
+        assert_eq!(content.memory, vec!["记忆块一", "记忆块二"]);
+        assert_eq!(content.memory_status, Status::Included);
+        assert_eq!(
+            content.related_history,
+            vec![
+                RelatedHistory {
+                    turn_number: 2,
+                    quote: "第 2 轮旧原文".to_string(),
+                },
+                RelatedHistory {
+                    turn_number: 4,
+                    quote: "第 4 轮旧原文".to_string(),
+                }
+            ]
+        );
+        assert_eq!(content.history_status, Status::Included);
+        assert_eq!(content.recent.len(), 2);
+        assert_eq!(content.current_input.content, "now");
+        assert_eq!(
+            content.unselected,
+            vec![
+                UnselectedItem {
+                    source: Omitted::Memory { count: 2 },
+                    reason: Reason::Budget,
+                },
+                UnselectedItem {
+                    source: Omitted::History { turn: 3 },
+                    reason: Reason::Corrected,
+                },
+                UnselectedItem {
+                    source: Omitted::Recent { first: 1, last: 2 },
+                    reason: Reason::IncompleteReply,
+                }
+            ]
+        );
+        assert_eq!(
+            content.budget,
+            ContextBudget {
+                limit: MAX_CONTEXT_CHARS,
+                used: 2500,
+                remaining: MAX_CONTEXT_CHARS - 2500,
+            }
+        );
+        assert!(content.over_budget);
+        assert_eq!(
+            crate::chat::recent::memory_source_status(&content),
+            "已选入 2 条"
+        );
+        assert_eq!(
+            crate::chat::recent::history_source_status(&content),
+            "第 2 轮、第 4 轮"
+        );
+        assert_eq!(
+            crate::chat::recent::recent_source_status(&content),
+            "第 4 轮"
+        );
+        assert_eq!(
+            crate::chat::recent::budget_summary(&content),
+            "上限 6000 字 · 已用 2500 字 · 剩余 3500 字 · 角色设定另计"
+        );
+        assert!(crate::chat::recent::has_budget_omission(&content));
+    }
+
+    #[test]
+    fn request_content_over_budget_only_for_budget_reasons_and_summary_flag() {
+        let mut content = sample_content();
+        content.unselected = vec![
+            UnselectedItem {
+                source: Omitted::History { turn: 1 },
+                reason: Reason::Corrected,
+            },
+            UnselectedItem {
+                source: Omitted::Memory { count: 1 },
+                reason: Reason::Removed,
+            },
+        ];
+        content.over_budget = false;
+        assert!(!crate::chat::recent::has_budget_omission(&content));
+        content.unselected.push(UnselectedItem {
+            source: Omitted::Recent { first: 1, last: 1 },
+            reason: Reason::BudgetStop,
+        });
+        content.over_budget = true;
+        assert!(crate::chat::recent::has_budget_omission(&content));
+
+        let mut log = RequestLog::new();
+        let first = accept(&mut log, 1);
+        assert!(log.attach_content(first, sample_content()));
+        let second = accept(&mut log, 2);
+        let mut over = sample_content();
+        over.over_budget = true;
+        over.unselected = vec![UnselectedItem {
+            source: Omitted::Profile,
+            reason: Reason::Budget,
+        }];
+        assert!(log.attach_content(second, over));
+        let list = log.list(TimelineId::DEFAULT);
+        assert_eq!(list.entries.len(), 2);
+        assert_eq!(list.entries[0].id, second);
+        assert!(list.entries[0].over_budget);
+        assert_eq!(list.entries[1].id, first);
+        assert!(!list.entries[1].over_budget);
+        // 列表摘要不携带正文/未选入文本。
+        assert!(!format!("{list:?}").contains("共享档案"));
+        assert!(!format!("{list:?}").contains("角色设定"));
     }
 
     #[test]

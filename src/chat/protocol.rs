@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::conversation::{ContextMessage, ErrorCode};
+use super::conversation::{ContextMessage, ErrorCode, PlannedMessage, Role};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 pub const DEFAULT_MODEL: &str = "deepseek-flash";
@@ -1001,8 +1001,7 @@ pub fn prepare_request_config(
     })
 }
 
-/// 构造 chat completions 请求体：model、messages（首位按需 system）、stream；
-/// 目标配置且非默认档位时追加顶层 reasoning_effort；空/全空白角色完全省略。
+/// 只带档案的既有入口。档案按保存规则裁剪，空档案不产生消息。
 pub fn build_request_body(
     base_url: &str,
     model: &str,
@@ -1011,6 +1010,49 @@ pub fn build_request_body(
     reasoning_effort: Option<ReasoningEffort>,
     role_prompt: &str,
     profile: Option<&str>,
+) -> Result<String, ErrorCode> {
+    encode_request(
+        base_url,
+        model,
+        context.iter().map(|m| (m.role, m.content.as_str())),
+        stream,
+        reasoning_effort,
+        role_prompt,
+        profile.into_iter().map(str::trim),
+    )
+}
+
+/// #32 直接接收同一次选取的 selected 和 references()。参考块依次为档案、
+/// 记忆、相关历史；保留块内原文（包括结尾空白），不序列化轮次号或选取元数据。
+pub fn build_request_body_with_references(
+    base_url: &str,
+    model: &str,
+    selected: &[PlannedMessage],
+    stream: bool,
+    reasoning_effort: Option<ReasoningEffort>,
+    role_prompt: &str,
+    references: impl IntoIterator<Item = String>,
+) -> Result<String, ErrorCode> {
+    let blocks: Vec<_> = references.into_iter().collect();
+    encode_request(
+        base_url,
+        model,
+        selected.iter().map(|m| (m.role, m.content.as_str())),
+        stream,
+        reasoning_effort,
+        role_prompt,
+        blocks.iter().map(String::as_str),
+    )
+}
+
+fn encode_request<'a>(
+    base_url: &str,
+    model: &str,
+    context: impl Iterator<Item = (Role, &'a str)>,
+    stream: bool,
+    reasoning_effort: Option<ReasoningEffort>,
+    role_prompt: &'a str,
+    references: impl Iterator<Item = &'a str>,
 ) -> Result<String, ErrorCode> {
     #[derive(Serialize)]
     struct Body<'a> {
@@ -1030,27 +1072,18 @@ pub fn build_request_body(
     } else {
         None
     };
-    let role_prompt = role_prompt.trim();
-    let profile = profile.map(str::trim).filter(|text| !text.is_empty());
-    let mut messages = Vec::with_capacity(
-        context.len() + usize::from(!role_prompt.is_empty()) + usize::from(profile.is_some()),
-    );
-    if !role_prompt.is_empty() {
-        messages.push(BodyMessage {
+    let messages = std::iter::once(role_prompt.trim())
+        .chain(references)
+        .filter(|text| !text.trim().is_empty())
+        .map(|content| BodyMessage {
             role: "system",
-            content: role_prompt,
-        });
-    }
-    if let Some(profile) = profile {
-        messages.push(BodyMessage {
-            role: "system",
-            content: profile,
-        });
-    }
-    messages.extend(context.iter().map(|message| BodyMessage {
-        role: message.role.as_str(),
-        content: &message.content,
-    }));
+            content,
+        })
+        .chain(context.map(|(role, content)| BodyMessage {
+            role: role.as_str(),
+            content,
+        }))
+        .collect();
     let body = Body {
         model,
         messages,
@@ -1577,6 +1610,111 @@ fn is_dot_segment(segment: &str) -> bool {
 mod tests {
     use super::*;
     use crate::chat::conversation::Role;
+
+    fn planned(role: Role, content: &str, turn_number: u64) -> PlannedMessage {
+        PlannedMessage {
+            role,
+            content: content.to_owned(),
+            turn_number,
+        }
+    }
+
+    #[test]
+    fn references_preserve_wire_order_text_and_only_standard_fields() {
+        let profile = "共享档案\n第二行";
+        let memory = "标题：茶\n迁移归属：甲 → 乙 更正并转交\n正文：\"茶\"\\🍵\t ";
+        let history = "【相关历史】\n第 2 轮\n你（user）：旧问题\n助手（assistant）：旧回答\r\n";
+        let recent = [
+            planned(Role::User, "近期", 123456),
+            planned(Role::Assistant, "回复\u{0}", 123456),
+            planned(Role::User, "  本次输入\n", 123457),
+        ];
+        for stream in [true, false] {
+            let body = build_request_body_with_references(
+                DEFAULT_BASE_URL,
+                DEFAULT_MODEL,
+                &recent,
+                stream,
+                Some(ReasoningEffort::High),
+                "  角色设定  ",
+                [profile, memory, history].map(str::to_owned),
+            )
+            .unwrap();
+            let actual: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                actual,
+                serde_json::json!({
+                    "model": DEFAULT_MODEL, "stream": stream, "reasoning_effort": "high",
+                    "messages": [
+                        {"role": "system", "content": "角色设定"},
+                        {"role": "system", "content": profile},
+                        {"role": "system", "content": memory},
+                        {"role": "system", "content": history},
+                        {"role": "user", "content": "近期"},
+                        {"role": "assistant", "content": "回复\u{0}"},
+                        {"role": "user", "content": "  本次输入\n"}
+                    ]
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn references_are_independent_of_role_and_empty_sources() {
+        let current = [planned(Role::User, "问", 1)];
+        for blocks in [vec![], vec!["".into(), "\n \t".into()], vec!["记忆".into()]] {
+            let has_memory = blocks.len() == 1;
+            let body = build_request_body_with_references(
+                "https://custom.example",
+                DEFAULT_MODEL,
+                &current,
+                true,
+                Some(ReasoningEffort::Max),
+                " \n",
+                blocks,
+            )
+            .unwrap();
+            let actual: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert!(actual.get("reasoning_effort").is_none());
+            let mut expected = vec![];
+            if has_memory {
+                expected.push(serde_json::json!({"role":"system","content":"记忆"}));
+            }
+            expected.push(serde_json::json!({"role":"user","content":"问"}));
+            assert_eq!(actual["messages"].as_array().unwrap(), &expected);
+        }
+    }
+
+    #[test]
+    fn many_short_turns_can_hit_byte_limit_even_with_scalar_budget_left() {
+        // 短轮次的 JSON 结构开销与控制字符转义也必须计入最终字节数。
+        let mut messages = Vec::new();
+        for n in 1..=900 {
+            messages.push(planned(Role::User, "a", n));
+            messages.push(planned(Role::Assistant, "b", n));
+        }
+        messages.push(planned(Role::User, "c", 901));
+        let build = |selected: &[PlannedMessage]| {
+            build_request_body_with_references(
+                DEFAULT_BASE_URL,
+                DEFAULT_MODEL,
+                selected,
+                false,
+                None,
+                "角色",
+                ["档案".into(), "记忆🍵".into(), "【相关历史】".into()],
+            )
+        };
+        let gap = MAX_REQUEST_BODY_BYTES - build(&messages).unwrap().len();
+        let current = &mut messages.last_mut().unwrap().content;
+        current.push_str(&"\0".repeat(gap / 6));
+        current.push_str(&"x".repeat(gap % 6));
+        assert!(current.chars().count() < super::super::conversation::MAX_USER_TEXT_CHARS);
+        let exact = build(&messages).unwrap();
+        assert_eq!(exact.len(), MAX_REQUEST_BODY_BYTES);
+        messages.last_mut().unwrap().content.push('x');
+        assert_eq!(build(&messages), Err(ErrorCode::TooLarge));
+    }
 
     #[test]
     fn base_url_normalization_vectors() {
