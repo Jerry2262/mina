@@ -8,6 +8,13 @@
   gap: 20px;
 }
 
+.memory-main {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  width: 100%;
+}
+
 .memory-boundary {
   display: flex;
   flex-direction: column;

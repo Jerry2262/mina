@@ -3443,17 +3443,17 @@ impl ChatController {
 
     /// 原生阶段证据只更新记录，不改变对话状态；未知或失效请求忽略。
     pub fn on_request_stage(&mut self, request_id: RequestId, stage: &str) -> bool {
-        if self
-            .active_organize
-            .as_ref()
-            .is_some_and(|active| active.request_id == request_id)
-        {
-            return match stage {
-                "pre_write" => self.memory_extractions.mark_pre_write_rejected(request_id),
-                "written" => self.memory_extractions.mark_written(request_id),
-                "response" => self.memory_extractions.mark_response(request_id),
-                _ => false,
-            };
+        // 请求标识全局唯一；终态后 active_organize 已清空，仍须把迟到证据补到
+        // 尚未淘汰/失效的整理记录（#26 最强证据归并）。命中整理记录即返回；
+        // 否则按既有对话尝试记录处理。
+        let memory_changed = match stage {
+            "pre_write" => self.memory_extractions.mark_pre_write_rejected(request_id),
+            "written" => self.memory_extractions.mark_written(request_id),
+            "response" => self.memory_extractions.mark_response(request_id),
+            _ => false,
+        };
+        if memory_changed {
+            return true;
         }
         match stage {
             "pre_write" => self.requests.mark_pre_write_rejected(request_id),
@@ -10402,5 +10402,123 @@ mod tests {
         assert_eq!(snapshot.request_revision, request_revision);
         assert_eq!(snapshot.memory_revision, 0);
         assert_eq!(snapshot.memory_availability, MemoryAvailability::Ready);
+    }
+
+    #[test]
+    fn memory_late_stage_evidence_after_terminal_and_after_clear() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut harness, "hi", "hello");
+        let (_token, _preview, request_id) = begin_organize(&mut harness);
+        harness
+            .controller
+            .on_request_result(RequestId::new(request_id), &error_result("network"));
+        let revision = harness.controller.snapshot().memory_extraction_revision;
+        assert!(harness
+            .controller
+            .on_request_stage(RequestId::new(request_id), "written"));
+        assert_eq!(
+            harness.controller.snapshot().memory_extraction_revision,
+            revision + 1
+        );
+        let record = harness
+            .controller
+            .request_memory_extraction_detail(request_id, harness.controller.request_scope_token())
+            .record
+            .unwrap();
+        assert_eq!(record.stage, SendStage::Written);
+        assert!(record.written);
+        assert_eq!(
+            record.result,
+            Some(MemoryExtractionResult::Failed(ErrorCode::Network))
+        );
+        let revision = harness.controller.snapshot().memory_extraction_revision;
+        assert!(harness
+            .controller
+            .on_request_stage(RequestId::new(request_id), "response"));
+        assert_eq!(
+            harness.controller.snapshot().memory_extraction_revision,
+            revision + 1
+        );
+        let record = harness
+            .controller
+            .request_memory_extraction_detail(request_id, harness.controller.request_scope_token())
+            .record
+            .unwrap();
+        assert_eq!(record.stage, SendStage::ResponseReceived);
+        assert!(record.written);
+        assert!(record.response_received);
+        let revision = harness.controller.snapshot().memory_extraction_revision;
+        assert!(!harness
+            .controller
+            .on_request_stage(RequestId::new(request_id), "response"));
+        assert_eq!(
+            harness.controller.snapshot().memory_extraction_revision,
+            revision
+        );
+
+        let mut expired = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut expired, "hi", "hello");
+        let (_token, _preview, request_id) = begin_organize(&mut expired);
+        assert!(expired
+            .controller
+            .expire_request(RequestId::new(request_id)));
+        let record = expired
+            .controller
+            .request_memory_extraction_detail(request_id, expired.controller.request_scope_token())
+            .record
+            .unwrap();
+        assert_eq!(record.stage, SendStage::Unknown);
+        assert_eq!(
+            record.result,
+            Some(MemoryExtractionResult::Failed(ErrorCode::Timeout))
+        );
+        assert!(expired
+            .controller
+            .on_request_stage(RequestId::new(request_id), "written"));
+        let record = expired
+            .controller
+            .request_memory_extraction_detail(request_id, expired.controller.request_scope_token())
+            .record
+            .unwrap();
+        assert_eq!(record.stage, SendStage::Written);
+        assert_eq!(
+            record.result,
+            Some(MemoryExtractionResult::Failed(ErrorCode::Timeout))
+        );
+
+        let mut cleared = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut cleared, "hi", "hello");
+        let (_token, _preview, request_id) = begin_organize(&mut cleared);
+        let snapshot = cleared.controller.snapshot();
+        assert_eq!(
+            cleared
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Start,
+                    ClearScopeKind::Current,
+                    snapshot.clear_generation
+                )
+                .result,
+            ClearResult::Cleared
+        );
+        let revision = cleared.controller.snapshot().memory_extraction_revision;
+        assert!(!cleared
+            .controller
+            .on_request_stage(RequestId::new(request_id), "written"));
+        assert!(!cleared
+            .controller
+            .on_request_stage(RequestId::new(request_id), "response"));
+        assert!(!cleared
+            .controller
+            .on_request_stage(RequestId::new(request_id), "pre_write"));
+        assert_eq!(
+            cleared.controller.snapshot().memory_extraction_revision,
+            revision
+        );
+        assert!(cleared
+            .controller
+            .request_memory_extraction_detail(request_id, cleared.controller.request_scope_token(),)
+            .record
+            .is_none());
     }
 }

@@ -44,6 +44,7 @@ struct ViewKey {
     organizing_role_id: Option<u64>,
     memory_extraction_revision: u64,
     proposal_pending: bool,
+    memory_availability: MemoryAvailability,
 }
 
 fn snapshot_token(snapshot: &ChatSnapshot) -> MemoryScopeToken {
@@ -270,7 +271,6 @@ fn start_preview(
     token: MemoryScopeToken,
     mut preview: Signal<Option<MemoryOrganizePreview>>,
     mut preview_loading: Signal<bool>,
-    mut preview_error: Signal<Option<&'static str>>,
     mut page_error: Signal<Option<&'static str>>,
     mut step: Signal<PageStep>,
     mut show_request_body: Signal<bool>,
@@ -280,7 +280,6 @@ fn start_preview(
         return;
     }
     preview_loading.set(true);
-    preview_error.set(None);
     page_error.set(None);
     let rx = request_memory_organize_preview(token);
     spawn(async move {
@@ -294,7 +293,6 @@ fn start_preview(
                 preview.set(Some(value));
                 step.set(PageStep::Confirm);
                 show_request_body.set(false);
-                preview_error.set(None);
                 return;
             }
             MemoryOrganizePreviewOutcome::NoTurns => PreviewResult::NoTurns,
@@ -351,9 +349,11 @@ fn start_recheck(
                 ..
             } => {
                 refresh.set(refresh() + 1);
-                needs_recheck.set(false);
+                let still_unverified = memory_availability != MemoryAvailability::Ready;
+                needs_recheck.set(still_unverified);
                 match resolution {
                     Some(MemoryResolution::Saved) => {
+                        needs_recheck.set(false);
                         step.set(PageStep::Main);
                         correct_target.set(None);
                         proposal.set(None);
@@ -378,12 +378,16 @@ fn start_recheck(
                         );
                     }
                     None => {
-                        if memory_availability == MemoryAvailability::Ready {
-                            correction_error.set(None);
-                            proposal_error.set(None);
-                            page_error.set(None);
+                        if still_unverified {
+                            // 仍未核实/不可用：保留面板与输入，提示并保留重新检查入口。
+                            proposal_context_error(
+                                step,
+                                correction_error,
+                                proposal_error,
+                                page_error,
+                                memory_ui::PENDING_VERIFICATION_TEXT,
+                            );
                         } else {
-                            // 仍未核实/不可用：视图刷新后显示对应状态与重新检查入口。
                             correction_error.set(None);
                             proposal_error.set(None);
                             page_error.set(None);
@@ -392,7 +396,13 @@ fn start_recheck(
                 }
             }
             MemoryRecheckOutcome::Stale => {
-                page_error.set(Some(memory_ui::MEMORY_STALE_TEXT));
+                proposal_context_error(
+                    step,
+                    correction_error,
+                    proposal_error,
+                    page_error,
+                    memory_ui::MEMORY_STALE_TEXT,
+                );
                 refresh.set(refresh() + 1);
             }
             MemoryRecheckOutcome::ClearInProgress => {
@@ -424,7 +434,6 @@ fn run_back(
     mut correct_target: Signal<Option<MemoryEntryView>>,
     mut correction_error: Signal<Option<&'static str>>,
     mut preview: Signal<Option<MemoryOrganizePreview>>,
-    mut preview_error: Signal<Option<&'static str>>,
     mut proposal_error: Signal<Option<&'static str>>,
     mut page_error: Signal<Option<&'static str>>,
     mut needs_recheck: Signal<bool>,
@@ -454,7 +463,6 @@ fn run_back(
             correct_target.set(None);
             correction_error.set(None);
             preview.set(None);
-            preview_error.set(None);
             proposal_error.set(None);
             page_error.set(None);
             needs_recheck.set(false);
@@ -593,7 +601,6 @@ pub fn MemoryPage(
     let mut correcting = use_signal(|| false);
     let mut preview = use_signal(|| Option::<MemoryOrganizePreview>::None);
     let preview_loading = use_signal(|| false);
-    let mut preview_error = use_signal(|| Option::<&'static str>::None);
     let mut show_request_body = use_signal(|| false);
     let mut starting = use_signal(|| false);
     let mut after_organize = use_signal(|| false);
@@ -637,11 +644,20 @@ pub fn MemoryPage(
             organizing_role_id: snap.organizing_role_id,
             memory_extraction_revision: snap.memory_extraction_revision,
             proposal_pending: snap.memory_proposal_pending,
+            memory_availability: snap.memory_availability,
         };
         if last_view_key() == Some(key) {
             return;
         }
         let identity_changed = last_identity() != Some(identity);
+        let availability = match snap.memory_availability {
+            MemoryAvailability::Ready => memory_ui::Availability::Ready,
+            MemoryAvailability::Unavailable => memory_ui::Availability::Unavailable,
+            MemoryAvailability::Unverified => memory_ui::Availability::Unverified,
+        };
+        // 身份变化时重置页面；记忆不可用/未核实时只清空旧视图正文，
+        // 保留正在纠正/提案面板里的输入与重新检查入口（核实前不关闭页面）。
+        let stale_view = memory_ui::should_clear_stale_view(availability);
         last_identity.set(Some(identity));
         last_view_key.set(Some(key));
         if identity_changed {
@@ -659,7 +675,6 @@ pub fn MemoryPage(
             page_error.set(None);
             correction_error.set(None);
             proposal_error.set(None);
-            preview_error.set(None);
             announcement.set(None);
             needs_recheck.set(false);
             corrected_open.set(false);
@@ -669,6 +684,8 @@ pub fn MemoryPage(
             pending_focus_after_view.set(None);
             suppress_title_focus.set(false);
             confirm_trigger.set(None);
+        } else if stale_view {
+            view.set(None);
         }
         let epoch = memory_ui::next_page_epoch(view_epoch());
         view_epoch.set(epoch);
@@ -865,7 +882,6 @@ pub fn MemoryPage(
             correct_target,
             correction_error,
             preview,
-            preview_error,
             proposal_error,
             page_error,
             needs_recheck,
@@ -902,12 +918,19 @@ pub fn MemoryPage(
         .unwrap_or_else(|| "其他角色".to_string());
     let view_value = view();
     let step_value = step();
-    let organizing_any = snap.organizing_role_id.is_some();
-    let organizing_current = snap.organizing_role_id == Some(snap.selected_role_id)
-        || view_value.as_ref().is_some_and(|view| view.organizing);
-    let view_ready = view_value
-        .as_ref()
-        .is_some_and(|view| view.memory_availability == MemoryAvailability::Ready);
+    let organizing_view =
+        memory_ui::organizing_view(snap.organizing_role_id, snap.selected_role_id);
+    let organizing_any = organizing_view.is_organizing();
+    let organizing_current = organizing_view.is_current_role();
+    let snapshot_state = match snap.memory_availability {
+        MemoryAvailability::Ready => None,
+        MemoryAvailability::Unavailable => Some(memory_ui::ViewState::Unavailable),
+        MemoryAvailability::Unverified => Some(memory_ui::ViewState::Unverified),
+    };
+    let view_ready = snapshot_state.is_none()
+        && view_value
+            .as_ref()
+            .is_some_and(|view| view.memory_availability == MemoryAvailability::Ready);
     let proposal_pending = view_value
         .as_ref()
         .is_some_and(|view| view.proposal_pending)
@@ -919,12 +942,16 @@ pub fn MemoryPage(
     let saving_value =
         correcting_value || proposal_saving_value || starting_value || rechecking_value;
     let locked_back = saving_value;
-    let read_only = organizing_any;
+    let needs_recheck_value = needs_recheck();
+    let read_only =
+        memory_ui::submission_locked(needs_recheck_value, view_ready, false, organizing_any);
     let correction_allowed = view_ready && !read_only && !proposal_pending && !saving_value;
     let correction_lock_reason = if !view_ready {
         None
-    } else if read_only {
+    } else if organizing_any {
         Some("正在整理记忆，暂时不能更正或移除")
+    } else if needs_recheck_value {
+        Some("暂时无法确认记忆是否已保存，请先重新检查")
     } else if proposal_pending {
         Some("有整理结果待确认，请先保存或放弃")
     } else if saving_value {
@@ -947,21 +974,26 @@ pub fn MemoryPage(
         PageStep::Confirm => "整理记忆".to_string(),
         PageStep::Proposal => "整理结果".to_string(),
     };
-    let view_state = view_value.as_ref().map(|view| {
-        memory_ui::view_state(
-            match view.memory_availability {
-                MemoryAvailability::Ready => memory_ui::Availability::Ready,
-                MemoryAvailability::Unavailable => memory_ui::Availability::Unavailable,
-                MemoryAvailability::Unverified => memory_ui::Availability::Unverified,
-            },
-            !view.core.is_empty() || !view.topics.is_empty() || !view.corrected.is_empty(),
-        )
+    let view_state = snapshot_state.or_else(|| {
+        view_value.as_ref().map(|view| {
+            memory_ui::view_state(
+                match view.memory_availability {
+                    MemoryAvailability::Ready => memory_ui::Availability::Ready,
+                    MemoryAvailability::Unavailable => memory_ui::Availability::Unavailable,
+                    MemoryAvailability::Unverified => memory_ui::Availability::Unverified,
+                },
+                !view.core.is_empty() || !view.topics.is_empty() || !view.corrected.is_empty(),
+            )
+        })
     });
-    let view_error_value = view_error();
+    let view_error_value = if snapshot_state.is_some() {
+        None
+    } else {
+        view_error()
+    };
     let page_error_value = page_error();
     let announcement_value = announcement();
-    let needs_recheck_value = needs_recheck();
-    let recheck_token = active_token(view_value.as_ref(), &snap);
+    let recheck_token = snapshot_token(&snap);
     let click_window = window.clone();
     let save_blur_window = window.clone();
     let step_for_back = step;
@@ -1052,6 +1084,25 @@ pub fn MemoryPage(
     } else {
         String::new()
     };
+    // 视图修订号变化时强制重挂载记忆主页，保证保存后的待恢复焦点在新节点上触发。
+    let main_key = view_value
+        .as_ref()
+        .map(|view| {
+            memory_ui::view_remount_key(
+                view.token.role_id,
+                view.token.timeline_generation,
+                view.token.clear_generation,
+                view.token.memory_revision,
+            )
+        })
+        .unwrap_or_else(|| {
+            memory_ui::view_remount_key(
+                snap.selected_role_id,
+                snap.timeline_generation,
+                snap.clear_generation,
+                snap.memory_revision,
+            )
+        });
 
     let recheck_button = |token: MemoryScopeToken| -> Element {
         rsx! {
@@ -1103,7 +1154,6 @@ pub fn MemoryPage(
                             correct_target,
                             correction_error,
                             preview,
-                            preview_error,
                             proposal_error,
                             page_error,
                             needs_recheck,
@@ -1152,7 +1202,8 @@ pub fn MemoryPage(
                     }
                 }
                 if step_value == PageStep::Main {
-                    if view_loading() && view_value.is_none() {
+                    div { key: "{main_key}", class: "memory-main",
+                    if view_loading() && view_value.is_none() && snapshot_state.is_none() {
                         div { class: "memory-state", role: "status", aria_live: "polite",
                             p { class: "memory-state-text", "正在读取{role_name}的记忆…" }
                         }
@@ -1170,7 +1221,7 @@ pub fn MemoryPage(
                                 }
                             }
                         }
-                    } else if view_value.is_some() {
+                    } else if view_state.is_some() {
                         if view_state == Some(memory_ui::ViewState::Unavailable) {
                             div { class: "memory-state",
                                 p { class: "memory-state-title", "无法读取{role_name}的记忆，已保留原文件" }
@@ -1199,7 +1250,10 @@ pub fn MemoryPage(
                                 }
                             }
                             if let Some(view_value_ref) = view_value.as_ref() {
-                                if view_value_ref.proposal_pending && !organizing_current {
+                                if memory_ui::proposal_banner_visible(
+                                    view_value_ref.proposal_pending,
+                                    organizing_view,
+                                ) {
                                     button {
                                         class: "memory-proposal-banner",
                                         r#type: "button",
@@ -1248,7 +1302,6 @@ pub fn MemoryPage(
                                                             token,
                                                             preview,
                                                             preview_loading,
-                                                            preview_error,
                                                             page_error,
                                                             step,
                                                             show_request_body,
@@ -1289,12 +1342,12 @@ pub fn MemoryPage(
                                                     {
                                                         view_value_ref.core.iter().map(|entry| {
                                                             let target = entry.clone();
-                                                            let now = view_value_ref.now.clone();
                                                             entry_card(entry, correction_allowed, pending_focus, move || {
                                                                 correct_target.set(Some(target.clone()));
                                                                 correction_kind.set(CorrectionKind::Mistaken);
                                                                 correction_text.set(String::new());
-                                                                correction_end_time.set(now.clone());
+                                                                correction_end_time
+                                                                    .set(memory_ui::current_utc_timestamp());
                                                                 correction_time_unknown.set(false);
                                                                 correction_error.set(None);
                                                                 needs_recheck.set(false);
@@ -1372,12 +1425,12 @@ pub fn MemoryPage(
                                                                                     {
                                                                                         detail_entries_value.iter().map(|entry| {
                                                                                             let target = entry.clone();
-                                                                                            let now = view_value_ref.now.clone();
                                                                                             entry_card(entry, correction_allowed, pending_focus, move || {
                                                                                                 correct_target.set(Some(target.clone()));
                                                                                                 correction_kind.set(CorrectionKind::Mistaken);
                                                                                                 correction_text.set(String::new());
-                                                                                                correction_end_time.set(now.clone());
+                                                                                                correction_end_time
+                                                                                                    .set(memory_ui::current_utc_timestamp());
                                                                                                 correction_time_unknown.set(false);
                                                                                                 correction_error.set(None);
                                                                                                 needs_recheck.set(false);
@@ -1463,7 +1516,6 @@ pub fn MemoryPage(
                                             token,
                                             preview,
                                             preview_loading,
-                                            preview_error,
                                             page_error,
                                             step,
                                             show_request_body,
@@ -1478,6 +1530,7 @@ pub fn MemoryPage(
                                 p { class: "settings-hint memory-organize-note", "{memory_ui::ORGANIZE_NOTE_TEXT}" }
                             }
                         }
+                    }
                     }
                 } else if step_value == PageStep::Correct {
                     if correction_target_value.is_some() {
@@ -1821,7 +1874,7 @@ pub fn MemoryPage(
                             class: "memory-panel memory-proposal",
                             h2 { class: "memory-panel-title", "整理结果 · 待你确认" }
                             p { class: "memory-panel-hint", "{proposal_range}" }
-                            if read_only {
+                            if organizing_any {
                                 p { class: "memory-disabled-reason", "正在整理{organizer_name}的记忆；整理期间只能查看，不能保存或放弃提案。" }
                             }
                             div { class: "memory-select-row",
@@ -1875,16 +1928,15 @@ pub fn MemoryPage(
                                                         if proposal_saving() || read_only {
                                                             return;
                                                         }
-                                                        let mut next = selection();
-                                                        if event.checked() {
-                                                            if !next.contains(&index) {
-                                                                next.push(index);
-                                                                next.sort_unstable();
-                                                            }
-                                                        } else {
-                                                            next.retain(|item| *item != index);
+                                                        let current = selection();
+                                                        if event.checked() == current.contains(&index) {
+                                                            return;
                                                         }
-                                                        selection.set(next);
+                                                        selection.set(memory_ui::toggle_selected(
+                                                            &current,
+                                                            index,
+                                                            proposal_items_count,
+                                                        ));
                                                     },
                                                 }
                                                 span { class: "memory-proposal-content",

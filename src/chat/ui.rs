@@ -17,9 +17,7 @@ use super::memory_extract::{
     MemoryExtractionSummary,
 };
 use super::recent::{self, Selection};
-use super::requests::{
-    HandoverState, RequestList, RequestRecord, RequestResult, RequestScopeToken,
-};
+use super::requests::{RequestList, RequestRecord, RequestResult, RequestScopeToken};
 use super::store::UnavailableReason;
 
 mod settings;
@@ -1988,13 +1986,12 @@ fn memory_extraction_stage_line(
 fn memory_extraction_content_status(record: &MemoryExtractionRecordView) -> &'static str {
     if record.body.is_none() {
         "不可用"
-    } else if record.handover == HandoverState::Handed
-        && !record.pre_write_rejected
-        && record.stage != MemoryExtractionStage::NotSent
-    {
-        "已发送"
     } else {
-        "未发送"
+        memory_extract::content_status_text(
+            record.stage,
+            record.handover,
+            record.pre_write_rejected,
+        )
     }
 }
 

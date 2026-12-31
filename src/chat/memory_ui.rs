@@ -89,6 +89,91 @@ pub fn focus_after_confirm_closed(trigger: Option<FocusTarget>) -> FocusTarget {
     trigger.unwrap_or(FocusTarget::OrganizeButton)
 }
 
+/// 记忆主页的重挂载键：修订号（或角色/时间线/清除代次）变化时必须重建节点，
+/// 让保存成功后等待恢复焦点的条目/已纠正区重新触发挂载认领；同修订号不重挂载。
+pub fn view_remount_key(
+    role_id: u64,
+    timeline_generation: u64,
+    clear_generation: u64,
+    memory_revision: u64,
+) -> String {
+    format!("{role_id}-{timeline_generation}-{clear_generation}-{memory_revision}")
+}
+
+/// 当前角色视角下的整理状态：只有发起角色显示进度；其他角色只读并显示谁在整理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrganizingView {
+    None,
+    CurrentRole,
+    OtherRole,
+}
+
+impl OrganizingView {
+    pub fn is_organizing(self) -> bool {
+        self != OrganizingView::None
+    }
+
+    pub fn is_current_role(self) -> bool {
+        self == OrganizingView::CurrentRole
+    }
+}
+
+/// 以快照的整理发起角色与当前选中角色判定页面视角；
+/// 不能把 `MemoryView.organizing`（全局是否有整理）当作「当前角色在整理」。
+pub fn organizing_view(organizing_role_id: Option<u64>, selected_role_id: u64) -> OrganizingView {
+    match organizing_role_id {
+        None => OrganizingView::None,
+        Some(role_id) if role_id == selected_role_id => OrganizingView::CurrentRole,
+        Some(_) => OrganizingView::OtherRole,
+    }
+}
+
+/// 提案待确认横幅：发起角色整理中不显示；其他角色整理中或无整理时按角色自身提案显示。
+pub fn proposal_banner_visible(proposal_pending: bool, organizing: OrganizingView) -> bool {
+    proposal_pending && organizing != OrganizingView::CurrentRole
+}
+
+/// 当前 UTC 时间（ISO 8601 `YYYY-MM-DDTHH:MM:SSZ`），用于纠正「现在变了」的默认结束时刻。
+pub fn current_utc_timestamp() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    format_utc_timestamp(seconds)
+}
+
+/// Unix 秒格式化为 UTC ISO 8601；与控制器 `MemoryView.now` 的固定格式一致。
+pub fn format_utc_timestamp(unix_seconds: u64) -> String {
+    let days = (unix_seconds / 86_400) as i64;
+    let second_of_day = unix_seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        second_of_day / 3_600,
+        (second_of_day % 3_600) / 60,
+        second_of_day % 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = (z - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    } as u32;
+    let year = year + i64::from(month <= 2);
+    (year, month, day)
+}
+
 /// 保存中或「发送并整理」请求在途时忽略返回；其余按步骤回记忆页或回对话。
 /// 整理已受理（organizing）时允许返回：主页与进度页直接回对话，纠正面板/确认/提案
 /// 先回记忆页（提案保留在进程内）。
@@ -135,6 +220,22 @@ pub fn view_state(availability: Availability, has_entries: bool) -> ViewState {
         Availability::Ready if has_entries => ViewState::Ready,
         Availability::Ready => ViewState::Empty,
     }
+}
+
+/// 记忆不可用或未核实时必须立即丢弃旧视图正文；只在 Ready 时保留/展示内容。
+pub fn should_clear_stale_view(availability: Availability) -> bool {
+    availability != Availability::Ready
+}
+
+/// 结果不明（待重新检查）、记忆不可用/未核实、整理进行中或正在保存时，
+/// 禁止再次提交纠正/提案/整理；输入与提案保留，等待重新检查。
+pub fn submission_locked(
+    needs_recheck: bool,
+    memory_ready: bool,
+    saving: bool,
+    organizing: bool,
+) -> bool {
+    saving || organizing || needs_recheck || !memory_ready
 }
 
 /// 纠正表单的三项选择与文案（顺序固定：之前记错了、现在变了、不再记住）。
@@ -803,12 +904,56 @@ mod tests {
             focus_after_correction_saved(CorrectionKind::Changed, "m_2"),
             FocusTarget::EntryAction("m_2".to_string())
         );
+        // 保存成功后修订号变化会重建主页节点，使 onmounted 再次触发并认领焦点。
+        assert_eq!(view_remount_key(1, 2, 3, 4), "1-2-3-4");
+        assert_ne!(view_remount_key(1, 2, 3, 4), view_remount_key(1, 2, 3, 5));
+        assert_ne!(view_remount_key(1, 2, 3, 4), view_remount_key(2, 2, 3, 4));
         for kind in [CorrectionKind::Mistaken, CorrectionKind::Remove] {
             assert_eq!(
                 focus_after_correction_saved(kind, "m_2"),
                 FocusTarget::CorrectedSection
             );
         }
+    }
+
+    #[test]
+    fn organizing_view_distinguishes_current_and_other_roles() {
+        // 无整理：B 页无进度提示，B 的提案 banner 可见。
+        let none = organizing_view(None, 2);
+        assert_eq!(none, OrganizingView::None);
+        assert!(!none.is_organizing());
+        assert!(!none.is_current_role());
+        assert!(proposal_banner_visible(true, none));
+        assert!(!proposal_banner_visible(false, none));
+
+        // A 整理、查看 A：发起角色显示进度与只读，不显示「待确认」横幅。
+        let a_view = organizing_view(Some(1), 1);
+        assert_eq!(a_view, OrganizingView::CurrentRole);
+        assert!(a_view.is_organizing());
+        assert!(a_view.is_current_role());
+        assert!(!proposal_banner_visible(true, a_view));
+
+        // A 整理、查看 B：其他角色只读并显示谁在整理；B 自己的提案 banner 仍可见。
+        let b_view = organizing_view(Some(1), 2);
+        assert_eq!(b_view, OrganizingView::OtherRole);
+        assert!(b_view.is_organizing());
+        assert!(!b_view.is_current_role());
+        assert!(proposal_banner_visible(true, b_view));
+        assert!(!proposal_banner_visible(false, b_view));
+    }
+
+    #[test]
+    fn utc_timestamp_formatting_matches_iso_8601_utc() {
+        assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_timestamp(946_684_800), "2000-01-01T00:00:00Z");
+        assert_eq!(format_utc_timestamp(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(format_utc_timestamp(1_700_000_000), "2023-11-14T22:13:20Z");
+        let now = current_utc_timestamp();
+        assert_eq!(now.len(), 20);
+        assert!(now.ends_with('Z'));
+        assert_eq!(&now[4..5], "-");
+        assert_eq!(&now[7..8], "-");
+        assert_eq!(&now[10..11], "T");
     }
 
     #[test]
@@ -823,6 +968,36 @@ mod tests {
             view_state(Availability::Unverified, true),
             ViewState::Unverified
         );
+        assert!(!should_clear_stale_view(Availability::Ready));
+        assert!(should_clear_stale_view(Availability::Unavailable));
+        assert!(should_clear_stale_view(Availability::Unverified));
+    }
+
+    #[test]
+    fn pending_verification_requires_clear_and_recheck_not_old_content() {
+        // Unknown 后的 PendingVerification 只提示重新核实，不当作成功、不清输入。
+        let correction = correction_save_effect(CorrectionResult::PendingVerification);
+        assert!(correction.needs_recheck);
+        assert!(!correction.close_panel);
+        assert_eq!(correction.error, Some(PENDING_VERIFICATION_TEXT));
+        let proposal = proposal_save_effect(ProposalSaveResult::PendingVerification);
+        assert!(proposal.needs_recheck);
+        assert!(!proposal.close_proposal);
+        assert_eq!(proposal.error, Some(PENDING_VERIFICATION_TEXT));
+        // 进入 Unverified 后旧视图必须清除、页面状态不得是 Ready；重新检查成功才恢复。
+        assert!(should_clear_stale_view(Availability::Unverified));
+        assert_eq!(
+            view_state(Availability::Unverified, true),
+            ViewState::Unverified
+        );
+        assert!(!should_clear_stale_view(Availability::Ready));
+        assert_eq!(view_state(Availability::Ready, true), ViewState::Ready);
+        // 结果不明/未核实期间提交锁定，但重新检查入口仍可用。
+        assert!(submission_locked(true, true, false, false));
+        assert!(submission_locked(false, false, false, false));
+        assert!(submission_locked(false, true, false, true));
+        assert!(submission_locked(false, true, true, false));
+        assert!(!submission_locked(false, true, false, false));
     }
 
     #[test]

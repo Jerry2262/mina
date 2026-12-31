@@ -461,6 +461,36 @@ pub fn stage_text(
     }
 }
 
+/// 详情页“内容状态”文案：只在已写出/收到响应时称“已发送”。
+/// 未交接、只有交接或写前负确认/无法确认时按证据保守显示，不推断为已发送。
+pub fn content_status_text(
+    stage: MemoryExtractionStage,
+    handover: HandoverState,
+    pre_write_rejected: bool,
+) -> &'static str {
+    match stage {
+        MemoryExtractionStage::Written | MemoryExtractionStage::ResponseReceived => "已发送",
+        MemoryExtractionStage::NotSent => "未发出",
+        MemoryExtractionStage::Unknown => "是否发出无法确认",
+        MemoryExtractionStage::Sending => {
+            if pre_write_rejected {
+                "未发出"
+            } else if handover == HandoverState::Handed {
+                "已交接，未确认写出"
+            } else {
+                "发送中"
+            }
+        }
+        MemoryExtractionStage::Preparing => {
+            if pre_write_rejected {
+                "未发出"
+            } else {
+                "发送中"
+            }
+        }
+    }
+}
+
 pub fn result_text(result: Option<MemoryExtractionResult>) -> &'static str {
     match result {
         None => "等待",
@@ -670,5 +700,88 @@ mod tests {
             "第 2–5 轮，共 4 轮；另有 3 轮待下次整理"
         );
         assert_eq!(source_range_text(&source(2, 5, 4, 0)), "第 2–5 轮，共 4 轮");
+    }
+
+    #[test]
+    fn content_status_never_claims_sent_without_written_or_response_evidence() {
+        use crate::chat::requests::HandoverState;
+
+        let stages = [
+            MemoryExtractionStage::Preparing,
+            MemoryExtractionStage::Sending,
+            MemoryExtractionStage::NotSent,
+            MemoryExtractionStage::Written,
+            MemoryExtractionStage::ResponseReceived,
+            MemoryExtractionStage::Unknown,
+        ];
+        for stage in stages {
+            for handover in [HandoverState::NotHanded, HandoverState::Handed] {
+                for pre_write_rejected in [false, true] {
+                    let text = content_status_text(stage, handover, pre_write_rejected);
+                    let claims_sent = text == "已发送";
+                    assert_eq!(
+                        claims_sent,
+                        matches!(
+                            stage,
+                            MemoryExtractionStage::Written
+                                | MemoryExtractionStage::ResponseReceived
+                        ),
+                        "{stage:?}/{handover:?}/{pre_write_rejected}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            content_status_text(
+                MemoryExtractionStage::Preparing,
+                HandoverState::NotHanded,
+                false
+            ),
+            "发送中"
+        );
+        assert_eq!(
+            content_status_text(MemoryExtractionStage::Sending, HandoverState::Handed, false),
+            "已交接，未确认写出"
+        );
+        assert_eq!(
+            content_status_text(
+                MemoryExtractionStage::Sending,
+                HandoverState::NotHanded,
+                false
+            ),
+            "发送中"
+        );
+        assert_eq!(
+            content_status_text(MemoryExtractionStage::Unknown, HandoverState::Handed, false),
+            "是否发出无法确认"
+        );
+        assert_eq!(
+            content_status_text(
+                MemoryExtractionStage::NotSent,
+                HandoverState::NotHanded,
+                true
+            ),
+            "未发出"
+        );
+        assert_eq!(
+            content_status_text(
+                MemoryExtractionStage::Preparing,
+                HandoverState::NotHanded,
+                true
+            ),
+            "未发出"
+        );
+        assert_eq!(
+            content_status_text(MemoryExtractionStage::Written, HandoverState::Handed, false),
+            "已发送"
+        );
+        assert_eq!(
+            content_status_text(
+                MemoryExtractionStage::ResponseReceived,
+                HandoverState::Handed,
+                false
+            ),
+            "已发送"
+        );
     }
 }
