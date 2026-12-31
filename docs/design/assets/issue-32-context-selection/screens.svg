@@ -48,18 +48,19 @@
     <text x="16" y="440">近期对话</text><text x="344" y="440" class="label" text-anchor="end">第 4–5 轮</text><path d="M16 453H344" class="rule"/>
     <text x="16" y="478">本次输入（user）</text><text x="344" y="478" class="label" text-anchor="end">已选入</text><path d="M16 491H344" class="rule"/>
 
-    <text x="16" y="520" class="bold">未选入</text>
-    <rect x="252" y="503" width="92" height="24" rx="12" class="chip"/>
-    <text x="298" y="520" class="chip-text" text-anchor="middle">上下文已满</text>
+    <text x="16" y="516" class="bold" font-size="14">预算上限 6000 字</text>
+    <text x="16" y="536" class="meta">本次有内容因预算未带入 · 已用 4500 / 剩余 1500</text>
+    <text x="16" y="566" class="bold">未选入</text>
+    <rect x="236" y="549" width="108" height="24" rx="12" class="chip"/>
+    <text x="290" y="566" class="chip-text" text-anchor="middle">有内容未带入</text>
 
-    <text x="16" y="548">角色记忆 2 条</text><text x="344" y="548" class="label" text-anchor="end">预算不足</text>
-    <text x="16" y="572">相关历史 第 2 轮</text><text x="344" y="572" class="label" text-anchor="end">已更正</text>
-    <text x="16" y="596">近期对话 第 1–2 轮</text><text x="344" y="596" class="label" text-anchor="end">未再检查</text>
+    <text x="16" y="594">角色记忆 2 条</text><text x="344" y="594" class="label" text-anchor="end">预算不足</text>
+    <text x="16" y="618">相关历史 第 2 轮</text><text x="344" y="618" class="label" text-anchor="end">已更正</text>
+    <text x="16" y="642">近期对话 第 1–2 轮</text><text x="344" y="642" class="label" text-anchor="end">未再检查</text>
 
-    <path d="M16 612H344" class="rule"/>
-    <text x="16" y="636" class="bold">上下文预算 6000 字已用完</text>
-    <text x="16" y="658" class="meta">未带入项按来源汇总，不展示未选入正文</text>
-    <text x="16" y="684" class="meta">查看只读，不触发模型请求</text>
+    <path d="M16 658H344" class="rule"/>
+    <text x="16" y="680" class="meta">未带入项按来源汇总，不展示未选入正文</text>
+    <text x="16" y="704" class="meta">查看只读，不触发模型请求</text>
   </g>
 
   <!-- 右侧：来源顺序与预算 -->
@@ -72,7 +73,7 @@
   <rect x="458" y="206" width="682" height="42" rx="10" class="row"/>
   <text x="474" y="233"><tspan class="bold">system · 共享档案</tspan></text><text x="1124" y="233" class="label" text-anchor="end">≤1000 字 · 整块 · 计入预算</text>
   <rect x="458" y="256" width="682" height="42" rx="10" class="row"/>
-  <text x="474" y="283"><tspan class="bold">system · 角色记忆</tspan></text><text x="1124" y="283" class="label" text-anchor="end">核心 + 命中明细 · 整条</text>
+  <text x="474" y="283"><tspan class="bold">system · 角色记忆</tspan></text><text x="1124" y="283" class="label" text-anchor="end">核心 + 命中明细/转交区 · 整条</text>
   <rect x="458" y="306" width="682" height="42" rx="10" class="row"/>
   <text x="474" y="333"><tspan class="bold">system · 相关历史</tspan></text><text x="1124" y="333" class="label" text-anchor="end">较早完整轮次 · 整轮引用</text>
   <rect x="458" y="356" width="682" height="42" rx="10" class="row"/>
@@ -86,19 +87,20 @@
   <rect x="458" y="498" width="227" height="30" rx="8" fill="#6B513C"/>
   <text x="571" y="518" fill="#FFF9F2" text-anchor="middle" font-size="13">当前输入 ≤2000</text>
   <rect x="685" y="498" width="284" height="30" fill="#C9A27E"/>
-  <text x="827" y="518" fill="#3E352D" text-anchor="middle" font-size="13">长期参考 ≤2500</text>
+  <text x="827" y="518" fill="#3E352D" text-anchor="middle" font-size="13">档案+普通长期 ≤2500</text>
   <rect x="969" y="498" width="171" height="30" rx="8" fill="#E4D3BF"/>
   <text x="1054" y="518" fill="#3E352D" text-anchor="middle" font-size="13">近期 ≥1500</text>
-  <text x="458" y="552" class="meta">最坏情况：当前输入 2000 + 长期参考 2500 + 近期 1500；当前输入较短时近期份额更多。</text>
-  <text x="458" y="574" class="meta">长期参考内：共享档案整块≤1000；相关历史有候选时预留至少 500；记忆通常≤1500，未用份额可让给另一方。</text>
+  <text x="458" y="552" class="meta">最坏情况（无配对条目）：当前输入 2000 + 档案与普通长期 2500 + 近期 1500；输入较短时近期更多。</text>
+  <text x="458" y="574" class="meta">合计≤2500：档案整块≤1000；历史有候选预留 500；记忆首轮≤1500，未用份额可补选。</text>
 
   <rect x="458" y="598" width="682" height="160" rx="12" fill="#FAF8EF" stroke="#D9CCBC"/>
   <text x="474" y="626" class="bold">回看示例 · 角色记忆条目</text>
-  <text x="474" y="652" class="label">类型：用户陈述 · 状态：现在 · 来源：用户填写</text>
-  <text x="474" y="674" class="label">迁移来源：来自角色「小满」的记忆（迁移）</text>
-  <text x="474" y="704" font-size="17">周末喜欢去河边散步。</text>
-  <text x="474" y="734" class="meta">未选入的记忆只显示条数与原因，不展示整棵记忆树或未选条目正文。</text>
+  <text x="474" y="648" class="label">标题：周末去河边散步 · 类型：用户陈述 · 状态：现在</text>
+  <text x="474" y="668" class="label">形成时间：2026-12-20 · 语义时间：现在 · 来源：用户填写</text>
+  <text x="474" y="688" class="label">迁移来源：来自角色「小满」的记忆（迁移）</text>
+  <text x="474" y="712" font-size="16">周末喜欢去河边散步。</text>
+  <text x="474" y="738" class="meta">未选入只显示条数与原因，不展示整棵树。</text>
 
   <text x="458" y="790" class="meta">整块 / 整条 / 整轮纳入，不截断；放不下就未选入并在最近请求说明。</text>
-  <text x="458" y="814" class="meta">相关历史排除被更正/取代的旧轮次；最近轮次与更正条目不能同时放入时，不带入冲突轮次。</text>
+  <text x="458" y="814" class="meta">相关历史排除被更正/取代/移除的旧轮次；最近轮次与配对条目不能同时放入时，不带入冲突轮次。</text>
 </svg>
