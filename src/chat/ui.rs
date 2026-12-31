@@ -7,7 +7,7 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 
 use super::clear_ui::{retry_allowed, send_allowed, ActionGate};
-use super::context_selection::{Omitted, Status};
+use super::context_selection::Status;
 use super::controller::{
     ChatPhase, ChatSnapshot, ConversationView, RetryOutcome, RetryRejection, SendOutcome,
     SendRejection, StreamProjectionState,
@@ -1422,18 +1422,13 @@ pub fn RecentRequestsPage(
             let profile_kind = content.map(recent::profile_source);
             let profile_included =
                 matches!(profile_kind, Some(recent::ProfileSourceKind::Included));
-            let profile_omitted = content.is_some_and(|content| {
-                content
-                    .unselected
-                    .iter()
-                    .any(|item| matches!(item.source, Omitted::Profile))
-            });
-            let show_profile_row = !profile_omitted
-                && matches!(
-                    profile_kind,
-                    Some(recent::ProfileSourceKind::NotSet | recent::ProfileSourceKind::Included)
-                );
             let profile_label = recent::profile_source_label();
+            let profile_status = match profile_kind {
+                Some(recent::ProfileSourceKind::Included) => "已选入".to_string(),
+                Some(recent::ProfileSourceKind::ExcludedBudget)
+                | Some(recent::ProfileSourceKind::ExcludedUnverified) => "未选入".to_string(),
+                Some(recent::ProfileSourceKind::NotSet) | None => "未设置".to_string(),
+            };
             let memory_status = content
                 .map(recent::memory_source_status)
                 .unwrap_or_default();
@@ -1597,38 +1592,36 @@ pub fn RecentRequestsPage(
                                     span { class: "request-row-status", "未设置" }
                                 }
                             }
-                            if show_profile_row {
-                                if profile_included {
-                                    button {
-                                        class: "request-row request-row-button",
-                                        r#type: "button",
-                                        aria_expanded: "{profile_expanded}",
-                                        aria_controls: "request-profile-content",
-                                        onclick: move |_| {
-                                            toggle_expanded(expanded, ExpandedField::Profile);
-                                        },
-                                        span { class: "request-row-label", "{profile_label}" }
-                                        span { class: "request-row-status", "已选入" }
-                                        span { class: "request-chevron", aria_hidden: "true",
-                                            if expanded_value.profile {
-                                                {chevron_up()}
-                                            } else {
-                                                {chevron_down()}
-                                            }
+                            if profile_included {
+                                button {
+                                    class: "request-row request-row-button",
+                                    r#type: "button",
+                                    aria_expanded: "{profile_expanded}",
+                                    aria_controls: "request-profile-content",
+                                    onclick: move |_| {
+                                        toggle_expanded(expanded, ExpandedField::Profile);
+                                    },
+                                    span { class: "request-row-label", "{profile_label}" }
+                                    span { class: "request-row-status", "{profile_status}" }
+                                    span { class: "request-chevron", aria_hidden: "true",
+                                        if expanded_value.profile {
+                                            {chevron_up()}
+                                        } else {
+                                            {chevron_down()}
                                         }
                                     }
-                                    if expanded_value.profile {
-                                        div {
-                                            class: "request-row-content",
-                                            id: "request-profile-content",
-                                            "{profile_text}"
-                                        }
+                                }
+                                if expanded_value.profile {
+                                    div {
+                                        class: "request-row-content",
+                                        id: "request-profile-content",
+                                        "{profile_text}"
                                     }
-                                } else {
-                                    div { class: "request-row request-row-static",
-                                        span { class: "request-row-label", "{profile_label}" }
-                                        span { class: "request-row-status", "未设置" }
-                                    }
+                                }
+                            } else {
+                                div { class: "request-row request-row-static",
+                                    span { class: "request-row-label", "{profile_label}" }
+                                    span { class: "request-row-status", "{profile_status}" }
                                 }
                             }
                             if memory_included {

@@ -152,12 +152,14 @@ pub mod recent {
         }
     }
 
-    /// #26 共享档案来源的三态；不读取当前设置，只依据请求记录的实发内容。
+    /// #26 共享档案来源的显示三态（未设置/已选入/未选入）；排除原因区分
+    /// 预算不足与来源无法确认，不读取当前设置，只依据请求记录的实发内容。
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ProfileSourceKind {
         NotSet,
         Included,
         ExcludedBudget,
+        ExcludedUnverified,
     }
 
     pub fn profile_source(content: &RequestContent) -> ProfileSourceKind {
@@ -165,6 +167,11 @@ pub mod recent {
             ProfileSourceKind::Included
         } else if content.profile_excluded {
             ProfileSourceKind::ExcludedBudget
+        } else if content.unselected.iter().any(|item| {
+            matches!(item.source, Omitted::Profile)
+                && !matches!(item.reason, Reason::Budget | Reason::BudgetStop)
+        }) {
+            ProfileSourceKind::ExcludedUnverified
         } else {
             ProfileSourceKind::NotSet
         }
@@ -1084,7 +1091,27 @@ pub mod recent {
             assert_eq!(profile_source(&excluded), ProfileSourceKind::ExcludedBudget);
             assert_eq!(profile_source_label(), "共享档案（system）");
             assert_eq!(profile_excluded_reason(), "预算不足");
+            assert_eq!(
+                unselected_reason(Omitted::Profile, Reason::Unverified),
+                "来源无法确认"
+            );
             assert!(!format!("{excluded:?}").contains("档案正文"));
+
+            // invalid/超限档案：profile=None 且 profile_excluded=false，
+            // 但 omitted 中有 (Profile, Unverified)，不得误判为 NotSet。
+            let mut invalid = content();
+            invalid.profile = None;
+            invalid.profile_excluded = false;
+            invalid.unselected = vec![UnselectedItem {
+                source: Omitted::Profile,
+                reason: Reason::Unverified,
+            }];
+            assert_eq!(
+                profile_source(&invalid),
+                ProfileSourceKind::ExcludedUnverified
+            );
+            assert_ne!(profile_source(&invalid), ProfileSourceKind::NotSet);
+            assert!(!format!("{invalid:?}").contains("档案正文"));
         }
 
         #[test]

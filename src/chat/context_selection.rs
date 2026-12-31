@@ -123,6 +123,16 @@ fn planned(message: &Message, turn_number: u64) -> PlannedMessage {
     }
 }
 
+/// 未选入清单的来源顺序：共享档案 → 角色记忆 → 相关历史（轮次升序）→ 近期对话（轮次升序）。
+fn omitted_order(source: Omitted) -> (u8, u64, u64) {
+    match source {
+        Omitted::Profile => (0, 0, 0),
+        Omitted::Memory { .. } => (1, 0, 0),
+        Omitted::History { turn } => (2, turn, 0),
+        Omitted::Recent { first, last } => (3, first, last),
+    }
+}
+
 struct Pair<'a> {
     number: u64,
     user: &'a Message,
@@ -480,6 +490,7 @@ pub fn select(
         Some(_) => plan.omitted.push((Omitted::Profile, Reason::Budget)),
     }
     let mut history_selected = BTreeSet::new();
+    let mut history_candidates = BTreeSet::new();
     let mut history_omitted = BTreeMap::new();
     if native.is_some() {
         let limit = (LONG_TERM - plan.profile.as_ref().map_or(0, |s| s.chars().count()))
@@ -505,6 +516,7 @@ pub fn select(
                 );
                 continue;
             }
+            history_candidates.insert(pair.number);
             let strength = score(&query, [pair.user.text.as_str(), pair.reply.text.as_str()]);
             if strength > 0 {
                 history.push((strength, pair));
@@ -611,12 +623,12 @@ pub fn select(
         if !plan.history.is_empty() {
             plan.history_status = Status::Included;
         } else {
-            // 以最终近期窗口核对：已被近期窗口带入的轮次不再算相关历史候选。
+            // 只统计实际作为相关历史候选检查过、且最终未被近期窗口带入的轮次；
+            // 初始窗口内的配对冲突/未检查轮次与锚点排除轮次不驱动“无匹配”。
             let recent_turns: BTreeSet<u64> = plan.selected.iter().map(|m| m.turn_number).collect();
-            let latest_number = latest.map(|pair| pair.number);
-            let exists = pairs
-                .keys()
-                .any(|number| Some(*number) != latest_number && !recent_turns.contains(number));
+            let exists = history_candidates
+                .iter()
+                .any(|number| !recent_turns.contains(number));
             plan.history_status = if !history_omitted.is_empty() {
                 Status::Excluded
             } else if exists {
@@ -632,6 +644,8 @@ pub fn select(
             .map(|(turn, r)| (Omitted::History { turn }, r)),
     );
     plan.selected.push(planned(current, number + 1));
+    plan.omitted
+        .sort_by_key(|&(source, _)| omitted_order(source));
     Some(plan)
 }
 
@@ -1209,6 +1223,14 @@ mod tests {
         assert!(plan
             .omitted
             .contains(&(Omitted::Recent { first: 1, last: 1 }, Reason::BudgetStop)));
+        // 未选入按来源顺序：相关历史在近期对话之前。
+        assert_eq!(
+            plan.omitted,
+            vec![
+                (Omitted::History { turn: 1 }, Reason::Budget),
+                (Omitted::Recent { first: 1, last: 1 }, Reason::BudgetStop),
+            ]
+        );
         assert!(plan.over_budget());
         assert_eq!(plan.history_status, Status::Excluded);
         assert_eq!(plan.used, 2 + 2 + 1000);
@@ -1311,5 +1333,47 @@ mod tests {
             .map(|memory| memory.lines().next().unwrap())
             .collect();
         assert_eq!(titles, vec!["标题：饮品记录"]);
+    }
+
+    #[test]
+    fn pair_conflict_in_initial_window_does_not_report_history_no_match() {
+        let (mut chat, snapshot) = fixture("旧回复");
+        let mut snapshot = corrected(&snapshot, UserCorrectionAction::Mistaken, Some("白茶"));
+        snapshot.entries[1].scope = MemoryScope::Detail;
+        complete(&mut chat, "近", "答");
+        chat.begin_new_turn("其他").unwrap();
+        let plan = select(&chat, "", Some(&snapshot), &[]).unwrap();
+        // 第 1 轮在初始近期窗口内，因配对条目未选入被冲突截断；它从未作为相关历史候选。
+        assert!(plan.history.is_empty());
+        assert_eq!(plan.history_status, Status::Empty);
+        assert!(plan
+            .omitted
+            .contains(&(Omitted::Recent { first: 1, last: 1 }, Reason::Conflict)));
+        assert_eq!(plan.selected.len(), 3);
+        assert!(!plan.over_budget());
+    }
+
+    #[test]
+    fn omitted_order_groups_sources_and_turns() {
+        let mut items = vec![
+            (Omitted::Recent { first: 3, last: 4 }, Reason::NotChecked),
+            (Omitted::History { turn: 5 }, Reason::Budget),
+            (Omitted::Memory { count: 2 }, Reason::Budget),
+            (Omitted::Profile, Reason::Budget),
+            (Omitted::History { turn: 2 }, Reason::Corrected),
+            (Omitted::Recent { first: 1, last: 1 }, Reason::BudgetStop),
+        ];
+        items.sort_by_key(|&(source, _)| omitted_order(source));
+        assert_eq!(
+            items.iter().map(|(source, _)| *source).collect::<Vec<_>>(),
+            vec![
+                Omitted::Profile,
+                Omitted::Memory { count: 2 },
+                Omitted::History { turn: 2 },
+                Omitted::History { turn: 5 },
+                Omitted::Recent { first: 1, last: 1 },
+                Omitted::Recent { first: 3, last: 4 },
+            ]
+        );
     }
 }
