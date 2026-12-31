@@ -207,6 +207,25 @@ class ChatSettingsStoreTest {
         return result.getString("error")
     }
 
+    private fun profileRead(store: ChatSettingsStore): JSONObject = JSONObject(store.readProfile())
+
+    private fun saveProfileResult(store: ChatSettingsStore, requestJson: String): JSONObject =
+        JSONObject(store.saveProfile(requestJson))
+
+    private fun saveProfileOk(store: ChatSettingsStore, profile: String): JSONObject {
+        val result = saveProfileResult(store, JSONObject().put("profile", profile).toString())
+        assertTrue("expected ok: $result", result.getBoolean("ok"))
+        assertEquals(setOf("ok", "summary"), result.keySet())
+        return result.getJSONObject("summary")
+    }
+
+    private fun saveProfileError(store: ChatSettingsStore, requestJson: String): String {
+        val result = saveProfileResult(store, requestJson)
+        assertFalse("expected error: $result", result.getBoolean("ok"))
+        assertEquals(setOf("ok", "error"), result.keySet())
+        return result.getString("error")
+    }
+
     private fun selectOk(store: ChatSettingsStore, roleId: Long, version: Long): JSONObject {
         val result = JSONObject(store.selectRole(roleId, version))
         assertTrue("expected ok: $result", result.getBoolean("ok"))
@@ -1987,6 +2006,621 @@ class ChatSettingsStoreTest {
         // 已是 v2，后续读取不再重新导入 v1 字段。
         assertEquals("阿禾", roleSummary(summary(store), 0).getString("name"))
         assertTrue(first.contentEquals(settingsFile.readBytes()))
+    }
+
+    @Test
+    fun profileReadStatesMissingV1V2NewerUnreadableAndTempIgnored() {
+        val store = store()
+        assertOnlyState(profileRead(store), "missing")
+        assertFalse(settingsFile.exists())
+
+        tempFile.writeBytes(
+            envelope(
+                v2Json(
+                    version = 1,
+                    roles = listOf(storedRole(0, serviceId = 1)),
+                    services = listOf(storedService(1)),
+                ).put("profile", "临时档案不应读取"),
+            ),
+        )
+        assertOnlyState(profileRead(store), "missing")
+        assertFalse(settingsFile.exists())
+        assertTrue(tempFile.isFile)
+        assertTrue(tempFile.delete())
+
+        writePlaintext(
+            v1Json(
+                baseUrl = "https://api.deepseek.com",
+                model = "deepseek-flash",
+                apiKey = "sk-v1-key",
+            ),
+        )
+        val v1 = profileRead(store)
+        assertEquals(setOf("state", "profile"), v1.keySet())
+        assertEquals("ok", v1.getString("state"))
+        assertEquals("", v1.getString("profile"))
+
+        writePlaintext(
+            v2Json(
+                version = 2,
+                roles = listOf(storedRole(0, serviceId = 1)),
+                services = listOf(storedService(1)),
+            ),
+        )
+        val missingField = profileRead(store)
+        assertEquals(setOf("state", "profile"), missingField.keySet())
+        assertEquals("ok", missingField.getString("state"))
+        assertEquals("", missingField.getString("profile"))
+
+        writePlaintext(
+            v2Json(
+                topVersion = 3,
+                roles = listOf(storedRole(0, serviceId = 1)),
+                services = listOf(storedService(1)),
+            ),
+        )
+        assertOnlyState(profileRead(store), "newer")
+        settingsFile.writeBytes("not an envelope".toByteArray())
+        assertOnlyState(profileRead(store), "unreadable")
+    }
+
+    @Test
+    fun saveProfileMissingCreatesDefaultAndNormalizesAndClears() {
+        val store = store()
+        val raw = "  我叫小林；\n\t不吃辣\u2028喜欢安静  "
+        val summary = saveProfileOk(store, raw)
+        assertSummaryShape(summary)
+        assertEquals(1, summary.getLong("settingsVersion"))
+        assertEquals(0L, summary.getLong("selectedRoleId"))
+        assertTrue(summary.getBoolean("streamEnabled"))
+        assertEquals("", summary.getString("selectedRolePrompt"))
+        assertEquals(1, summary.getJSONArray("roles").length())
+        val defaultRole = roleSummary(summary, 0)
+        assertEquals("mina", defaultRole.getString("name"))
+        assertTrue(defaultRole.isNull("serviceId"))
+        assertFalse(defaultRole.getBoolean("configured"))
+        assertEquals(0, summary.getJSONArray("services").length())
+        val summaryText = summary.toString()
+        assertFalse(summaryText.contains("profile"))
+        assertFalse(summaryText.contains("我叫小林"))
+        assertFalse(summaryText.contains("api_key"))
+
+        val read = profileRead(store)
+        assertEquals(setOf("state", "profile"), read.keySet())
+        assertEquals("ok", read.getString("state"))
+        assertEquals("我叫小林；\n\t不吃辣\u2028喜欢安静", read.getString("profile"))
+        assertTrue(settingsFile.isFile)
+        assertFalse(tempFile.exists())
+        assertEquals(listOf(false), cipher.requireExistingCalls)
+        val stored = readPlaintextFile()
+        assertEquals(2, stored.getInt("version"))
+        assertEquals(1, stored.getLong("settings_version"))
+        assertEquals("我叫小林；\n\t不吃辣\u2028喜欢安静", stored.getString("profile"))
+        assertEquals(0L, stored.getJSONArray("roles").getJSONObject(0).getLong("id"))
+        assertTrue(stored.getJSONArray("roles").getJSONObject(0).isNull("service_id"))
+        assertNull(store.serviceSnapshot(1))
+
+        val cleared = saveProfileOk(store, " \t\n\u3000 ")
+        assertSummaryShape(cleared)
+        assertEquals(2, cleared.getLong("settingsVersion"))
+        assertEquals(0, cleared.getJSONArray("services").length())
+        assertEquals("", profileRead(store).getString("profile"))
+        assertEquals("", readPlaintextFile().getString("profile"))
+        assertEquals(listOf(false, true), cipher.requireExistingCalls)
+    }
+
+    @Test
+    fun saveProfilePreservesAllOtherFieldsAndSurvivesRestart() {
+        val keyOfficial = "sk-official-secret-111"
+        val keyCustom = "sk-custom-secret-222"
+        writePlaintext(
+            v2Json(
+                version = 5,
+                selected = 2,
+                roles = listOf(
+                    storedRole(0, prompt = "默认设定", serviceId = null),
+                    storedRole(1, "阿禾", "moon", "甲的设定", 1, "deepseek-flash", "high"),
+                    storedRole(2, "小满", "leaf", "乙的设定", 2, "custom-model", null),
+                ),
+                services = listOf(
+                    storedService(1, "https://api.deepseek.com", keyOfficial, 2),
+                    storedService(2, "https://api.example.com/v1", keyCustom, 3),
+                ),
+                stream = false,
+            ).put("profile", "旧档案"),
+        )
+        val store = store()
+        val beforeStored = readPlaintextFile()
+        val beforeSummary = summary(store)
+        val saved = saveProfileOk(store, "  新档案\n第二行  ")
+        assertSummaryShape(saved)
+        assertEquals(6, saved.getLong("settingsVersion"))
+        assertEquals(2L, saved.getLong("selectedRoleId"))
+        assertFalse(saved.getBoolean("streamEnabled"))
+        assertEquals("乙的设定", saved.getString("selectedRolePrompt"))
+        assertEquals(beforeSummary.getJSONArray("roles").toString(), saved.getJSONArray("roles").toString())
+        assertEquals(beforeSummary.getJSONArray("services").toString(), saved.getJSONArray("services").toString())
+        assertEquals("新档案\n第二行", profileRead(store).getString("profile"))
+        val after = readPlaintextFile()
+        assertEquals(2, after.getInt("version"))
+        assertEquals(6, after.getLong("settings_version"))
+        assertEquals("新档案\n第二行", after.getString("profile"))
+        assertEquals(beforeStored.getJSONArray("roles").toString(), after.getJSONArray("roles").toString())
+        assertEquals(beforeStored.getJSONArray("services").toString(), after.getJSONArray("services").toString())
+        assertEquals(2L, after.getLong("selected_role_id"))
+        assertFalse(after.getBoolean("stream_enabled"))
+        assertEquals(keyOfficial, store.serviceSnapshot(1)!!.apiKey)
+        assertEquals(2, store.serviceSnapshot(1)!!.credentialVersion)
+        assertEquals(keyCustom, store.serviceSnapshot(2)!!.apiKey)
+        assertEquals(3, store.serviceSnapshot(2)!!.credentialVersion)
+        val summaryText = store.summary()
+        assertFalse(summaryText.contains("新档案"))
+        assertFalse(summaryText.contains("旧档案"))
+        assertFalse(summaryText.contains("profile"))
+        assertFalse(summaryText.contains(keyOfficial))
+        assertFalse(summaryText.contains(keyCustom))
+
+        val again = saveProfileOk(store, "新档案\n第二行")
+        assertEquals(7, again.getLong("settingsVersion"))
+        assertEquals("新档案\n第二行", profileRead(store).getString("profile"))
+        val storedAgain = readPlaintextFile()
+        assertEquals(7, storedAgain.getLong("settings_version"))
+        assertEquals(after.getJSONArray("roles").toString(), storedAgain.getJSONArray("roles").toString())
+        assertEquals(after.getJSONArray("services").toString(), storedAgain.getJSONArray("services").toString())
+        assertEquals("新档案\n第二行", storedAgain.getString("profile"))
+
+        val cleared = saveProfileOk(store, "")
+        assertEquals(8, cleared.getLong("settingsVersion"))
+        assertEquals("", profileRead(store).getString("profile"))
+        val storedCleared = readPlaintextFile()
+        assertEquals(8, storedCleared.getLong("settings_version"))
+        assertEquals("", storedCleared.getString("profile"))
+        assertEquals(2L, storedCleared.getLong("selected_role_id"))
+        assertFalse(storedCleared.getBoolean("stream_enabled"))
+        assertEquals(after.getJSONArray("roles").toString(), storedCleared.getJSONArray("roles").toString())
+        assertEquals(after.getJSONArray("services").toString(), storedCleared.getJSONArray("services").toString())
+        assertEquals(keyOfficial, store.serviceSnapshot(1)!!.apiKey)
+        assertEquals(keyCustom, store.serviceSnapshot(2)!!.apiKey)
+
+        val restarted = store()
+        assertEquals("ok", profileRead(restarted).getString("state"))
+        assertEquals("", profileRead(restarted).getString("profile"))
+        assertEquals(8, summary(restarted).getLong("settingsVersion"))
+        assertEquals(keyOfficial, restarted.serviceSnapshot(1)!!.apiKey)
+    }
+
+    @Test
+    fun profileFieldToleranceReadsEmptyAndKeepsOtherFields() {
+        fun seed(include: Boolean, profileValue: Any? = null): ChatSettingsStore {
+            val json = v2Json(
+                version = 4,
+                selected = 1,
+                roles = listOf(
+                    storedRole(0, serviceId = 1),
+                    storedRole(1, "阿禾", "moon", "甲的设定", 1, "deepseek-flash", "high"),
+                ),
+                services = listOf(storedService(1, "https://api.deepseek.com", "sk-official", 2)),
+            )
+            if (include) json.put("profile", profileValue)
+            writePlaintext(json)
+            return store()
+        }
+
+        val invalidProfiles = listOf(
+            JSONObject.NULL,
+            123,
+            true,
+            JSONObject().put("x", 1),
+            JSONArray(listOf("a")),
+            "你".repeat(ChatRules.MAX_PROFILE_CHARS + 1),
+            "bad\u0000profile",
+            "bad\u001Cprofile",
+            "bad\u007Fprofile",
+        )
+        for (bad in invalidProfiles) {
+            val store = seed(include = true, profileValue = bad)
+            val beforeReads = settingsFile.readBytes()
+            val read = profileRead(store)
+            assertEquals(setOf("state", "profile"), read.keySet())
+            assertEquals("ok", read.getString("state"))
+            assertEquals("", read.getString("profile"))
+            val summary = summary(store)
+            assertSummaryShape(summary)
+            assertEquals("甲的设定", summary.getString("selectedRolePrompt"))
+            assertEquals("high", roleSummary(summary, 1).getString("reasoningEffort"))
+            assertEquals(2, serviceSummary(summary, 1).getLong("credentialVersion"))
+            assertEquals("sk-official", store.serviceSnapshot(1)!!.apiKey)
+            assertTrue(beforeReads.contentEquals(settingsFile.readBytes()))
+        }
+
+        val missingStore = seed(include = false)
+        val missingRead = profileRead(missingStore)
+        assertEquals("ok", missingRead.getString("state"))
+        assertEquals("", missingRead.getString("profile"))
+        assertEquals("sk-official", missingStore.serviceSnapshot(1)!!.apiKey)
+
+        val trimmedStore = seed(include = true, profileValue = "  合法档案  ")
+        val trimmedBefore = settingsFile.readBytes()
+        assertEquals("合法档案", profileRead(trimmedStore).getString("profile"))
+        assertTrue(trimmedBefore.contentEquals(settingsFile.readBytes()))
+
+        val badStore = seed(include = true, profileValue = "bad\u0000profile")
+        val saved = saveOk(
+            badStore,
+            saveRequest(
+                4,
+                roleDraft(
+                    id = 1,
+                    name = "阿禾",
+                    avatar = "moon",
+                    rolePrompt = "甲的设定",
+                    model = "deepseek-flash",
+                    reasoningEffort = "high",
+                    service = serviceExisting(1),
+                ),
+            ),
+        )
+        assertEquals(5, saved.getLong("settingsVersion"))
+        assertEquals("阿禾", roleSummary(saved, 1).getString("name"))
+        assertEquals("high", roleSummary(saved, 1).getString("reasoningEffort"))
+        assertEquals(2, serviceSummary(saved, 1).getLong("credentialVersion"))
+        assertEquals("", profileRead(badStore).getString("profile"))
+        assertEquals("", readPlaintextFile().getString("profile"))
+        assertEquals("sk-official", badStore.serviceSnapshot(1)!!.apiKey)
+    }
+
+    @Test
+    fun saveProfileValidationOrderAndErrorCodes() {
+        writePlaintext(
+            v2Json(
+                version = 3,
+                selected = 0,
+                roles = listOf(storedRole(0, serviceId = 1)),
+                services = listOf(storedService(1, "https://api.deepseek.com", "sk-official")),
+            ).put("profile", "旧档案"),
+        )
+        val store = store()
+        val before = settingsFile.readBytes()
+
+        for (raw in listOf("", "{", "[]", "null", "{}")) {
+            assertEquals("invalid", saveProfileError(store, raw))
+        }
+        for (badValue in listOf<Any?>(JSONObject.NULL, 1, true, JSONObject().put("x", 1), JSONArray(listOf("a")))) {
+            val json = JSONObject().put("profile", badValue).toString()
+            assertEquals("invalid", saveProfileError(store, json))
+        }
+        assertEquals(
+            "profile_too_long",
+            saveProfileError(store, JSONObject().put("profile", "你".repeat(ChatRules.MAX_PROFILE_CHARS + 1)).toString()),
+        )
+        assertEquals(
+            "profile_too_long",
+            saveProfileError(store, JSONObject().put("profile", "a".repeat(ChatRules.MAX_PROFILE_CHARS) + "\u0000").toString()),
+        )
+        for (bad in listOf("a\u0000b", "a\u001Cb", "a\u007Fb", "a\u0085b", "a\u009Fb")) {
+            assertEquals(
+                "profile_invalid",
+                saveProfileError(store, JSONObject().put("profile", bad).toString()),
+            )
+        }
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertEquals("旧档案", profileRead(store).getString("profile"))
+        assertEquals(3, summary(store).getLong("settingsVersion"))
+
+        val exact = "你".repeat(ChatRules.MAX_PROFILE_CHARS)
+        val saved = saveProfileOk(store, "  $exact  ")
+        assertEquals(4, saved.getLong("settingsVersion"))
+        assertEquals(exact, profileRead(store).getString("profile"))
+        val emoji = "😀".repeat(ChatRules.MAX_PROFILE_CHARS)
+        val emojiSaved = saveProfileOk(store, emoji)
+        assertEquals(5, emojiSaved.getLong("settingsVersion"))
+        assertEquals(emoji, profileRead(store).getString("profile"))
+        val multiline = "a\nb\rc\td\u2028e\u2029f"
+        val multilineSaved = saveProfileOk(store, multiline)
+        assertEquals(6, multilineSaved.getLong("settingsVersion"))
+        assertEquals(multiline, profileRead(store).getString("profile"))
+        val blankSaved = saveProfileOk(store, " ".repeat(ChatRules.MAX_PROFILE_CHARS + 1))
+        assertEquals(7, blankSaved.getLong("settingsVersion"))
+        assertEquals("", profileRead(store).getString("profile"))
+        assertFalse(blankSaved.toString().contains("profile"))
+    }
+
+    @Test
+    fun saveProfileOnV1MigratesAndPreservesLegacyFields() {
+        writePlaintext(
+            v1Json(
+                baseUrl = "https://api.deepseek.com",
+                model = "deepseek-flash",
+                apiKey = "sk-v1-secret",
+                effort = "high",
+                stream = false,
+                prompt = "旧设定",
+            ),
+        )
+        val store = store()
+        val initial = profileRead(store)
+        assertEquals("ok", initial.getString("state"))
+        assertEquals("", initial.getString("profile"))
+
+        val saved = saveProfileOk(store, "新档案")
+        assertSummaryShape(saved)
+        assertEquals(1, saved.getLong("settingsVersion"))
+        assertEquals(0L, saved.getLong("selectedRoleId"))
+        assertFalse(saved.getBoolean("streamEnabled"))
+        assertEquals("旧设定", saved.getString("selectedRolePrompt"))
+        val role = roleSummary(saved, 0)
+        assertEquals("https://api.deepseek.com", serviceSummary(saved, 1).getString("baseUrl"))
+        assertEquals(1, serviceSummary(saved, 1).getLong("credentialVersion"))
+        assertEquals(1, serviceSummary(saved, 1).getInt("roleCount"))
+        assertTrue(role.getBoolean("configured"))
+        assertEquals("deepseek-flash", role.getString("model"))
+        assertEquals("high", role.getString("reasoningEffort"))
+        assertEquals("新档案", profileRead(store).getString("profile"))
+        assertEquals("sk-v1-secret", store.serviceSnapshot(1)!!.apiKey)
+        assertEquals(1, store.serviceSnapshot(1)!!.credentialVersion)
+        assertTrue(cipher.requireExistingCalls.last())
+        val stored = readPlaintextFile()
+        assertEquals(2, stored.getInt("version"))
+        assertEquals(1, stored.getLong("settings_version"))
+        assertEquals("新档案", stored.getString("profile"))
+        val roleObj = stored.getJSONArray("roles").getJSONObject(0)
+        assertEquals("旧设定", roleObj.getString("role_prompt"))
+        assertEquals("high", roleObj.getString("reasoning_effort"))
+        assertEquals(1L, roleObj.getLong("service_id"))
+        val serviceObj = stored.getJSONArray("services").getJSONObject(0)
+        assertEquals("sk-v1-secret", serviceObj.getString("api_key"))
+        assertEquals(1, serviceObj.getLong("credential_version"))
+        assertFalse(tempFile.exists())
+
+        val selected = selectOk(store, 0, 1)
+        assertEquals(2, selected.getLong("settingsVersion"))
+        assertEquals("新档案", profileRead(store).getString("profile"))
+        assertEquals("新档案", readPlaintextFile().getString("profile"))
+    }
+
+    @Test
+    fun roleSaveAndSelectRolePreserveProfile() {
+        writePlaintext(
+            v2Json(
+                version = 1,
+                selected = 0,
+                roles = listOf(
+                    storedRole(0, serviceId = 1),
+                    storedRole(1, "阿禾", "moon", "甲的设定", 1, "deepseek-flash", "high"),
+                ),
+                services = listOf(storedService(1, "https://api.deepseek.com", "sk-official", 2)),
+            ).put("profile", "共享档案文本"),
+        )
+        val store = store()
+        val saved = saveOk(
+            store,
+            saveRequest(
+                1,
+                roleDraft(
+                    id = 0,
+                    name = "小满",
+                    avatar = "leaf",
+                    rolePrompt = "默认设定",
+                    model = "deepseek-flash",
+                    reasoningEffort = JSONObject.NULL,
+                    service = serviceExisting(1),
+                ),
+            ),
+        )
+        assertEquals(2, saved.getLong("settingsVersion"))
+        assertEquals("小满", roleSummary(saved, 0).getString("name"))
+        assertEquals("共享档案文本", profileRead(store).getString("profile"))
+        assertEquals("共享档案文本", readPlaintextFile().getString("profile"))
+        assertEquals("sk-official", store.serviceSnapshot(1)!!.apiKey)
+        assertEquals(2, store.serviceSnapshot(1)!!.credentialVersion)
+        assertFalse(saved.toString().contains("共享档案文本"))
+
+        val selected = selectOk(store, 1, 2)
+        assertEquals(3, selected.getLong("settingsVersion"))
+        assertEquals(1L, selected.getLong("selectedRoleId"))
+        assertEquals("甲的设定", selected.getString("selectedRolePrompt"))
+        assertEquals("小满", roleSummary(selected, 0).getString("name"))
+        assertEquals("共享档案文本", profileRead(store).getString("profile"))
+        assertEquals("共享档案文本", readPlaintextFile().getString("profile"))
+        assertEquals("sk-official", store.serviceSnapshot(1)!!.apiKey)
+        assertEquals(2, store.serviceSnapshot(1)!!.credentialVersion)
+        assertFalse(selected.toString().contains("共享档案文本"))
+    }
+
+    @Test
+    fun saveProfileFailureClassificationAndRecheck() {
+        val missingDir = File(temp.root, "profile-missing")
+        val failing = ChatSettingsStore(
+            dir = missingDir,
+            cipher = cipher,
+            writer = { _, _ -> throw IOException("write failed") },
+        )
+        assertEquals(
+            "storage",
+            saveProfileError(failing, JSONObject().put("profile", "档案").toString()),
+        )
+        assertFalse(File(missingDir, ChatSettingsStore.SETTINGS_FILE).exists())
+        assertOnlyState(profileRead(failing), "missing")
+
+        writePlaintext(
+            v2Json(
+                version = 1,
+                selected = 0,
+                roles = listOf(storedRole(0, serviceId = 1)),
+                services = listOf(storedService(1, "https://api.deepseek.com", "sk-official")),
+            ).put("profile", "旧档案"),
+        )
+        val before = settingsFile.readBytes()
+        var failWriter = false
+        var failAfterTemp = false
+        var corruptWriter = false
+        var failDir = false
+        var failReplace = false
+        val customStore = store(
+            writer = { target, bytes ->
+                when {
+                    failWriter -> throw IOException("disk full")
+                    failAfterTemp -> {
+                        writeSettingsTemp(target, bytes)
+                        throw IOException("after temp")
+                    }
+                    corruptWriter -> {
+                        val broken = bytes.copyOf()
+                        broken[broken.lastIndex] = (broken[broken.lastIndex].toInt() xor 1).toByte()
+                        writeSettingsTemp(target, broken)
+                    }
+                    else -> writeSettingsTemp(target, bytes)
+                }
+            },
+            dirSync = { dir ->
+                if (failDir) throw IOException("dir sync failed")
+                syncSettingsDirectory(dir)
+            },
+            replacer = { tempFile, target ->
+                if (failReplace) throw IOException("replace failed")
+                replaceSettingsFile(tempFile, target)
+            },
+        )
+        val request = JSONObject().put("profile", "新档案").toString()
+
+        failWriter = true
+        assertEquals("storage", saveProfileError(customStore, request))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertEquals("旧档案", profileRead(customStore).getString("profile"))
+        failWriter = false
+
+        failAfterTemp = true
+        assertEquals("storage", saveProfileError(customStore, request))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertFalse(tempFile.exists())
+        failAfterTemp = false
+
+        corruptWriter = true
+        assertEquals("storage", saveProfileError(customStore, request))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertFalse(tempFile.exists())
+        corruptWriter = false
+
+        cipher.failNextEncrypt = true
+        assertEquals("storage", saveProfileError(customStore, request))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+
+        assertTrue(tempFile.mkdirs())
+        assertEquals("storage", saveProfileError(customStore, request))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        if (tempFile.exists()) tempFile.delete()
+        assertFalse(tempFile.exists())
+
+        failReplace = true
+        val replaceResult = saveProfileResult(customStore, request)
+        assertFalse(replaceResult.getBoolean("ok"))
+        assertEquals("unknown", replaceResult.getString("error"))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertFalse(tempFile.exists())
+        assertEquals("旧档案", profileRead(customStore).getString("profile"))
+        failReplace = false
+
+        failDir = true
+        val dirResult = saveProfileResult(customStore, request)
+        assertFalse(dirResult.getBoolean("ok"))
+        assertEquals("unknown", dirResult.getString("error"))
+        assertFalse(tempFile.exists())
+        val replaced = readPlaintextFile()
+        assertEquals(2, replaced.getLong("settings_version"))
+        assertEquals("新档案", replaced.getString("profile"))
+        assertEquals("sk-official", replaced.getJSONArray("services").getJSONObject(0).getString("api_key"))
+        assertEquals("新档案", profileRead(store()).getString("profile"))
+        failDir = false
+        val rechecked = JSONObject(customStore.recheckSettings())
+        assertEquals("ok", rechecked.getString("state"))
+        assertEquals(2, rechecked.getLong("settingsVersion"))
+        assertEquals("新档案", profileRead(customStore).getString("profile"))
+        assertFalse(tempFile.exists())
+    }
+
+    @Test
+    fun profilePrivacyCiphertextAndReadOnlyQueries() {
+        val profileMarker = "PROFILE-SECRET-MARKER-123"
+        val keyMarker = "sk-KEY-SECRET-456"
+        writePlaintext(
+            v2Json(
+                version = 4,
+                selected = 0,
+                roles = listOf(storedRole(0, serviceId = 1)),
+                services = listOf(storedService(1, "https://api.deepseek.com", keyMarker, 2)),
+            ).put("profile", profileMarker),
+        )
+        val store = store()
+        val summaryText = store.summary()
+        assertFalse(summaryText.contains(profileMarker))
+        assertFalse(summaryText.contains(keyMarker))
+        assertFalse(summaryText.contains("profile"))
+        assertFalse(summaryText.contains("api_key"))
+        assertSummaryShape(JSONObject(summaryText))
+        val ciphertext = String(settingsFile.readBytes(), Charsets.ISO_8859_1)
+        assertFalse(ciphertext.contains(profileMarker))
+        assertFalse(ciphertext.contains(keyMarker))
+        assertFalse(ciphertext.contains("deepseek-flash"))
+        assertFalse(ciphertext.contains("api.deepseek.com"))
+
+        val before = settingsFile.readBytes()
+        val readOnlyStore = store(
+            dirSync = { throw IOException("dir sync must not run for reads") },
+            fileSync = { throw IOException("file sync must not run for reads") },
+        )
+        val read = profileRead(readOnlyStore)
+        assertEquals("ok", read.getString("state"))
+        assertEquals(profileMarker, read.getString("profile"))
+        assertSummaryShape(summary(readOnlyStore))
+        assertNotNull(readOnlyStore.serviceSnapshot(1))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+
+        val updatedMarker = profileMarker + "-UPDATED"
+        val saved = saveProfileOk(store, updatedMarker)
+        assertFalse(saved.toString().contains(updatedMarker))
+        assertFalse(saved.toString().contains(keyMarker))
+        assertFalse(store.summary().contains(updatedMarker))
+        assertFalse(String(settingsFile.readBytes(), Charsets.ISO_8859_1).contains(updatedMarker))
+        assertEquals(updatedMarker, profileRead(store).getString("profile"))
+    }
+
+    @Test
+    fun profileSaveHandlesUnreadableNewerAndInvalidMissing() {
+        val store = store()
+        writePlaintext(
+            v2Json(
+                topVersion = 3,
+                roles = listOf(storedRole(0, serviceId = 1)),
+                services = listOf(storedService(1)),
+            ).put("profile", "不应读取"),
+        )
+        val beforeNewer = settingsFile.readBytes()
+        assertOnlyState(profileRead(store), "newer")
+        assertEquals("newer", saveProfileError(store, JSONObject().put("profile", "新").toString()))
+        assertEquals("newer", saveProfileError(store, "{"))
+        assertTrue(beforeNewer.contentEquals(settingsFile.readBytes()))
+
+        settingsFile.writeBytes("corrupt".toByteArray())
+        val beforeUnreadable = settingsFile.readBytes()
+        assertOnlyState(profileRead(store), "unreadable")
+        assertEquals("unreadable", saveProfileError(store, JSONObject().put("profile", "新").toString()))
+        assertTrue(beforeUnreadable.contentEquals(settingsFile.readBytes()))
+
+        val missingDir = File(temp.root, "profile-invalid-missing")
+        val missingStore = ChatSettingsStore(missingDir, cipher)
+        assertEquals("invalid", saveProfileError(missingStore, "{}"))
+        assertEquals(
+            "profile_invalid",
+            saveProfileError(missingStore, JSONObject().put("profile", "bad\u0000profile").toString()),
+        )
+        assertEquals(
+            "profile_too_long",
+            saveProfileError(
+                missingStore,
+                JSONObject().put("profile", "你".repeat(ChatRules.MAX_PROFILE_CHARS + 1)).toString(),
+            ),
+        )
+        assertFalse(File(missingDir, ChatSettingsStore.SETTINGS_FILE).exists())
     }
 }
 

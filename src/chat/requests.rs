@@ -4,7 +4,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::conversation::{ContextPlan, ErrorCode, PlannedMessage, UnselectedTurns};
+use super::conversation::{
+    ContextPlan, ErrorCode, PlannedMessage, ProfileSelection, UnselectedTurns,
+};
 use super::protocol::{self, ReasoningEffort};
 
 /// 每个角色时间线保留的最近尝试上限（含进行中与失败）。
@@ -99,6 +101,10 @@ impl RequestParams {
 pub struct RequestContent {
     /// 角色设定（system）；None 表示未设置，不占消息序号。
     pub system: Option<String>,
+    /// 实际进入请求的共享档案文本（trim 后非空）；未选入或未设置时为 None。
+    pub profile: Option<String>,
+    /// 已保存档案非空但预算未选入；此时不保存未发送的档案正文。
+    pub profile_excluded: bool,
     /// 历史对话（按轮次从旧到新，含角色与轮次号）。
     pub history: Vec<PlannedMessage>,
     /// 本次输入（当前轮用户消息）。
@@ -109,15 +115,22 @@ pub struct RequestContent {
 
 impl RequestContent {
     /// 由同一次上下文选取与当时角色设定生成；角色文本按请求构造规则裁剪，空白视为未设置。
-    pub fn from_plan(role_prompt: &str, plan: &ContextPlan) -> Option<Self> {
+    pub fn from_plan(role_prompt: &str, profile: &str, plan: &ContextPlan) -> Option<Self> {
         let (current_input, history) = plan.selected.split_last()?;
         let role_prompt = role_prompt.trim();
+        let (profile, profile_excluded) = match plan.profile {
+            ProfileSelection::Included => (Some(profile.trim().to_string()), false),
+            ProfileSelection::ExcludedBudget => (None, true),
+            ProfileSelection::NotSet => (None, false),
+        };
         Some(Self {
             system: if role_prompt.is_empty() {
                 None
             } else {
                 Some(role_prompt.to_string())
             },
+            profile,
+            profile_excluded,
             history: history.to_vec(),
             current_input: current_input.clone(),
             unselected: plan.unselected.clone(),
@@ -545,6 +558,8 @@ mod tests {
     fn sample_content() -> RequestContent {
         RequestContent {
             system: Some("角色设定".to_string()),
+            profile: None,
+            profile_excluded: false,
             history: vec![PlannedMessage {
                 role: Role::User,
                 content: "u1".to_string(),
@@ -704,8 +719,10 @@ mod tests {
         conversation.fail_turn(2, ErrorCode::Timeout).unwrap();
         assert_eq!(conversation.begin_new_turn("now"), Ok(3));
         let plan = conversation.context_plan().unwrap();
-        let content = RequestContent::from_plan("  角色设定  ", &plan).unwrap();
+        let content = RequestContent::from_plan("  角色设定  ", "", &plan).unwrap();
         assert_eq!(content.system.as_deref(), Some("角色设定"));
+        assert_eq!(content.profile, None);
+        assert!(!content.profile_excluded);
         assert_eq!(content.history.len(), 2);
         assert_eq!(content.history[0].content, "u1");
         assert_eq!(content.history[0].turn_number, 1);
@@ -722,11 +739,65 @@ mod tests {
             }]
         );
 
-        let no_role = RequestContent::from_plan("  \n ", &plan).unwrap();
+        let no_role = RequestContent::from_plan("  \n ", "", &plan).unwrap();
         assert_eq!(no_role.system, None);
+        assert_eq!(no_role.profile, None);
+        assert!(!no_role.profile_excluded);
         assert_eq!(no_role.history, content.history);
         assert_eq!(no_role.current_input, content.current_input);
         assert_eq!(no_role.unselected, content.unselected);
+    }
+
+    #[test]
+    fn request_content_profile_included_excluded_and_not_set_sources() {
+        let mut conversation = Conversation::new();
+        assert_eq!(conversation.begin_new_turn(&"u".repeat(5)), Ok(1));
+        conversation.complete_turn(1, "a".repeat(5)).unwrap();
+        assert_eq!(conversation.begin_new_turn(&"u".repeat(2000)), Ok(2));
+        conversation.complete_turn(2, "a".repeat(3990)).unwrap();
+        assert_eq!(conversation.begin_new_turn("now"), Ok(3));
+
+        let profile = "p".repeat(7);
+        let plan = conversation.context_plan_with_profile(&profile).unwrap();
+        let content = RequestContent::from_plan("  角色  ", &profile, &plan).unwrap();
+        assert_eq!(content.system.as_deref(), Some("角色"));
+        assert_eq!(content.profile.as_deref(), Some(profile.as_str()));
+        assert!(!content.profile_excluded);
+        assert_eq!(content.history.len(), 2);
+        assert_eq!(content.current_input.content, "now");
+        assert_eq!(
+            content.unselected,
+            vec![UnselectedTurns {
+                first_turn: 1,
+                last_turn: 1,
+                reason: UnselectedReason::BudgetStop,
+            }]
+        );
+
+        let excluded_profile = "p".repeat(8);
+        let plan = conversation
+            .context_plan_with_profile(&excluded_profile)
+            .unwrap();
+        let content = RequestContent::from_plan("角色", &excluded_profile, &plan).unwrap();
+        assert_eq!(content.profile, None);
+        assert!(content.profile_excluded);
+        assert!(!format!("{content:?}").contains(&excluded_profile));
+        assert_eq!(content.history.len(), 2);
+
+        let empty_plan = conversation.context_plan().unwrap();
+        let content = RequestContent::from_plan("角色", "", &empty_plan).unwrap();
+        assert_eq!(content.profile, None);
+        assert!(!content.profile_excluded);
+        assert_eq!(content.system.as_deref(), Some("角色"));
+
+        let trimmed_plan = conversation
+            .context_plan_with_profile(&format!("  {profile}  "))
+            .unwrap();
+        let content =
+            RequestContent::from_plan("  \n", &format!("  {profile}  "), &trimmed_plan).unwrap();
+        assert_eq!(content.system, None);
+        assert_eq!(content.profile.as_deref(), Some(profile.as_str()));
+        assert!(!content.profile_excluded);
     }
 
     #[test]

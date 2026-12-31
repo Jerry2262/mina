@@ -9,6 +9,9 @@
 //! - `ChatBridge.selectRole(roleId: Long, settingsVersion: Long): String`：只提交选中角色；
 //!   响应同 save；JNI 调用失败按 Unknown 处理。
 //! - `ChatBridge.recheckSettings(): String`：同步核实后返回摘要；JNI 失败按 unreadable。
+//! - `ChatBridge.readProfile(): String`：读取共享个人档案；JNI 失败按 unreadable。
+//! - `ChatBridge.saveProfile(requestJson: String): String`：原子保存个人档案；
+//!   JNI 调用失败按 Unknown 处理（触发核实）。
 //! - `ChatBridge.send(requestId, attemptId, clearGeneration, roleId, serviceId, credentialVersion,
 //!   endpointUrl, requestBody): Unit`：异步发起并锁定角色/服务/凭据版本；之后恰好一次终态回调。
 //! - `ChatBridge.revokeWrites(upToGeneration, roleIdsCsv, timeoutMs): Boolean`：只撤销/释放所列角色。
@@ -24,7 +27,7 @@ use jni::sys::jlong;
 use jni::{JNIEnv, JavaVM};
 
 use super::controller::{SettingsGateway, TransportGateway};
-use super::protocol::{self, SaveSettingsError, SettingsState};
+use super::protocol::{self, ProfileRead, SaveProfileError, SaveSettingsError, SettingsState};
 
 struct Bridge {
     vm: JavaVM,
@@ -193,6 +196,21 @@ impl SettingsGateway for AndroidSettingsGateway {
             None => SettingsState::Unreadable,
         }
     }
+
+    fn read_profile(&mut self) -> ProfileRead {
+        match call_string_method("readProfile", "()Ljava/lang/String;", &[]) {
+            Some(json) => protocol::parse_profile_read(&json),
+            None => ProfileRead::Unreadable,
+        }
+    }
+
+    fn save_profile(&mut self, profile: &str) -> Result<SettingsState, SaveProfileError> {
+        let request_json = protocol::profile_save_request_json(profile);
+        let Some(json) = call_string_with_arg("saveProfile", &request_json) else {
+            return Err(SaveProfileError::Unknown);
+        };
+        protocol::parse_profile_save_response(&json)
+    }
 }
 
 impl TransportGateway for AndroidTransportGateway {
@@ -314,16 +332,20 @@ fn call_string_method(name: &str, signature: &str, args: &[JValue]) -> Option<St
 }
 
 fn save_settings_string(request_json: &str) -> Option<String> {
+    call_string_with_arg("saveSettings", request_json)
+}
+
+fn call_string_with_arg(method: &str, argument: &str) -> Option<String> {
     with_bridge_call(|env, bridge| {
         let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
-            let argument = env.new_string(request_json)?;
+            let argument = env.new_string(argument)?;
             if env.exception_check()? {
                 let _ = env.exception_clear();
                 return Ok(None);
             }
             let value = env.call_method(
                 bridge,
-                "saveSettings",
+                method,
                 "(Ljava/lang/String;)Ljava/lang/String;",
                 &[JValue::Object(&argument)],
             )?;

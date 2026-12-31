@@ -18,6 +18,8 @@ use super::store::UnavailableReason;
 
 mod settings;
 pub use settings::SettingsPage;
+mod profile;
+pub use profile::ProfilePage;
 
 const STYLE_CSS: &str = include_str!("style.css");
 /// 仅在用户位于底部时跟随最新内容；跟随状态只由底部位置或用户实际向上滚动改变，
@@ -928,6 +930,7 @@ pub fn ChatPage(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct ExpandedSections {
     role: bool,
+    profile: bool,
     history: bool,
     input: bool,
     unselected: bool,
@@ -936,6 +939,7 @@ struct ExpandedSections {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExpandedField {
     Role,
+    Profile,
     History,
     Input,
     Unselected,
@@ -945,6 +949,7 @@ fn toggle_expanded(mut expanded: Signal<ExpandedSections>, field: ExpandedField)
     let mut next = expanded();
     match field {
         ExpandedField::Role => next.role = !next.role,
+        ExpandedField::Profile => next.profile = !next.profile,
         ExpandedField::History => next.history = !next.history,
         ExpandedField::Input => next.input = !next.input,
         ExpandedField::Unselected => next.unselected = !next.unselected,
@@ -1349,14 +1354,39 @@ pub fn RecentRequestsPage(
                 .map(|content| content.current_input.content.as_str())
                 .unwrap_or("");
             let has_role = content.is_some_and(|content| content.system.is_some());
+            let profile_text = content
+                .and_then(|content| content.profile.as_deref())
+                .unwrap_or("");
+            let profile_kind = content.map(recent::profile_source);
+            let profile_included =
+                matches!(profile_kind, Some(recent::ProfileSourceKind::Included));
+            let profile_excluded = matches!(
+                profile_kind,
+                Some(recent::ProfileSourceKind::ExcludedBudget)
+            );
+            let show_profile_row = matches!(
+                profile_kind,
+                Some(recent::ProfileSourceKind::NotSet | recent::ProfileSourceKind::Included)
+            );
+            let profile_label = recent::profile_source_label();
+            let profile_excluded_reason = recent::profile_excluded_reason();
             let has_history = content.is_some_and(|content| !content.history.is_empty());
             let history_status = content
                 .map(|content| recent::history_status(&content.history))
                 .unwrap_or_default();
-            let has_unselected = content.is_some_and(|content| !content.unselected.is_empty());
-            let unselected_status = content
+            let has_history_unselected =
+                content.is_some_and(|content| !content.unselected.is_empty());
+            let has_unselected = profile_excluded || has_history_unselected;
+            let history_unselected_status = content
                 .map(|content| recent::unselected_status(&content.unselected))
                 .unwrap_or_default();
+            let unselected_status = if profile_excluded && has_history_unselected {
+                format!("{profile_excluded_reason}；{history_unselected_status}")
+            } else if profile_excluded {
+                profile_excluded_reason.to_string()
+            } else {
+                history_unselected_status
+            };
             let history_turns: Vec<(u64, Vec<(&'static str, String)>)> = content
                 .map(|content| {
                     recent::history_turns(&content.history)
@@ -1393,6 +1423,11 @@ pub fn RecentRequestsPage(
                 })
                 .unwrap_or_default();
             let role_expanded = if expanded_value.role { "true" } else { "false" };
+            let profile_expanded = if expanded_value.profile {
+                "true"
+            } else {
+                "false"
+            };
             let history_expanded = if expanded_value.history {
                 "true"
             } else {
@@ -1471,6 +1506,40 @@ pub fn RecentRequestsPage(
                                 div { class: "request-row request-row-static",
                                     span { class: "request-row-label", "角色设定" }
                                     span { class: "request-row-status", "未设置" }
+                                }
+                            }
+                            if show_profile_row {
+                                if profile_included {
+                                    button {
+                                        class: "request-row request-row-button",
+                                        r#type: "button",
+                                        aria_expanded: "{profile_expanded}",
+                                        aria_controls: "request-profile-content",
+                                        onclick: move |_| {
+                                            toggle_expanded(expanded, ExpandedField::Profile);
+                                        },
+                                        span { class: "request-row-label", "{profile_label}" }
+                                        span { class: "request-row-status", "已选入" }
+                                        span { class: "request-chevron", aria_hidden: "true",
+                                            if expanded_value.profile {
+                                                {chevron_up()}
+                                            } else {
+                                                {chevron_down()}
+                                            }
+                                        }
+                                    }
+                                    if expanded_value.profile {
+                                        div {
+                                            class: "request-row-content",
+                                            id: "request-profile-content",
+                                            "{profile_text}"
+                                        }
+                                    }
+                                } else {
+                                    div { class: "request-row request-row-static",
+                                        span { class: "request-row-label", "{profile_label}" }
+                                        span { class: "request-row-status", "未设置" }
+                                    }
                                 }
                             }
                             if has_history {
@@ -1579,6 +1648,12 @@ pub fn RecentRequestsPage(
                                     div {
                                         class: "request-unselected-content",
                                         id: "request-unselected-content",
+                                        if profile_excluded {
+                                            div { class: "request-unselected-row request-unselected-row-profile",
+                                                span { class: "request-unselected-range", "{profile_label}" }
+                                                span { class: "request-unselected-reason", "{profile_excluded_reason}" }
+                                            }
+                                        }
                                         for (range, reason) in unselected_rows.iter() {
                                             div {
                                                 key: "{range}",

@@ -4,6 +4,7 @@ pub mod clear;
 pub mod clear_ui;
 pub mod controller;
 pub mod conversation;
+pub mod profile_ui;
 pub mod protocol;
 pub mod requests;
 pub mod settings_ui;
@@ -14,12 +15,14 @@ pub use self::clear::{
     ClearState,
 };
 pub use self::controller::{
-    ChatSnapshot, RecheckRolesOutcome, RetryOutcome, RetryRejection, RoleSaveOutcome,
-    RoleSaveRejection, SendOutcome, SendRejection, SwitchOutcome, SwitchRejection,
+    ChatSnapshot, ProfileReadOutcome, ProfileSaveOutcome, ProfileSaveRejection,
+    RecheckRolesOutcome, RetryOutcome, RetryRejection, RoleSaveOutcome, RoleSaveRejection,
+    SendOutcome, SendRejection, SwitchOutcome, SwitchRejection,
 };
 pub use self::protocol::{
-    Avatar, ReasoningEffort, RoleSaveDraft, RoleSummary, SaveSettingsError, ServiceChoice,
-    ServiceSummary, SettingsError, SettingsState, SettingsSummary,
+    Avatar, ProfileError, ProfileRead, ReasoningEffort, RoleSaveDraft, RoleSummary,
+    SaveProfileError, SaveSettingsError, ServiceChoice, ServiceSummary, SettingsError,
+    SettingsState, SettingsSummary,
 };
 pub use self::requests::RequestScopeToken;
 
@@ -44,8 +47,8 @@ pub mod recent {
     use super::conversation::{ErrorCode, PlannedMessage, Role, UnselectedReason, UnselectedTurns};
     use super::protocol::ReasoningEffort;
     use super::requests::{
-        AttemptSequence, HandoverState, RequestList, RequestParams, RequestRecord, RequestResult,
-        RequestSummary, SendStage, ServiceCategory, MAX_REQUESTS_PER_TIMELINE,
+        AttemptSequence, HandoverState, RequestContent, RequestList, RequestParams, RequestRecord,
+        RequestResult, RequestSummary, SendStage, ServiceCategory, MAX_REQUESTS_PER_TIMELINE,
     };
 
     /// 当前选中的尝试；保留轮次与受理时固定的尝试序号，供记录不可用时继续显示。
@@ -114,6 +117,32 @@ pub mod recent {
             Some(text) => format!("第 {turn_number} 轮 · {text}"),
             None => format!("第 {turn_number} 轮"),
         }
+    }
+
+    /// #26 共享档案来源的三态；不读取当前设置，只依据请求记录的实发内容。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ProfileSourceKind {
+        NotSet,
+        Included,
+        ExcludedBudget,
+    }
+
+    pub fn profile_source(content: &RequestContent) -> ProfileSourceKind {
+        if content.profile.is_some() {
+            ProfileSourceKind::Included
+        } else if content.profile_excluded {
+            ProfileSourceKind::ExcludedBudget
+        } else {
+            ProfileSourceKind::NotSet
+        }
+    }
+
+    pub fn profile_source_label() -> &'static str {
+        "共享档案（system）"
+    }
+
+    pub fn profile_excluded_reason() -> &'static str {
+        "预算不足"
     }
 
     pub fn selection_for(summary: &RequestSummary) -> Selection {
@@ -443,6 +472,8 @@ pub mod recent {
         fn content() -> RequestContent {
             RequestContent {
                 system: Some("先问我一句。".to_string()),
+                profile: None,
+                profile_excluded: false,
                 history: Vec::new(),
                 current_input: PlannedMessage {
                     role: Role::User,
@@ -902,6 +933,21 @@ pub mod recent {
         fn retention_text_uses_limit() {
             assert_eq!(retention_text(), "仅保留本次运行中最近 10 次尝试");
         }
+
+        #[test]
+        fn profile_source_distinguishes_not_set_included_and_excluded() {
+            assert_eq!(profile_source(&content()), ProfileSourceKind::NotSet);
+            let mut included = content();
+            included.profile = Some("档案正文".to_string());
+            assert_eq!(profile_source(&included), ProfileSourceKind::Included);
+            let mut excluded = content();
+            excluded.profile = None;
+            excluded.profile_excluded = true;
+            assert_eq!(profile_source(&excluded), ProfileSourceKind::ExcludedBudget);
+            assert_eq!(profile_source_label(), "共享档案（system）");
+            assert_eq!(profile_excluded_reason(), "预算不足");
+            assert!(!format!("{excluded:?}").contains("档案正文"));
+        }
     }
 }
 
@@ -911,7 +957,7 @@ mod android;
 mod ui;
 
 #[cfg(target_os = "android")]
-pub use ui::{ChatPage, RecentRequestsPage, SettingsPage};
+pub use ui::{ChatPage, ProfilePage, RecentRequestsPage, SettingsPage};
 
 #[cfg(target_os = "android")]
 use std::sync::{Arc, Mutex, OnceLock};
@@ -961,6 +1007,13 @@ enum Command {
     SaveRole {
         draft: RoleSaveDraft,
         reply: oneshot::Sender<RoleSaveOutcome>,
+    },
+    Profile {
+        reply: oneshot::Sender<ProfileReadOutcome>,
+    },
+    SaveProfile {
+        text: String,
+        reply: oneshot::Sender<ProfileSaveOutcome>,
     },
     Clear {
         action: ClearAction,
@@ -1154,6 +1207,20 @@ fn worker_loop(
             Command::SaveRole { draft, reply } => {
                 let outcome = controller.request_save_role(draft);
                 publish_snapshot(&hub, &mut last_sent, &controller);
+                let _ = reply.send(outcome);
+            }
+            Command::Profile { reply } => {
+                let outcome = controller.request_profile();
+                if controller.snapshot() != last_sent {
+                    publish_snapshot(&hub, &mut last_sent, &controller);
+                }
+                let _ = reply.send(outcome);
+            }
+            Command::SaveProfile { text, reply } => {
+                let outcome = controller.request_save_profile(text);
+                if controller.snapshot() != last_sent {
+                    publish_snapshot(&hub, &mut last_sent, &controller);
+                }
                 let _ = reply.send(outcome);
             }
             Command::Clear {
@@ -1405,6 +1472,34 @@ pub fn request_save_role(draft: RoleSaveDraft) -> oneshot::Receiver<RoleSaveOutc
         }
         None => {
             let _ = reply.send(RoleSaveOutcome::Rejected(RoleSaveRejection::Busy));
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_profile() -> oneshot::Receiver<ProfileReadOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::Profile { reply });
+        }
+        None => {
+            let _ = reply.send(ProfileReadOutcome::Unavailable);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_save_profile(text: String) -> oneshot::Receiver<ProfileSaveOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::SaveProfile { text, reply });
+        }
+        None => {
+            let _ = reply.send(ProfileSaveOutcome::Busy);
         }
     }
     rx

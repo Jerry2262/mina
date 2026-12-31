@@ -45,6 +45,7 @@ internal data class ChatSettings(
     val roles: List<ChatRole>,
     val services: List<ChatService>,
     val streamEnabled: Boolean,
+    val profile: String = "",
 ) {
     fun role(id: Long): ChatRole? = roles.firstOrNull { it.id == id }
 
@@ -89,6 +90,53 @@ internal class ChatSettingsStore(
 
     fun save(requestJson: String): String = synchronized(lock) {
         saveLocked(requestJson)
+    }
+
+    /** 只读当前已保存个人档案；不写盘、不同步、不读取临时文件。 */
+    fun readProfile(): String = synchronized(lock) {
+        when (val state = readState()) {
+            State.Missing -> summaryState("missing")
+            State.Unreadable -> summaryState("unreadable")
+            State.Newer -> summaryState("newer")
+            is State.Ok -> JSONObject()
+                .put("state", "ok")
+                .put("profile", state.settings.profile)
+                .toString()
+        }
+    }
+
+    /** 仅更新个人档案与 settings_version，完整保留角色、服务、选中项、流式开关与密钥。 */
+    fun saveProfile(requestJson: String): String = synchronized(lock) {
+        val state = readState()
+        when (state) {
+            State.Unreadable -> return failure("unreadable")
+            State.Newer -> return failure("newer")
+            else -> {}
+        }
+        val json = try {
+            JSONObject(requestJson)
+        } catch (_: Throwable) {
+            return failure("invalid")
+        }
+        if (!json.has("profile")) return failure("invalid")
+        val rawProfile = json.opt("profile") as? String ?: return failure("invalid")
+        val profile = when (val normalized = ChatRules.normalizeProfile(rawProfile)) {
+            is ChatRules.ProfileResult.Valid -> normalized.value
+            ChatRules.ProfileResult.TooLong -> return failure("profile_too_long")
+            ChatRules.ProfileResult.Invalid -> return failure("profile_invalid")
+        }
+        return when (state) {
+            State.Missing -> {
+                val next = defaultSettings().copy(profile = profile, settingsVersion = 1)
+                writeResult(requireExistingKey = false, settings = next)
+            }
+            is State.Ok -> {
+                val current = state.settings
+                val next = current.copy(profile = profile, settingsVersion = current.settingsVersion + 1)
+                writeResult(requireExistingKey = true, settings = next)
+            }
+            else -> failure("unreadable")
+        }
     }
 
     fun selectRole(roleId: Long, settingsVersion: Long): String = synchronized(lock) {
@@ -273,6 +321,7 @@ internal class ChatSettingsStore(
                 ),
             ),
             streamEnabled = streamEnabled,
+            profile = "",
         )
     }
 
@@ -369,12 +418,19 @@ internal class ChatSettingsStore(
                 if (!ChatRules.isReasoningEffortTarget(service.baseUrl, role.model)) return null
             }
         }
+        val profile = (json.opt("profile") as? String)?.let { raw ->
+            when (val normalized = ChatRules.normalizeProfile(raw)) {
+                is ChatRules.ProfileResult.Valid -> normalized.value
+                else -> ""
+            }
+        } ?: ""
         return ChatSettings(
             settingsVersion = settingsVersion,
             selectedRoleId = selectedRoleId,
             roles = roles,
             services = services,
             streamEnabled = streamEnabled,
+            profile = profile,
         )
     }
 
@@ -410,6 +466,7 @@ internal class ChatSettingsStore(
             .put("roles", roles)
             .put("services", services)
             .put("stream_enabled", settings.streamEnabled)
+            .put("profile", settings.profile)
             .toString()
             .toByteArray(Charsets.UTF_8)
     }
@@ -667,6 +724,7 @@ internal class ChatSettingsStore(
                 roles = roles,
                 services = services,
                 streamEnabled = streamEnabled,
+                profile = current.profile,
             ),
         )
     }
@@ -746,6 +804,7 @@ internal class ChatSettingsStore(
         ),
         services = emptyList(),
         streamEnabled = true,
+        profile = "",
     )
 
     private sealed interface ApplyResult {

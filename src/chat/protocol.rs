@@ -17,6 +17,8 @@ pub const MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_STREAM_CONTENT_BYTES: usize = 256 * 1024;
 /// 角色设定上限（Unicode 标量值）。
 pub const MAX_ROLE_CHARS: usize = 2000;
+/// 个人档案上限（Unicode 标量值）。
+pub const MAX_PROFILE_CHARS: usize = 1000;
 
 /// 思考强度档位；只允许 low/high/max，严格区分大小写且不 trim。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +396,106 @@ pub fn normalize_role_prompt(input: &str) -> Result<String, SettingsError> {
         return Err(SettingsError::RoleInvalid);
     }
     Ok(trimmed.to_string())
+}
+
+/// 个人档案校验与规范化：裁剪首尾空白 → 全空白清空 → 长度（Unicode 标量）→ 控制字符。
+/// 仅允许 LF/CR/制表符作为控制字符；长度错误优先于控制字符错误。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileError {
+    TooLong,
+    Invalid,
+}
+
+pub fn normalize_profile(input: &str) -> Result<String, ProfileError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().count() > MAX_PROFILE_CHARS {
+        return Err(ProfileError::TooLong);
+    }
+    if trimmed
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+    {
+        return Err(ProfileError::Invalid);
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 个人档案读取结果；`ok`/`missing` 映射为空串文本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileRead {
+    Text(String),
+    Unreadable,
+    Newer,
+}
+
+pub fn parse_profile_read(json: &str) -> ProfileRead {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return ProfileRead::Unreadable;
+    };
+    let Some(object) = value.as_object() else {
+        return ProfileRead::Unreadable;
+    };
+    let Some(state) = object.get("state").and_then(serde_json::Value::as_str) else {
+        return ProfileRead::Unreadable;
+    };
+    match state {
+        "ok" => match object.get("profile") {
+            Some(serde_json::Value::String(text)) => ProfileRead::Text(text.clone()),
+            None | Some(_) => ProfileRead::Unreadable,
+        },
+        "missing" => ProfileRead::Text(String::new()),
+        "unreadable" => ProfileRead::Unreadable,
+        "newer" => ProfileRead::Newer,
+        _ => ProfileRead::Unreadable,
+    }
+}
+
+/// 个人档案保存错误码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveProfileError {
+    TooLong,
+    Invalid,
+    Storage,
+    Unknown,
+    Unreadable,
+    Newer,
+}
+
+/// 生成个人档案保存请求 JSON；只含 profile 字段。
+pub fn profile_save_request_json(profile: &str) -> String {
+    serde_json::json!({"profile": profile}).to_string()
+}
+
+/// 解析 `saveProfile` 响应；成功复用设置摘要解析，畸形按存储失败处理。
+pub fn parse_profile_save_response(json: &str) -> Result<SettingsState, SaveProfileError> {
+    #[derive(Deserialize)]
+    struct Raw {
+        ok: bool,
+        summary: Option<serde_json::Value>,
+        error: Option<String>,
+    }
+    let raw: Raw = serde_json::from_str(json).map_err(|_| SaveProfileError::Storage)?;
+    if raw.ok {
+        let summary = raw.summary.ok_or(SaveProfileError::Storage)?;
+        match summary_from_value(summary) {
+            SettingsState::Ok(summary) => Ok(SettingsState::Ok(summary)),
+            SettingsState::Missing(summary) => Ok(SettingsState::Missing(summary)),
+            SettingsState::Unreadable => Err(SaveProfileError::Unreadable),
+            SettingsState::Newer => Err(SaveProfileError::Newer),
+        }
+    } else {
+        Err(match raw.error.as_deref() {
+            Some("profile_too_long") => SaveProfileError::TooLong,
+            Some("profile_invalid") | Some("invalid") => SaveProfileError::Invalid,
+            Some("unknown") => SaveProfileError::Unknown,
+            Some("unreadable") => SaveProfileError::Unreadable,
+            Some("newer") => SaveProfileError::Newer,
+            _ => SaveProfileError::Storage,
+        })
+    }
 }
 
 /// 目标配置：按现有规则规范化后，基础地址精确为官方地址且模型精确为 deepseek-flash。
@@ -908,6 +1010,7 @@ pub fn build_request_body(
     stream: bool,
     reasoning_effort: Option<ReasoningEffort>,
     role_prompt: &str,
+    profile: Option<&str>,
 ) -> Result<String, ErrorCode> {
     #[derive(Serialize)]
     struct Body<'a> {
@@ -928,11 +1031,20 @@ pub fn build_request_body(
         None
     };
     let role_prompt = role_prompt.trim();
-    let mut messages = Vec::with_capacity(context.len() + usize::from(!role_prompt.is_empty()));
+    let profile = profile.map(str::trim).filter(|text| !text.is_empty());
+    let mut messages = Vec::with_capacity(
+        context.len() + usize::from(!role_prompt.is_empty()) + usize::from(profile.is_some()),
+    );
     if !role_prompt.is_empty() {
         messages.push(BodyMessage {
             role: "system",
             content: role_prompt,
+        });
+    }
+    if let Some(profile) = profile {
+        messages.push(BodyMessage {
+            role: "system",
+            content: profile,
         });
     }
     messages.extend(context.iter().map(|message| BodyMessage {
@@ -1729,8 +1841,8 @@ mod tests {
                 content: "again".to_string(),
             },
         ];
-        let body =
-            build_request_body("https://a.example/v1", "m", &context, false, None, "").unwrap();
+        let body = build_request_body("https://a.example/v1", "m", &context, false, None, "", None)
+            .unwrap();
         assert_eq!(
             body,
             r#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"again"}],"stream":false}"#
@@ -1748,7 +1860,8 @@ mod tests {
         }
         // 流式请求保留 stream:true；非目标默认配置不带档位。
         let streaming =
-            build_request_body("https://a.example/v1", "m", &context, true, None, "").unwrap();
+            build_request_body("https://a.example/v1", "m", &context, true, None, "", None)
+                .unwrap();
         assert_eq!(
             streaming,
             r#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"again"}],"stream":true}"#
@@ -1774,6 +1887,7 @@ mod tests {
                     stream,
                     Some(effort),
                     "",
+                    None,
                 )
                 .unwrap();
                 let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1808,6 +1922,7 @@ mod tests {
                 stream,
                 None,
                 "",
+                None,
             )
             .unwrap();
             let value: serde_json::Value = serde_json::from_str(&default_target).unwrap();
@@ -1831,6 +1946,7 @@ mod tests {
                     stream,
                     Some(ReasoningEffort::Max),
                     "",
+                    None,
                 )
                 .unwrap();
                 let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1856,6 +1972,7 @@ mod tests {
             false,
             None,
             "",
+            None,
         )
         .unwrap();
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1874,7 +1991,8 @@ mod tests {
             }],
             true,
             None,
-            ""
+            "",
+            None
         )
         .is_ok());
         let too_big = "x".repeat(66_000);
@@ -1888,7 +2006,8 @@ mod tests {
                 }],
                 true,
                 None,
-                ""
+                "",
+                None
             ),
             Err(ErrorCode::TooLarge)
         );
@@ -2481,8 +2600,16 @@ mod tests {
             },
         ];
         for role in ["", " \t\n\r ", "\u{3000}"] {
-            let body = build_request_body("https://a.example/v1", "m", &context, false, None, role)
-                .unwrap();
+            let body = build_request_body(
+                "https://a.example/v1",
+                "m",
+                &context,
+                false,
+                None,
+                role,
+                None,
+            )
+            .unwrap();
             let value: serde_json::Value = serde_json::from_str(&body).unwrap();
             let messages = value["messages"].as_array().unwrap();
             assert_eq!(messages.len(), 3, "{role:?}");
@@ -2499,6 +2626,7 @@ mod tests {
             false,
             None,
             "  温和\n简洁\t助手  ",
+            None,
         )
         .unwrap();
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2549,6 +2677,7 @@ mod tests {
                 stream,
                 None,
                 role,
+                None,
             )
             .unwrap();
             let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2582,6 +2711,7 @@ mod tests {
                     stream,
                     Some(effort),
                     role,
+                    None,
                 )
                 .unwrap();
                 let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2606,6 +2736,7 @@ mod tests {
                     stream,
                     Some(ReasoningEffort::Max),
                     role,
+                    None,
                 )
                 .unwrap();
                 let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2627,6 +2758,7 @@ mod tests {
                     stream,
                     Some(ReasoningEffort::High),
                     role,
+                    None,
                 )
                 .unwrap();
                 let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2664,6 +2796,7 @@ mod tests {
             true,
             Some(ReasoningEffort::High),
             &role,
+            None,
         )
         .unwrap();
         assert!(body.len() < MAX_REQUEST_BODY_BYTES);
@@ -2705,6 +2838,7 @@ mod tests {
             true,
             None,
             &role,
+            None,
         )
         .unwrap();
         assert!(body.len() < MAX_REQUEST_BODY_BYTES);
@@ -2714,9 +2848,16 @@ mod tests {
             role: Role::User,
             content: "x".repeat(65_000),
         }];
-        assert!(
-            build_request_body("https://a.example/v1", "m", &large_context, true, None, "").is_ok()
-        );
+        assert!(build_request_body(
+            "https://a.example/v1",
+            "m",
+            &large_context,
+            true,
+            None,
+            "",
+            None
+        )
+        .is_ok());
         assert_eq!(
             build_request_body(
                 "https://a.example/v1",
@@ -2724,7 +2865,8 @@ mod tests {
                 &large_context,
                 true,
                 None,
-                &"r".repeat(MAX_ROLE_CHARS)
+                &"r".repeat(MAX_ROLE_CHARS),
+                None
             ),
             Err(ErrorCode::TooLarge)
         );
@@ -3440,5 +3582,309 @@ mod role_settings_tests {
         assert!(missing.summary().is_some());
         assert_eq!(missing.role(0).unwrap().name, "mina");
         assert_eq!(missing.service(1), None);
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use crate::chat::conversation::Role;
+
+    fn summary_json() -> &'static str {
+        r#"{"state":"ok","settingsVersion":4,"selectedRoleId":1,"streamEnabled":true,"selectedRolePrompt":"温和","roles":[{"id":0,"name":"mina","avatar":"sun","model":"deepseek-flash","reasoningEffort":null,"serviceId":null},{"id":1,"name":"阿禾","avatar":"moon","model":"deepseek-flash","reasoningEffort":"high","serviceId":1}],"services":[{"id":1,"baseUrl":"https://api.deepseek.com","source":"https://api.deepseek.com","hasKey":true,"credentialVersion":2}]}"#
+    }
+
+    #[test]
+    fn normalize_profile_matches_kotlin_vectors() {
+        assert_eq!(normalize_profile(""), Ok(String::new()));
+        assert_eq!(normalize_profile(" \t\r\n\u{3000}"), Ok(String::new()));
+        assert_eq!(normalize_profile("\u{2028}\u{2029}"), Ok(String::new()));
+        assert_eq!(
+            normalize_profile(&" ".repeat(MAX_PROFILE_CHARS + 1)),
+            Ok(String::new())
+        );
+        assert_eq!(
+            normalize_profile("\u{0085}档案\u{0085}"),
+            Ok("档案".to_string())
+        );
+        assert_eq!(
+            normalize_profile("  阿禾\n简洁\t助手  "),
+            Ok("阿禾\n简洁\t助手".to_string())
+        );
+        let max = "你".repeat(MAX_PROFILE_CHARS);
+        assert_eq!(normalize_profile(&max), Ok(max));
+        assert_eq!(
+            normalize_profile(&"你".repeat(MAX_PROFILE_CHARS + 1)),
+            Err(ProfileError::TooLong)
+        );
+        let max_emoji = "😀".repeat(MAX_PROFILE_CHARS);
+        assert_eq!(normalize_profile(&max_emoji), Ok(max_emoji));
+        assert_eq!(
+            normalize_profile(&"😀".repeat(MAX_PROFILE_CHARS + 1)),
+            Err(ProfileError::TooLong)
+        );
+        assert_eq!(
+            normalize_profile("允许\u{2028}行分隔\u{2029}段分隔"),
+            Ok("允许\u{2028}行分隔\u{2029}段分隔".to_string())
+        );
+        for invalid in ["a\u{0000}b", "a\u{0007}b", "a\u{007F}b", "a\u{0085}b"] {
+            assert_eq!(
+                normalize_profile(invalid),
+                Err(ProfileError::Invalid),
+                "{invalid:?}"
+            );
+        }
+        // 长度错误优先于控制字符错误。
+        let long_control = format!("a\u{0007}{}", "b".repeat(MAX_PROFILE_CHARS));
+        assert_eq!(normalize_profile(&long_control), Err(ProfileError::TooLong));
+    }
+
+    #[test]
+    fn parse_profile_read_maps_states_and_shapes() {
+        assert_eq!(
+            parse_profile_read(r#"{"state":"ok","profile":"档案\n内容"}"#),
+            ProfileRead::Text("档案\n内容".to_string())
+        );
+        assert_eq!(
+            parse_profile_read(r#"{"state":"ok","profile":""}"#),
+            ProfileRead::Text(String::new())
+        );
+        assert_eq!(
+            parse_profile_read(r#"{"state":"ok"}"#),
+            ProfileRead::Unreadable
+        );
+        assert_eq!(
+            parse_profile_read(r#"{"state":"missing"}"#),
+            ProfileRead::Text(String::new())
+        );
+        assert_eq!(
+            parse_profile_read(r#"{"state":"unreadable"}"#),
+            ProfileRead::Unreadable
+        );
+        assert_eq!(
+            parse_profile_read(r#"{"state":"newer"}"#),
+            ProfileRead::Newer
+        );
+        assert_eq!(parse_profile_read("not json"), ProfileRead::Unreadable);
+        assert_eq!(
+            parse_profile_read(r#"{"state":"ok","profile":5}"#),
+            ProfileRead::Unreadable
+        );
+        assert_eq!(
+            parse_profile_read(r#"{"profile":"x"}"#),
+            ProfileRead::Unreadable
+        );
+    }
+
+    #[test]
+    fn profile_save_request_json_escapes_and_parses() {
+        let json = profile_save_request_json("行1\n\"引号\"\\");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value, serde_json::json!({"profile": "行1\n\"引号\"\\"}));
+        let empty: serde_json::Value =
+            serde_json::from_str(&profile_save_request_json("")).unwrap();
+        assert_eq!(empty, serde_json::json!({"profile": ""}));
+    }
+
+    #[test]
+    fn parse_profile_save_response_maps_codes_and_summaries() {
+        let ok = format!(r#"{{"ok":true,"summary":{}}}"#, summary_json());
+        assert!(matches!(
+            parse_profile_save_response(&ok),
+            Ok(SettingsState::Ok(_))
+        ));
+        assert!(matches!(
+            parse_profile_save_response(r#"{"ok":true,"summary":{"state":"missing"}}"#),
+            Ok(SettingsState::Missing(_))
+        ));
+        assert_eq!(
+            parse_profile_save_response(r#"{"ok":true}"#),
+            Err(SaveProfileError::Storage)
+        );
+        assert_eq!(
+            parse_profile_save_response("not json"),
+            Err(SaveProfileError::Storage)
+        );
+        for (wire, expected) in [
+            ("profile_too_long", SaveProfileError::TooLong),
+            ("profile_invalid", SaveProfileError::Invalid),
+            ("invalid", SaveProfileError::Invalid),
+            ("storage", SaveProfileError::Storage),
+            ("unknown", SaveProfileError::Unknown),
+            ("unreadable", SaveProfileError::Unreadable),
+            ("newer", SaveProfileError::Newer),
+            ("future_error", SaveProfileError::Storage),
+        ] {
+            assert_eq!(
+                parse_profile_save_response(&format!(r#"{{"ok":false,"error":"{wire}"}}"#)),
+                Err(expected),
+                "{wire}"
+            );
+        }
+        assert_eq!(
+            parse_profile_save_response(r#"{"ok":true,"summary":{"state":"newer"}}"#),
+            Err(SaveProfileError::Newer)
+        );
+        assert_eq!(
+            parse_profile_save_response(r#"{"ok":true,"summary":{"state":"unreadable"}}"#),
+            Err(SaveProfileError::Unreadable)
+        );
+    }
+
+    #[test]
+    fn request_body_places_profile_after_role_and_before_context() {
+        let context = vec![ContextMessage {
+            role: Role::User,
+            content: "hi".to_string(),
+        }];
+        let body = build_request_body(
+            "https://a.example/v1",
+            "m",
+            &context,
+            false,
+            None,
+            "  角色设定  ",
+            Some("  共享档案\n "),
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            value["messages"],
+            serde_json::json!([
+                {"role": "system", "content": "角色设定"},
+                {"role": "system", "content": "共享档案"},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+        assert_eq!(value.as_object().unwrap().len(), 3);
+
+        let body = build_request_body(
+            "https://a.example/v1",
+            "m",
+            &context,
+            false,
+            None,
+            "  ",
+            Some("档案"),
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            value["messages"],
+            serde_json::json!([
+                {"role": "system", "content": "档案"},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+
+        for profile in [None, Some(""), Some(" \t\n")] {
+            let body = build_request_body(
+                "https://a.example/v1",
+                "m",
+                &context,
+                false,
+                None,
+                "角色",
+                profile,
+            )
+            .unwrap();
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                value["messages"],
+                serde_json::json!([
+                    {"role": "system", "content": "角色"},
+                    {"role": "user", "content": "hi"}
+                ])
+            );
+        }
+        let body = build_request_body(
+            "https://a.example/v1",
+            "m",
+            &context,
+            false,
+            None,
+            " \t",
+            Some(" \n"),
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            value["messages"],
+            serde_json::json!([{"role": "user", "content": "hi"}])
+        );
+    }
+
+    #[test]
+    fn request_body_role_profile_and_worst_case_context_fit_64k() {
+        let context = vec![
+            ContextMessage {
+                role: Role::User,
+                content: "\0".repeat(2000),
+            },
+            ContextMessage {
+                role: Role::Assistant,
+                content: "\0".repeat(2000),
+            },
+            ContextMessage {
+                role: Role::User,
+                content: "\0".repeat(2000),
+            },
+        ];
+        let role = "\0".repeat(MAX_ROLE_CHARS);
+        let profile = "\0".repeat(MAX_PROFILE_CHARS);
+        let body = build_request_body(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            &context,
+            true,
+            Some(ReasoningEffort::High),
+            &role,
+            Some(&profile),
+        )
+        .unwrap();
+        assert!(body.len() < MAX_REQUEST_BODY_BYTES);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(
+            messages[0]["content"].as_str().unwrap().len(),
+            MAX_ROLE_CHARS
+        );
+        assert_eq!(messages[1]["role"], "system");
+        assert_eq!(
+            messages[1]["content"].as_str().unwrap().len(),
+            MAX_PROFILE_CHARS
+        );
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[4]["role"], "user");
+        assert_eq!(value["stream"], true);
+        assert_eq!(value["reasoning_effort"], "high");
+
+        let emoji_context = vec![
+            ContextMessage {
+                role: Role::User,
+                content: "😀".repeat(2000),
+            },
+            ContextMessage {
+                role: Role::Assistant,
+                content: "😀".repeat(2000),
+            },
+            ContextMessage {
+                role: Role::User,
+                content: "😀".repeat(2000),
+            },
+        ];
+        let body = build_request_body(
+            "https://api.deepseek.com",
+            "deepseek-flash",
+            &emoji_context,
+            true,
+            Some(ReasoningEffort::Max),
+            &"😀".repeat(MAX_ROLE_CHARS),
+            Some(&"😀".repeat(MAX_PROFILE_CHARS)),
+        )
+        .unwrap();
+        assert!(body.len() < MAX_REQUEST_BODY_BYTES);
     }
 }
