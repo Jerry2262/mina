@@ -14,8 +14,8 @@ use crate::chat::clear_ui::{
 use crate::chat::{
     request_clear, request_recheck_clear, request_recheck_roles, request_retry_clear,
     request_switch_role, Avatar, ChatPage, ChatSnapshot, ClearBlockReason, ClearOutcome,
-    ClearResult, ClearScope, ClearScopeKind, ClearState, RecentRequestsPage, RecheckRolesOutcome,
-    RoleSummary, SettingsPage, SettingsState, SwitchOutcome, SwitchRejection,
+    ClearResult, ClearScope, ClearScopeKind, ClearState, ProfilePage, RecentRequestsPage,
+    RecheckRolesOutcome, RoleSummary, SettingsPage, SettingsState, SwitchOutcome, SwitchRejection,
 };
 use crate::platform;
 
@@ -25,13 +25,14 @@ const STYLE_CSS: &str = include_str!("style.css");
 /// 菜单/角色列表打开、清除确认流程打开或处于设置页/最近请求页时为 true；
 /// 根对话页且无浮层时为 false。
 static BACK_CONSUMED: AtomicBool = AtomicBool::new(false);
-/// 设置保存中：系统返回仍被消费，但不投递返回事件，避免保存失败后误离开设置页。
+/// 设置/个人档案保存中：系统返回仍被消费，但不投递返回事件，避免保存失败后误离开页面。
 static SETTINGS_SAVING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Chat,
     Settings,
+    Profile,
     RecentRequests,
 }
 
@@ -110,6 +111,7 @@ fn return_to_chat(
     mut recent_layer_open: Signal<bool>,
     mut settings_creating: Signal<bool>,
     mut settings_saving: Signal<bool>,
+    mut profile_saving: Signal<bool>,
     mut role_notice: Signal<Option<String>>,
     return_focus: FocusOnReturn,
 ) {
@@ -117,6 +119,7 @@ fn return_to_chat(
     BACK_CONSUMED.store(false, Ordering::SeqCst);
     SETTINGS_SAVING.store(false, Ordering::SeqCst);
     settings_saving.set(false);
+    profile_saving.set(false);
     recent_layer_open.set(false);
     settings_creating.set(false);
     role_notice.set(None);
@@ -153,9 +156,36 @@ fn open_settings_page(
     focus_more_pending.set(false);
     focus_role_pending.set(false);
     settings_saving.set(false);
+    SETTINGS_SAVING.store(false, Ordering::SeqCst);
     settings_creating.set(creating);
     settings_return_focus.set(return_focus);
     page.set(Page::Settings);
+    BACK_CONSUMED.store(true, Ordering::SeqCst);
+}
+
+fn open_profile_page(
+    mut page: Signal<Page>,
+    mut menu_open: Signal<bool>,
+    mut role_list_open: Signal<bool>,
+    mut profile_saving: Signal<bool>,
+    mut clear_unstarted_notice: Signal<bool>,
+    mut clear_success_notice: Signal<bool>,
+    mut clear_success_scope: Signal<Option<ClearScope>>,
+    mut role_notice: Signal<Option<String>>,
+    mut focus_more_pending: Signal<bool>,
+    mut focus_role_pending: Signal<bool>,
+) {
+    menu_open.set(false);
+    role_list_open.set(false);
+    clear_unstarted_notice.set(false);
+    clear_success_notice.set(false);
+    clear_success_scope.set(None);
+    role_notice.set(None);
+    focus_more_pending.set(false);
+    focus_role_pending.set(false);
+    profile_saving.set(false);
+    SETTINGS_SAVING.store(false, Ordering::SeqCst);
+    page.set(Page::Profile);
     BACK_CONSUMED.store(true, Ordering::SeqCst);
 }
 
@@ -739,11 +769,11 @@ fn ClearFlowDialog(
         div { id: "clear-flow-desc", class: "clear-dialog-body",
             if is_all {
                 p { "将删除所有角色的聊天、草稿、失败和未完成轮次、最近请求及全部历史衍生数据，无法恢复。" }
-                p { "保留角色、设定、模型配置与密钥。" }
+                p { "保留角色、设定、个人档案、模型配置与密钥。" }
                 p { "已发送给外部服务的数据无法撤回。" }
             } else {
                 p { "将删除{current_name}的聊天、草稿、失败和未完成轮次、最近请求及相关副本，无法恢复。" }
-                p { "保留角色、设定、模型配置与密钥。其他角色的历史不变。" }
+                p { "保留角色、设定、个人档案、模型配置与密钥。其他角色的历史不变。" }
                 p { "已发送给外部服务的数据无法撤回。" }
             }
             if !selected_reason.is_empty() {
@@ -888,6 +918,7 @@ pub fn app() -> Element {
     let mut clear_dialog_open = use_signal(|| false);
     let mut recent_layer_open = use_signal(|| false);
     let mut settings_saving = use_signal(|| false);
+    let mut profile_saving = use_signal(|| false);
     let mut settings_creating = use_signal(|| false);
     let settings_return_focus = use_signal(|| FocusOnReturn::More);
     let sending = use_signal(|| false);
@@ -960,6 +991,9 @@ pub fn app() -> Element {
                 } else if page() == Page::Settings && !settings_saving() {
                     // 设置保存中忽略返回；其余交给设置页按未提交更改/保存中规则处理。
                     back_request.set(back_request() + 1);
+                } else if page() == Page::Profile && !profile_saving() {
+                    // 个人档案保存中忽略返回；其余交给页面按无未保存确认/读取中可离开规则处理。
+                    back_request.set(back_request() + 1);
                 } else if page() == Page::RecentRequests {
                     if recent_layer_open() {
                         recent_layer_open.set(false);
@@ -971,6 +1005,7 @@ pub fn app() -> Element {
                             recent_layer_open,
                             settings_creating,
                             settings_saving,
+                            profile_saving,
                             role_notice,
                             FocusOnReturn::More,
                         );
@@ -1051,7 +1086,7 @@ pub fn app() -> Element {
         }
     });
 
-    // 设置异常时关闭角色列表并退出设置/最近请求页，由异常页接管；不中止在途请求。
+    // 设置异常时关闭角色列表并退出设置/个人档案/最近请求页，由异常页接管；不中止在途请求。
     let previous_settings_exception = use_hook(|| Rc::new(Cell::new(false)));
     use_effect(move || {
         let snap = chat_snapshot();
@@ -1071,11 +1106,13 @@ pub fn app() -> Element {
                 role_list_open.set(false);
             }
             role_notice.set(None);
-            if page() == Page::Settings || page() == Page::RecentRequests {
+            if page() == Page::Settings || page() == Page::Profile || page() == Page::RecentRequests
+            {
                 page.set(Page::Chat);
                 recent_layer_open.set(false);
                 settings_creating.set(false);
                 settings_saving.set(false);
+                profile_saving.set(false);
                 SETTINGS_SAVING.store(false, Ordering::SeqCst);
                 focus_more_pending.set(false);
                 focus_role_pending.set(false);
@@ -1145,8 +1182,9 @@ pub fn app() -> Element {
     let menu_is_open = menu_open();
     let role_list_is_open = role_list_open();
     let is_settings = page() == Page::Settings;
+    let is_profile = page() == Page::Profile;
     let is_recent = page() == Page::RecentRequests;
-    let shell_hidden = is_settings || is_recent;
+    let shell_hidden = is_settings || is_profile || is_recent;
     let shell_class = if shell_hidden {
         "app-shell app-shell-hidden"
     } else {
@@ -1717,6 +1755,43 @@ pub fn app() -> Element {
                         button {
                             class: "menu-item",
                             role: "menuitem",
+                            disabled: !settings_enabled,
+                            aria_disabled: "{settings_disabled}",
+                            onclick: move |_| {
+                                if !settings_enabled {
+                                    return;
+                                }
+                                {
+                                    let snap = chat_snapshot.peek();
+                                    if !snap.settings_enabled()
+                                        || sending()
+                                        || snap.clear_locks_chat()
+                                        || clear_pending()
+                                    {
+                                        return;
+                                    }
+                                }
+                                open_profile_page(
+                                    page,
+                                    menu_open,
+                                    role_list_open,
+                                    profile_saving,
+                                    clear_unstarted_notice,
+                                    clear_success_notice,
+                                    clear_success_scope,
+                                    role_notice,
+                                    focus_more_pending,
+                                    focus_role_pending,
+                                );
+                            },
+                            "个人档案"
+                            if !settings_disabled_reason.is_empty() {
+                                span { class: "sr-only", "，{settings_disabled_reason}" }
+                            }
+                        }
+                        button {
+                            class: "menu-item",
+                            role: "menuitem",
                             disabled: !recent_enabled,
                             aria_disabled: "{recent_disabled}",
                             onmounted: move |event| {
@@ -1879,6 +1954,7 @@ pub fn app() -> Element {
                             recent_layer_open,
                             settings_creating,
                             settings_saving,
+                            profile_saving,
                             role_notice,
                             return_focus,
                         );
@@ -1893,12 +1969,50 @@ pub fn app() -> Element {
                         recent_layer_open,
                         settings_creating,
                         settings_saving,
+                        profile_saving,
                         role_notice,
                         return_focus,
                     );
                 },
                 on_saving_change: move |saving| {
                     settings_saving.set(saving);
+                    SETTINGS_SAVING.store(saving, Ordering::SeqCst);
+                },
+            }
+        }
+        if is_profile && !settings_exception {
+            ProfilePage {
+                back_request: back_request,
+                on_close: move |_| {
+                    if !profile_saving() {
+                        return_to_chat(
+                            page,
+                            focus_more_pending,
+                            focus_role_pending,
+                            recent_layer_open,
+                            settings_creating,
+                            settings_saving,
+                            profile_saving,
+                            role_notice,
+                            FocusOnReturn::More,
+                        );
+                    }
+                },
+                on_saved: move |_| {
+                    return_to_chat(
+                        page,
+                        focus_more_pending,
+                        focus_role_pending,
+                        recent_layer_open,
+                        settings_creating,
+                        settings_saving,
+                        profile_saving,
+                        role_notice,
+                        FocusOnReturn::More,
+                    );
+                },
+                on_saving_change: move |saving| {
+                    profile_saving.set(saving);
                     SETTINGS_SAVING.store(saving, Ordering::SeqCst);
                 },
             }
@@ -1915,6 +2029,7 @@ pub fn app() -> Element {
                         recent_layer_open,
                         settings_creating,
                         settings_saving,
+                        profile_saving,
                         role_notice,
                         FocusOnReturn::More,
                     );

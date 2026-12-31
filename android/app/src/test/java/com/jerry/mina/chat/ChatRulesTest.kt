@@ -388,4 +388,53 @@ class ChatRulesTest {
         assertTrue(ChatRules.matchesEndpoint("https://api.example.com/v1/chat/completions", "https://api.example.com/v1"))
         assertFalse(ChatRules.matchesEndpoint("https://api.example.com/v2/chat/completions", "https://api.example.com/v1"))
     }
+
+    @Test
+    fun profileNormalizationMatchesTrimScalarAndControlRules() {
+        assertEquals(1000, ChatRules.MAX_PROFILE_CHARS)
+
+        fun valid(raw: String, expected: String) {
+            assertEquals(ChatRules.ProfileResult.Valid(expected), ChatRules.normalizeProfile(raw))
+        }
+
+        fun assertTooLong(raw: String) {
+            assertEquals(ChatRules.ProfileResult.TooLong, ChatRules.normalizeProfile(raw))
+        }
+
+        fun assertInvalid(raw: String) {
+            assertEquals(ChatRules.ProfileResult.Invalid, ChatRules.normalizeProfile(raw))
+        }
+
+        valid("", "")
+        valid(" \t\r\n ", "")
+        valid("\u0085\u00A0\u3000", "")
+        valid(" ".repeat(ChatRules.MAX_PROFILE_CHARS + 1), "")
+        valid("  line1\nline2\tindented  ", "line1\nline2\tindented")
+        valid("\n  line1\n  line2\n", "line1\n  line2")
+        valid("a\nb\rc\td", "a\nb\rc\td")
+        valid("a\u2028b\u2029c\r\n\td", "a\u2028b\u2029c\r\n\td")
+        valid("  \u2028line\u2029  ", "line")
+
+        val exact = "你".repeat(ChatRules.MAX_PROFILE_CHARS)
+        valid("  $exact  ", exact)
+        valid("😀".repeat(ChatRules.MAX_PROFILE_CHARS), "😀".repeat(ChatRules.MAX_PROFILE_CHARS))
+        assertTooLong("你".repeat(ChatRules.MAX_PROFILE_CHARS + 1))
+        assertTooLong("a".repeat(ChatRules.MAX_PROFILE_CHARS + 1))
+        assertTooLong("😀".repeat(ChatRules.MAX_PROFILE_CHARS + 1))
+        assertTooLong("a".repeat(ChatRules.MAX_PROFILE_CHARS) + "\u0000")
+
+        assertInvalid("a".repeat(ChatRules.MAX_PROFILE_CHARS - 1) + "\u0000")
+        for (bad in listOf(
+            "a\u0000b",
+            "a\u0001b",
+            "a\u0008b",
+            "a\u000Bb",
+            "a\u001Cb",
+            "a\u007Fb",
+            "a\u0085b",
+            "a\u009Fb",
+        )) {
+            assertInvalid(bad)
+        }
+    }
 }

@@ -38,6 +38,18 @@ class ChatBridge(context: Context) {
         "{\"state\":\"unreadable\"}"
     }
 
+    fun readProfile(): String = try {
+        store.readProfile()
+    } catch (_: Throwable) {
+        "{\"state\":\"unreadable\"}"
+    }
+
+    fun saveProfile(requestJson: String): String = try {
+        store.saveProfile(requestJson)
+    } catch (_: Throwable) {
+        "{\"ok\":false,\"error\":\"unknown\"}"
+    }
+
     fun send(
         requestId: Long,
         attemptId: Long,

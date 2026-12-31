@@ -1231,6 +1231,11 @@
   overflow-wrap: anywhere;
 }
 
+.request-unselected-row-profile {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+}
+
 .request-unselected-range {
   color: var(--muted);
   font-weight: 500;

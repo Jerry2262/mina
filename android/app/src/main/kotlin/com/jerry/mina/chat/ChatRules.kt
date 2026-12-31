@@ -13,6 +13,7 @@ internal object ChatRules {
     const val MAX_MODEL_LENGTH = 200
     const val MAX_API_KEY_LENGTH = 4096
     const val MAX_ROLE_CHARS = 2000
+    const val MAX_PROFILE_CHARS = 1000
     const val MAX_ROLE_NAME_SCALARS = 20
     const val ENDPOINT_SUFFIX = "/chat/completions"
     const val REASONING_EFFORT_BASE_URL = "https://api.deepseek.com"
@@ -127,6 +128,26 @@ internal object ChatRules {
             return RolePromptResult.Invalid
         }
         return RolePromptResult.Valid(value)
+    }
+
+    sealed interface ProfileResult {
+        data class Valid(val value: String) : ProfileResult
+        data object TooLong : ProfileResult
+        data object Invalid : ProfileResult
+    }
+
+    /**
+     * 个人档案校验顺序：裁剪首尾空白 → 全空白清空 → 1000 个 Unicode 标量上限 → 控制字符。
+     * 允许 LF/CR/制表符与 U+2028/U+2029；长度错误优先于控制字符错误；不截断。
+     */
+    fun normalizeProfile(raw: String): ProfileResult {
+        val value = raw.trim { isRoleTrimWhitespace(it) }
+        if (value.isEmpty()) return ProfileResult.Valid("")
+        if (value.codePointCount(0, value.length) > MAX_PROFILE_CHARS) return ProfileResult.TooLong
+        if (value.any { Character.isISOControl(it) && it != '\n' && it != '\r' && it != '\t' }) {
+            return ProfileResult.Invalid
+        }
+        return ProfileResult.Valid(value)
     }
 
     /** 与 Rust `str::trim()` 的 Unicode White_Space 集合对齐。 */

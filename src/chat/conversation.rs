@@ -185,6 +185,17 @@ pub enum UnselectedReason {
     NotChecked,
 }
 
+/// 共享个人档案在本次上下文选取中的状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileSelection {
+    /// 未设置（空或全空白）。
+    NotSet,
+    /// 已整块选入请求。
+    Included,
+    /// 已设置，但计入会使最近一轮完整对话无法整轮带入，本次不带入。
+    ExcludedBudget,
+}
+
 /// 一段连续未选入轮次及原因；轮次号含首尾。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnselectedTurns {
@@ -200,6 +211,8 @@ pub struct ContextPlan {
     pub selected: Vec<PlannedMessage>,
     /// 按轮次从新到旧排列；相邻同原因轮次合并为范围。
     pub unselected: Vec<UnselectedTurns>,
+    /// 共享个人档案的选取状态。
+    pub profile: ProfileSelection,
 }
 
 impl ContextPlan {
@@ -445,6 +458,12 @@ impl Conversation {
 
     /// 与 `context_for_current` 同一选取规则，同时给出消息轮次号与未选入轮次/原因。
     pub fn context_plan(&self) -> Option<ContextPlan> {
+        self.context_plan_with_profile("")
+    }
+
+    /// 在现有上下文预算上纳入共享档案：先保留本次输入与第一个完整最近轮次，
+    /// 再整块评估档案（不挤掉最近一轮才可带入），之后继续更早完整轮次。
+    pub fn context_plan_with_profile(&self, profile: &str) -> Option<ContextPlan> {
         let turn = self.turn.as_ref()?;
         let current_index = self.messages.len().checked_sub(1)?;
         let current = self.messages.get(current_index)?;
@@ -464,6 +483,20 @@ impl Conversation {
         let current_turn = turn_numbers[current_index];
 
         let mut used = current.text.chars().count();
+        let profile_text = profile.trim();
+        let profile_chars = profile_text.chars().count();
+        let evaluate_profile = |used: usize| -> ProfileSelection {
+            if profile_text.is_empty() {
+                ProfileSelection::NotSet
+            } else if used + profile_chars <= MAX_CONTEXT_CHARS {
+                ProfileSelection::Included
+            } else {
+                ProfileSelection::ExcludedBudget
+            }
+        };
+        let mut profile_selection = ProfileSelection::NotSet;
+        let mut profile_evaluated = false;
+        let mut first_complete = false;
         let mut pairs: Vec<(usize, usize)> = Vec::new();
         let mut unselected_points: Vec<(u64, UnselectedReason)> = Vec::new();
         let mut cursor = current_index;
@@ -477,21 +510,44 @@ impl Conversation {
                 }
                 let pair_chars = self.messages[cursor - 2].text.chars().count()
                     + self.messages[cursor - 1].text.chars().count();
-                if used + pair_chars > MAX_CONTEXT_CHARS {
-                    let stopped_turn = turn_numbers[cursor - 2];
-                    unselected_points.push((stopped_turn, UnselectedReason::BudgetStop));
-                    stopped_at = Some(stopped_turn);
-                    break;
+                if !first_complete {
+                    first_complete = true;
+                    if used + pair_chars > MAX_CONTEXT_CHARS {
+                        let stopped_turn = turn_numbers[cursor - 2];
+                        unselected_points.push((stopped_turn, UnselectedReason::BudgetStop));
+                        stopped_at = Some(stopped_turn);
+                        profile_selection = evaluate_profile(used);
+                        profile_evaluated = true;
+                        break;
+                    }
+                    used += pair_chars;
+                    pairs.push((cursor - 2, cursor - 1));
+                    profile_selection = evaluate_profile(used);
+                    if profile_selection == ProfileSelection::Included {
+                        used += profile_chars;
+                    }
+                    profile_evaluated = true;
+                    cursor -= 2;
+                } else {
+                    if used + pair_chars > MAX_CONTEXT_CHARS {
+                        let stopped_turn = turn_numbers[cursor - 2];
+                        unselected_points.push((stopped_turn, UnselectedReason::BudgetStop));
+                        stopped_at = Some(stopped_turn);
+                        break;
+                    }
+                    used += pair_chars;
+                    pairs.push((cursor - 2, cursor - 1));
+                    cursor -= 2;
                 }
-                used += pair_chars;
-                pairs.push((cursor - 2, cursor - 1));
-                cursor -= 2;
             } else {
                 // 未回答的旧用户消息不进入后续上下文，继续找更旧的完整轮次。
                 unselected_points
                     .push((turn_numbers[cursor - 1], UnselectedReason::IncompleteReply));
                 cursor -= 1;
             }
+        }
+        if !profile_evaluated {
+            profile_selection = evaluate_profile(used);
         }
 
         // 补齐未进入遍历的轮次：预算/结构停止后的更早轮次未再检查；
@@ -539,6 +595,7 @@ impl Conversation {
         Some(ContextPlan {
             selected,
             unselected: merge_unselected_turns(unselected_points),
+            profile: profile_selection,
         })
     }
 }
@@ -1238,5 +1295,215 @@ mod tests {
             assert!(!code.user_message().is_empty());
         }
         assert_eq!(ErrorCode::from_wire("unknown"), None);
+    }
+
+    #[test]
+    fn context_plan_with_empty_or_whitespace_profile_matches_old_behavior() {
+        let conversation = conversation(
+            vec![
+                message(1, Role::User, "u1"),
+                message(2, Role::Assistant, "a1"),
+                message(3, Role::User, "u2"),
+                message(4, Role::Assistant, "a2"),
+                message(5, Role::User, "now"),
+            ],
+            3,
+            Some(pending_turn(5, 3)),
+        );
+        let old = conversation.context_plan().unwrap();
+        assert_eq!(old.profile, ProfileSelection::NotSet);
+        let empty = conversation.context_plan_with_profile("").unwrap();
+        assert_eq!(empty, old);
+        let whitespace = conversation
+            .context_plan_with_profile(" \t\r\n\u{3000} ")
+            .unwrap();
+        assert_eq!(whitespace.profile, ProfileSelection::NotSet);
+        assert_eq!(whitespace.selected, old.selected);
+        assert_eq!(whitespace.unselected, old.unselected);
+    }
+
+    #[test]
+    fn context_plan_with_profile_includes_after_recent_turn_and_drops_older() {
+        let conversation = conversation(
+            vec![
+                message(1, Role::User, &"a".repeat(5)),
+                message(2, Role::Assistant, &"b".repeat(5)),
+                message(3, Role::User, &"c".repeat(2500)),
+                message(4, Role::Assistant, &"d".repeat(2500)),
+                message(5, Role::User, "now"),
+            ],
+            3,
+            Some(pending_turn(5, 3)),
+        );
+        let profile = "p".repeat(990);
+        let plan = conversation.context_plan_with_profile(&profile).unwrap();
+        assert_eq!(plan.profile, ProfileSelection::Included);
+        let selected: Vec<(&str, u64)> = plan
+            .selected
+            .iter()
+            .map(|message| (message.content.as_str(), message.turn_number))
+            .collect();
+        assert_eq!(
+            selected,
+            vec![
+                (&"c".repeat(2500) as &str, 2),
+                (&"d".repeat(2500) as &str, 2),
+                ("now", 3)
+            ]
+        );
+        assert_eq!(
+            plan.unselected,
+            vec![UnselectedTurns {
+                first_turn: 1,
+                last_turn: 1,
+                reason: UnselectedReason::BudgetStop,
+            }]
+        );
+    }
+
+    #[test]
+    fn context_plan_with_profile_excluded_when_it_would_displace_recent_turn() {
+        let conversation = conversation(
+            vec![
+                message(1, Role::User, &"a".repeat(5)),
+                message(2, Role::Assistant, &"b".repeat(5)),
+                message(3, Role::User, &"c".repeat(2500)),
+                message(4, Role::Assistant, &"d".repeat(2500)),
+                message(5, Role::User, "now"),
+            ],
+            3,
+            Some(pending_turn(5, 3)),
+        );
+        let plan = conversation
+            .context_plan_with_profile(&"p".repeat(1000))
+            .unwrap();
+        assert_eq!(plan.profile, ProfileSelection::ExcludedBudget);
+        let selected: Vec<(&str, u64)> = plan
+            .selected
+            .iter()
+            .map(|message| (message.content.as_str(), message.turn_number))
+            .collect();
+        assert_eq!(
+            selected,
+            vec![
+                (&"a".repeat(5) as &str, 1),
+                (&"b".repeat(5) as &str, 1),
+                (&"c".repeat(2500) as &str, 2),
+                (&"d".repeat(2500) as &str, 2),
+                ("now", 3)
+            ]
+        );
+        assert!(plan.unselected.is_empty());
+    }
+
+    #[test]
+    fn context_plan_with_profile_recent_turn_does_not_fit_still_includes_profile() {
+        let conversation = conversation(
+            vec![
+                message(1, Role::User, &"a".repeat(5)),
+                message(2, Role::Assistant, &"b".repeat(5)),
+                message(3, Role::User, &"c".repeat(3000)),
+                message(4, Role::Assistant, &"d".repeat(2998)),
+                message(5, Role::User, "now"),
+            ],
+            3,
+            Some(pending_turn(5, 3)),
+        );
+        let plan = conversation
+            .context_plan_with_profile(&"p".repeat(1000))
+            .unwrap();
+        assert_eq!(plan.profile, ProfileSelection::Included);
+        assert_eq!(
+            plan.selected
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["now"]
+        );
+        assert_eq!(
+            plan.unselected,
+            vec![
+                UnselectedTurns {
+                    first_turn: 2,
+                    last_turn: 2,
+                    reason: UnselectedReason::BudgetStop,
+                },
+                UnselectedTurns {
+                    first_turn: 1,
+                    last_turn: 1,
+                    reason: UnselectedReason::NotChecked,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn context_plan_with_profile_budget_boundary_and_unicode_scalars() {
+        let budgeted = conversation(
+            vec![
+                message(1, Role::User, &"a".repeat(5)),
+                message(2, Role::Assistant, &"b".repeat(5)),
+                message(3, Role::User, &"c".repeat(3000)),
+                message(4, Role::Assistant, &"d".repeat(2990)),
+                message(5, Role::User, "now"),
+            ],
+            3,
+            Some(pending_turn(5, 3)),
+        );
+        let exact = budgeted.context_plan_with_profile(&"p".repeat(7)).unwrap();
+        assert_eq!(exact.profile, ProfileSelection::Included);
+        let over = budgeted.context_plan_with_profile(&"p".repeat(8)).unwrap();
+        assert_eq!(over.profile, ProfileSelection::ExcludedBudget);
+        assert_eq!(
+            exact.unselected,
+            vec![UnselectedTurns {
+                first_turn: 1,
+                last_turn: 1,
+                reason: UnselectedReason::BudgetStop,
+            }]
+        );
+
+        let unicode = conversation(
+            vec![
+                message(1, Role::User, &"a".repeat(1500)),
+                message(2, Role::Assistant, &"b".repeat(1500)),
+                message(3, Role::User, &"你".repeat(2000)),
+            ],
+            2,
+            Some(pending_turn(3, 2)),
+        );
+        let plan = unicode
+            .context_plan_with_profile(&"😀".repeat(1000))
+            .unwrap();
+        assert_eq!(plan.profile, ProfileSelection::Included);
+        assert_eq!(plan.selected.len(), 3);
+        let plan = unicode
+            .context_plan_with_profile(&"😀".repeat(1001))
+            .unwrap();
+        assert_eq!(plan.profile, ProfileSelection::ExcludedBudget);
+        assert_eq!(plan.selected.len(), 3);
+    }
+
+    #[test]
+    fn context_plan_with_profile_without_complete_history_still_includes_profile() {
+        let conversation = conversation(
+            vec![message(1, Role::User, "old"), message(2, Role::User, "now")],
+            2,
+            Some(pending_turn(2, 2)),
+        );
+        let plan = conversation
+            .context_plan_with_profile(&"p".repeat(1000))
+            .unwrap();
+        assert_eq!(plan.profile, ProfileSelection::Included);
+        assert_eq!(plan.selected.len(), 1);
+        assert_eq!(plan.selected[0].content, "now");
+        assert_eq!(
+            plan.unselected,
+            vec![UnselectedTurns {
+                first_turn: 1,
+                last_turn: 1,
+                reason: UnselectedReason::IncompleteReply,
+            }]
+        );
     }
 }

@@ -7,10 +7,12 @@ use super::clear::{
     ClearAction, ClearBlockReason, ClearOutcome, ClearResult, ClearScope, ClearScopeKind,
     ClearState, ClearStep, CLEAR_GENERATION_INITIAL, CLEAR_REVOKE_TIMEOUT_MS,
 };
-use super::conversation::{self, Conversation, ErrorCode, InputError, Message, Turn, TurnState};
+use super::conversation::{
+    self, Conversation, ErrorCode, InputError, Message, ProfileSelection, Turn, TurnState,
+};
 use super::protocol::{
-    self, RequestConfig, RoleSaveDraft, SaveSettingsError, SettingsState, SettingsSummary,
-    StreamAccumulator, TransportTerminal,
+    self, ProfileError, ProfileRead, RequestConfig, RoleSaveDraft, SaveProfileError,
+    SaveSettingsError, SettingsState, SettingsSummary, StreamAccumulator, TransportTerminal,
 };
 use super::requests::{
     AttemptSequence, RequestContent, RequestId, RequestList, RequestLog, RequestParams,
@@ -32,6 +34,8 @@ pub trait SettingsGateway: Send {
         settings_version: u64,
     ) -> Result<SettingsState, SaveSettingsError>;
     fn recheck(&mut self) -> SettingsState;
+    fn read_profile(&mut self) -> ProfileRead;
+    fn save_profile(&mut self, profile: &str) -> Result<SettingsState, SaveProfileError>;
 }
 
 /// 传输网关。正常路径异步回调 `on_result`；返回 `Err` 表示调用本身失败（按 internal）。
@@ -339,6 +343,33 @@ pub enum RecheckRolesOutcome {
     Newer,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileReadOutcome {
+    Loaded { text: String },
+    Busy,
+    ClearInProgress,
+    Unavailable,
+    Unverifiable,
+    Newer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileSaveRejection {
+    TooLong,
+    Invalid,
+    Storage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileSaveOutcome {
+    Saved,
+    Rejected(ProfileSaveRejection),
+    Busy,
+    ClearInProgress,
+    Unverifiable,
+    Newer,
+}
+
 #[derive(Debug, Clone)]
 struct RoleState {
     loaded: bool,
@@ -373,6 +404,7 @@ struct LockedRequest {
     reasoning_effort: Option<protocol::ReasoningEffort>,
     stream_enabled: bool,
     role_prompt: String,
+    profile: String,
 }
 
 pub struct ChatController {
@@ -1124,7 +1156,162 @@ impl ChatController {
         }
     }
 
-    fn locked_request(&self) -> Result<LockedRequest, SendRejection> {
+    pub fn request_profile(&mut self) -> ProfileReadOutcome {
+        if !self.loaded {
+            return ProfileReadOutcome::Unavailable;
+        }
+        if self.role_loading {
+            return ProfileReadOutcome::Busy;
+        }
+        if self.clear_state.locks_chat() {
+            return ProfileReadOutcome::ClearInProgress;
+        }
+        if self.active_request.is_some() {
+            return ProfileReadOutcome::Busy;
+        }
+        match self.settings_state {
+            SettingsState::Unreadable => return ProfileReadOutcome::Unverifiable,
+            SettingsState::Newer => return ProfileReadOutcome::Newer,
+            SettingsState::Ok(_) | SettingsState::Missing(_) => {}
+        }
+        match self.settings.read_profile() {
+            ProfileRead::Text(text) => ProfileReadOutcome::Loaded { text },
+            ProfileRead::Unreadable | ProfileRead::Newer => {
+                let state = self.settings.recheck();
+                match state {
+                    SettingsState::Ok(_) | SettingsState::Missing(_) => {
+                        if !self.apply_settings_state(state) {
+                            return if self.settings_state.is_newer() {
+                                ProfileReadOutcome::Newer
+                            } else {
+                                ProfileReadOutcome::Unverifiable
+                            };
+                        }
+                        match self.settings.read_profile() {
+                            ProfileRead::Text(text) => ProfileReadOutcome::Loaded { text },
+                            ProfileRead::Unreadable => {
+                                self.set_settings_anomaly(SettingsState::Unreadable);
+                                ProfileReadOutcome::Unverifiable
+                            }
+                            ProfileRead::Newer => {
+                                self.set_settings_anomaly(SettingsState::Newer);
+                                ProfileReadOutcome::Newer
+                            }
+                        }
+                    }
+                    SettingsState::Unreadable => {
+                        self.set_settings_anomaly(SettingsState::Unreadable);
+                        ProfileReadOutcome::Unverifiable
+                    }
+                    SettingsState::Newer => {
+                        self.set_settings_anomaly(SettingsState::Newer);
+                        ProfileReadOutcome::Newer
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn request_save_profile(&mut self, text: String) -> ProfileSaveOutcome {
+        if !self.loaded {
+            return ProfileSaveOutcome::Busy;
+        }
+        if self.role_loading {
+            return ProfileSaveOutcome::Busy;
+        }
+        if self.clear_state.locks_chat() {
+            return ProfileSaveOutcome::ClearInProgress;
+        }
+        if self.active_request.is_some() {
+            return ProfileSaveOutcome::Busy;
+        }
+        match self.settings_state {
+            SettingsState::Unreadable => return ProfileSaveOutcome::Unverifiable,
+            SettingsState::Newer => return ProfileSaveOutcome::Newer,
+            SettingsState::Ok(_) | SettingsState::Missing(_) => {}
+        }
+        let normalized = match protocol::normalize_profile(&text) {
+            Ok(normalized) => normalized,
+            Err(ProfileError::TooLong) => {
+                return ProfileSaveOutcome::Rejected(ProfileSaveRejection::TooLong)
+            }
+            Err(ProfileError::Invalid) => {
+                return ProfileSaveOutcome::Rejected(ProfileSaveRejection::Invalid)
+            }
+        };
+        match self.settings.save_profile(&normalized) {
+            Ok(state) => {
+                if !self.apply_settings_state(state) {
+                    return if self.settings_state.is_newer() {
+                        ProfileSaveOutcome::Newer
+                    } else {
+                        ProfileSaveOutcome::Unverifiable
+                    };
+                }
+                ProfileSaveOutcome::Saved
+            }
+            Err(SaveProfileError::TooLong) => {
+                ProfileSaveOutcome::Rejected(ProfileSaveRejection::TooLong)
+            }
+            Err(SaveProfileError::Invalid) => {
+                ProfileSaveOutcome::Rejected(ProfileSaveRejection::Invalid)
+            }
+            Err(SaveProfileError::Storage) => {
+                ProfileSaveOutcome::Rejected(ProfileSaveRejection::Storage)
+            }
+            Err(SaveProfileError::Unknown) => self.finish_unknown_profile_save(&normalized),
+            Err(SaveProfileError::Unreadable) => {
+                self.set_settings_anomaly(SettingsState::Unreadable);
+                ProfileSaveOutcome::Unverifiable
+            }
+            Err(SaveProfileError::Newer) => {
+                self.set_settings_anomaly(SettingsState::Newer);
+                ProfileSaveOutcome::Newer
+            }
+        }
+    }
+
+    fn finish_unknown_profile_save(&mut self, normalized: &str) -> ProfileSaveOutcome {
+        let state = self.settings.recheck();
+        match state {
+            SettingsState::Ok(_) | SettingsState::Missing(_) => {
+                if !self.apply_settings_state(state) {
+                    return if self.settings_state.is_newer() {
+                        ProfileSaveOutcome::Newer
+                    } else {
+                        ProfileSaveOutcome::Unverifiable
+                    };
+                }
+                match self.settings.read_profile() {
+                    ProfileRead::Text(text) => {
+                        if text == normalized {
+                            ProfileSaveOutcome::Saved
+                        } else {
+                            ProfileSaveOutcome::Rejected(ProfileSaveRejection::Storage)
+                        }
+                    }
+                    ProfileRead::Unreadable => {
+                        self.set_settings_anomaly(SettingsState::Unreadable);
+                        ProfileSaveOutcome::Unverifiable
+                    }
+                    ProfileRead::Newer => {
+                        self.set_settings_anomaly(SettingsState::Newer);
+                        ProfileSaveOutcome::Newer
+                    }
+                }
+            }
+            SettingsState::Unreadable => {
+                self.set_settings_anomaly(SettingsState::Unreadable);
+                ProfileSaveOutcome::Unverifiable
+            }
+            SettingsState::Newer => {
+                self.set_settings_anomaly(SettingsState::Newer);
+                ProfileSaveOutcome::Newer
+            }
+        }
+    }
+
+    fn locked_request(&mut self) -> Result<LockedRequest, SendRejection> {
         if matches!(
             self.settings_state,
             SettingsState::Unreadable | SettingsState::Newer
@@ -1154,12 +1341,46 @@ impl ChatController {
             &role.model,
         )
         .map_err(|_| SendRejection::Config)?;
-        Ok(LockedRequest {
+        let mut locked = LockedRequest {
             config,
             reasoning_effort: self.settings_state.selected_effort(),
             stream_enabled: self.settings_state.stream_enabled(),
             role_prompt: self.settings_state.selected_role_prompt().to_string(),
-        })
+            profile: String::new(),
+        };
+        locked.profile = match self.settings.read_profile() {
+            ProfileRead::Text(text) => text,
+            ProfileRead::Unreadable | ProfileRead::Newer => {
+                let state = self.settings.recheck();
+                match state {
+                    SettingsState::Ok(_) | SettingsState::Missing(_) => {
+                        if !self.apply_settings_state(state) {
+                            return Err(SendRejection::Unavailable);
+                        }
+                        match self.settings.read_profile() {
+                            ProfileRead::Text(text) => text,
+                            ProfileRead::Unreadable => {
+                                self.set_settings_anomaly(SettingsState::Unreadable);
+                                return Err(SendRejection::Unavailable);
+                            }
+                            ProfileRead::Newer => {
+                                self.set_settings_anomaly(SettingsState::Newer);
+                                return Err(SendRejection::Unavailable);
+                            }
+                        }
+                    }
+                    SettingsState::Unreadable => {
+                        self.set_settings_anomaly(SettingsState::Unreadable);
+                        return Err(SendRejection::Unavailable);
+                    }
+                    SettingsState::Newer => {
+                        self.set_settings_anomaly(SettingsState::Newer);
+                        return Err(SendRejection::Unavailable);
+                    }
+                }
+            }
+        };
+        Ok(locked)
     }
 
     fn token_matches(&self, role_id: u64, timeline_generation: u64, clear_generation: u64) -> bool {
@@ -1432,7 +1653,7 @@ impl ChatController {
             .roles
             .get(&role_id)
             .and_then(|state| state.conversation.as_ref())
-            .and_then(Conversation::context_plan);
+            .and_then(|conversation| conversation.context_plan_with_profile(&locked.profile));
         let Some(plan) = plan else {
             self.active_request = None;
             self.requests
@@ -1440,9 +1661,16 @@ impl ChatController {
             self.fail_attempt_role(role_id, attempt_id, ErrorCode::Internal);
             return;
         };
-        if let Some(content) = RequestContent::from_plan(&locked.role_prompt, &plan) {
+        if let Some(content) =
+            RequestContent::from_plan(&locked.role_prompt, &locked.profile, &plan)
+        {
             self.requests.attach_content(request_id, content);
         }
+        let profile = if plan.profile == ProfileSelection::Included {
+            Some(locked.profile.as_str())
+        } else {
+            None
+        };
         let body = match protocol::build_request_body(
             &locked.config.base_url,
             &locked.config.model,
@@ -1450,6 +1678,7 @@ impl ChatController {
             locked.stream_enabled,
             locked.reasoning_effort,
             &locked.role_prompt,
+            profile,
         ) {
             Ok(body) => body,
             Err(code) => {
@@ -2165,10 +2394,15 @@ mod tests {
         save_responses: VecDeque<Result<SettingsState, SaveSettingsError>>,
         select_responses: VecDeque<Result<SettingsState, SaveSettingsError>>,
         recheck_responses: VecDeque<SettingsState>,
+        profile: String,
+        read_profile_responses: VecDeque<ProfileRead>,
+        save_profile_responses: VecDeque<Result<SettingsState, SaveProfileError>>,
+        profile_save_requests: Vec<String>,
         save_requests: Vec<String>,
         select_calls: Vec<(u64, u64)>,
         summary_calls: usize,
         recheck_calls: usize,
+        profile_read_calls: usize,
     }
 
     #[derive(Clone)]
@@ -2212,6 +2446,27 @@ mod tests {
                 state
             } else {
                 fake.summary.clone()
+            }
+        }
+
+        fn read_profile(&mut self) -> ProfileRead {
+            let mut fake = self.0.lock().unwrap();
+            fake.profile_read_calls += 1;
+            if let Some(response) = fake.read_profile_responses.pop_front() {
+                response
+            } else {
+                ProfileRead::Text(fake.profile.clone())
+            }
+        }
+
+        fn save_profile(&mut self, profile: &str) -> Result<SettingsState, SaveProfileError> {
+            let mut fake = self.0.lock().unwrap();
+            fake.profile_save_requests.push(profile.to_string());
+            if let Some(response) = fake.save_profile_responses.pop_front() {
+                response
+            } else {
+                fake.profile = profile.to_string();
+                Ok(fake.summary.clone())
             }
         }
     }
@@ -2488,6 +2743,34 @@ mod tests {
             self.settings.0.lock().unwrap().recheck_responses = responses.into();
         }
 
+        fn set_profile(&self, text: &str) {
+            self.settings.0.lock().unwrap().profile = text.to_string();
+        }
+
+        fn set_read_profile_responses(&self, responses: Vec<ProfileRead>) {
+            self.settings.0.lock().unwrap().read_profile_responses = responses.into();
+        }
+
+        fn set_save_profile_responses(
+            &self,
+            responses: Vec<Result<SettingsState, SaveProfileError>>,
+        ) {
+            self.settings.0.lock().unwrap().save_profile_responses = responses.into();
+        }
+
+        fn profile_save_requests(&self) -> Vec<String> {
+            self.settings
+                .0
+                .lock()
+                .unwrap()
+                .profile_save_requests
+                .clone()
+        }
+
+        fn profile_read_calls(&self) -> usize {
+            self.settings.0.lock().unwrap().profile_read_calls
+        }
+
         fn summary_calls(&self) -> usize {
             self.settings.0.lock().unwrap().summary_calls
         }
@@ -2586,10 +2869,15 @@ mod tests {
             save_responses: VecDeque::new(),
             select_responses: VecDeque::new(),
             recheck_responses: VecDeque::new(),
+            profile: String::new(),
+            read_profile_responses: VecDeque::new(),
+            save_profile_responses: VecDeque::new(),
+            profile_save_requests: Vec::new(),
             save_requests: Vec::new(),
             select_calls: Vec::new(),
             summary_calls: 0,
             recheck_calls: 0,
+            profile_read_calls: 0,
         })));
         let transport = TransportHandle(Arc::new(Mutex::new(TransportFake {
             sends: Vec::new(),
@@ -6233,5 +6521,940 @@ mod tests {
             harness.controller.snapshot().settings,
             SettingsState::Ok(summary)
         );
+    }
+
+    #[test]
+    fn profile_locked_per_request_and_save_clear_keep_history() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.set_profile("P-MARKER-A");
+        assert_eq!(
+            harness.controller.send_message("q1"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let first = harness.last_send();
+        assert_eq!(
+            body_messages(&first.request_body),
+            vec![
+                ("system".to_string(), "P-MARKER-A".to_string()),
+                ("user".to_string(), "q1".to_string())
+            ]
+        );
+        let record = harness.controller.request_detail(first.request_id).unwrap();
+        let content = record.content.as_ref().unwrap();
+        assert_eq!(content.profile.as_deref(), Some("P-MARKER-A"));
+        assert!(!content.profile_excluded);
+        assert!(!format!("{:?}", harness.controller.snapshot()).contains("P-MARKER-A"));
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &success_result("a1"));
+        let bytes_before = harness.on_disk_bytes(1).unwrap();
+        assert!(!String::from_utf8(bytes_before.clone())
+            .unwrap()
+            .contains("P-MARKER-A"));
+        let timeline_before = harness.controller.snapshot().timeline_generation;
+        let selected_before = harness.controller.snapshot().selected_role_id;
+        let requests_before = harness.controller.request_list();
+
+        assert_eq!(
+            harness
+                .controller
+                .request_save_profile("  P-MARKER-B  ".to_string()),
+            ProfileSaveOutcome::Saved
+        );
+        assert_eq!(
+            harness.profile_save_requests(),
+            vec!["P-MARKER-B".to_string()]
+        );
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes(1).unwrap(), bytes_before);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, selected_before);
+        assert_eq!(snapshot.timeline_generation, timeline_before);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(harness.controller.request_list(), requests_before);
+        assert!(!format!("{snapshot:?}").contains("P-MARKER-B"));
+        assert_eq!(
+            harness.controller.request_profile(),
+            ProfileReadOutcome::Loaded {
+                text: "P-MARKER-B".to_string()
+            }
+        );
+        let old = harness.controller.request_detail(first.request_id).unwrap();
+        assert_eq!(
+            old.content.as_ref().unwrap().profile.as_deref(),
+            Some("P-MARKER-A")
+        );
+        assert!(old.body.as_ref().unwrap().contains("P-MARKER-A"));
+
+        assert_eq!(
+            harness.controller.send_message("q2"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let second = harness.last_send();
+        assert_eq!(
+            body_messages(&second.request_body),
+            vec![
+                ("system".to_string(), "P-MARKER-B".to_string()),
+                ("user".to_string(), "q1".to_string()),
+                ("assistant".to_string(), "a1".to_string()),
+                ("user".to_string(), "q2".to_string())
+            ]
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_detail(second.request_id)
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .profile
+                .as_deref(),
+            Some("P-MARKER-B")
+        );
+        harness
+            .controller
+            .on_request_result(RequestId::new(second.request_id), &success_result("a2"));
+
+        assert_eq!(
+            harness
+                .controller
+                .request_save_profile("   \n ".to_string()),
+            ProfileSaveOutcome::Saved
+        );
+        assert_eq!(
+            harness.profile_save_requests(),
+            vec!["P-MARKER-B".to_string(), String::new()]
+        );
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(
+            harness.controller.send_message("q3"),
+            SendOutcome::Accepted { attempt_id: 3 }
+        );
+        let third = harness.last_send();
+        assert_eq!(
+            body_messages(&third.request_body),
+            vec![
+                ("user".to_string(), "q1".to_string()),
+                ("assistant".to_string(), "a1".to_string()),
+                ("user".to_string(), "q2".to_string()),
+                ("assistant".to_string(), "a2".to_string()),
+                ("user".to_string(), "q3".to_string())
+            ]
+        );
+        let third_content = harness
+            .controller
+            .request_detail(third.request_id)
+            .unwrap()
+            .content
+            .clone()
+            .unwrap();
+        assert_eq!(third_content.profile, None);
+        assert!(!third_content.profile_excluded);
+        assert_eq!(harness.controller.request_list().entries.len(), 3);
+        assert_eq!(
+            harness
+                .controller
+                .request_detail(first.request_id)
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .profile
+                .as_deref(),
+            Some("P-MARKER-A")
+        );
+    }
+
+    #[test]
+    fn profile_retry_reads_current_value_and_preserves_old_attempt_records() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.set_profile("P-OLD");
+        assert_eq!(
+            harness.controller.send_message("q1"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &error_result("auth"));
+        assert_eq!(
+            harness.controller.request_save_profile("P-NEW".to_string()),
+            ProfileSaveOutcome::Saved
+        );
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(
+            harness.controller.snapshot().failed_turn().unwrap().error,
+            Some(ErrorCode::Auth)
+        );
+        assert_eq!(harness.controller.snapshot().messages().len(), 1);
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let retry = harness.last_send();
+        assert_eq!(
+            body_messages(&retry.request_body),
+            vec![
+                ("system".to_string(), "P-NEW".to_string()),
+                ("user".to_string(), "q1".to_string())
+            ]
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_detail(retry.request_id)
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .profile
+                .as_deref(),
+            Some("P-NEW")
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_detail(first.request_id)
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .profile
+                .as_deref(),
+            Some("P-OLD")
+        );
+        assert!(harness
+            .controller
+            .request_detail(first.request_id)
+            .unwrap()
+            .body
+            .as_ref()
+            .unwrap()
+            .contains("P-OLD"));
+        assert_eq!(harness.controller.snapshot().messages().len(), 1);
+        assert_eq!(harness.profile_read_calls(), 2);
+        harness
+            .controller
+            .on_request_result(RequestId::new(retry.request_id), &success_result("a1"));
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        assert_eq!(harness.on_disk(1).unwrap().messages.len(), 2);
+    }
+
+    #[test]
+    fn profile_save_gates_normalize_errors_and_no_side_effects() {
+        let mut harness = Harness::new(plain_state(1, true));
+        assert_eq!(
+            harness.controller.request_profile(),
+            ProfileReadOutcome::Unavailable
+        );
+        assert_eq!(
+            harness.controller.request_save_profile("x".to_string()),
+            ProfileSaveOutcome::Busy
+        );
+        let mut harness = harness.load();
+        assert_eq!(
+            harness.controller.send_message("q1"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let pending = harness.last_send();
+        assert_eq!(
+            harness.controller.request_profile(),
+            ProfileReadOutcome::Busy
+        );
+        assert_eq!(
+            harness.controller.request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Busy
+        );
+        harness
+            .controller
+            .on_request_result(RequestId::new(pending.request_id), &success_result("a1"));
+        assert_eq!(
+            harness.controller.request_save_profile("你".repeat(1001)),
+            ProfileSaveOutcome::Rejected(ProfileSaveRejection::TooLong)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_save_profile("a\u{0007}b".to_string()),
+            ProfileSaveOutcome::Rejected(ProfileSaveRejection::Invalid)
+        );
+        assert!(harness.profile_save_requests().is_empty());
+        assert_eq!(harness.sends().len(), 1);
+        harness.set_save_profile_responses(vec![
+            Err(SaveProfileError::TooLong),
+            Err(SaveProfileError::Invalid),
+            Err(SaveProfileError::Storage),
+        ]);
+        assert_eq!(
+            harness.controller.request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Rejected(ProfileSaveRejection::TooLong)
+        );
+        assert_eq!(
+            harness.controller.request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Rejected(ProfileSaveRejection::Invalid)
+        );
+        assert_eq!(
+            harness.controller.request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Rejected(ProfileSaveRejection::Storage)
+        );
+        assert_eq!(
+            harness.profile_save_requests(),
+            vec!["P".to_string(), "P".to_string(), "P".to_string()]
+        );
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        let timeline = harness.controller.snapshot().timeline_generation;
+        assert_eq!(
+            harness.controller.request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Saved
+        );
+        assert_eq!(harness.controller.snapshot().timeline_generation, timeline);
+        assert_eq!(harness.controller.snapshot().selected_role_id, 1);
+        assert_eq!(harness.controller.request_list().entries.len(), 1);
+        assert_eq!(harness.sends().len(), 1);
+
+        harness.set_select_responses(vec![Ok(default_state(2, 2))]);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            harness.controller.switch_begin(
+                2,
+                snapshot.timeline_generation,
+                snapshot.clear_generation
+            ),
+            SwitchStep::Started
+        );
+        assert_eq!(
+            harness.controller.request_profile(),
+            ProfileReadOutcome::Busy
+        );
+        assert_eq!(
+            harness.controller.request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Busy
+        );
+        assert_eq!(
+            harness.controller.switch_continue(),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+
+        let mut clearing = Harness::new(plain_state(1, true)).load();
+        clearing.set_revoke_results(vec![false]);
+        let snapshot = clearing.controller.snapshot();
+        assert_eq!(
+            clearing
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Start,
+                    ClearScopeKind::Current,
+                    snapshot.clear_generation
+                )
+                .result,
+            ClearResult::Incomplete
+        );
+        assert_eq!(
+            clearing.controller.request_profile(),
+            ProfileReadOutcome::ClearInProgress
+        );
+        assert_eq!(
+            clearing.controller.request_save_profile("P".to_string()),
+            ProfileSaveOutcome::ClearInProgress
+        );
+
+        let mut unreadable = Harness::new(SettingsState::Unreadable).load();
+        assert_eq!(
+            unreadable.controller.request_profile(),
+            ProfileReadOutcome::Unverifiable
+        );
+        assert_eq!(
+            unreadable.controller.request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Unverifiable
+        );
+        assert_eq!(unreadable.profile_read_calls(), 0);
+        let mut newer = Harness::new(SettingsState::Newer).load();
+        assert_eq!(
+            newer.controller.request_profile(),
+            ProfileReadOutcome::Newer
+        );
+        assert_eq!(
+            newer.controller.request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Newer
+        );
+        assert_eq!(newer.profile_read_calls(), 0);
+
+        let mut missing =
+            Harness::new(SettingsState::Missing(SettingsSummary::missing_default())).load();
+        assert_eq!(
+            missing.controller.request_profile(),
+            ProfileReadOutcome::Loaded {
+                text: String::new()
+            }
+        );
+        assert_eq!(
+            missing.controller.request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Saved
+        );
+        assert_eq!(
+            missing.controller.request_profile(),
+            ProfileReadOutcome::Loaded {
+                text: "P".to_string()
+            }
+        );
+        assert!(missing.sends().is_empty());
+    }
+
+    #[test]
+    fn profile_save_unknown_recheck_compares_readback() {
+        let rechecked = || match plain_state(1, true) {
+            SettingsState::Ok(mut summary) => {
+                summary.settings_version = 2;
+                SettingsState::Ok(summary)
+            }
+            other => other,
+        };
+        let mut equal = Harness::new(plain_state(1, true)).load();
+        equal.set_save_profile_responses(vec![Err(SaveProfileError::Unknown)]);
+        equal.set_recheck_responses(vec![rechecked()]);
+        equal.set_profile("P-NEW");
+        assert_eq!(
+            equal
+                .controller
+                .request_save_profile("  P-NEW  ".to_string()),
+            ProfileSaveOutcome::Saved
+        );
+        assert_eq!(equal.profile_save_requests(), vec!["P-NEW".to_string()]);
+        assert_eq!(equal.sends().len(), 0);
+        assert_eq!(equal.controller.snapshot().messages().len(), 0);
+        assert_eq!(equal.profile_read_calls(), 1);
+        assert_eq!(
+            equal
+                .controller
+                .snapshot()
+                .settings
+                .summary()
+                .unwrap()
+                .settings_version,
+            2
+        );
+
+        let mut mismatch = Harness::new(plain_state(1, true)).load();
+        mismatch.set_save_profile_responses(vec![Err(SaveProfileError::Unknown)]);
+        mismatch.set_recheck_responses(vec![rechecked()]);
+        mismatch.set_profile("P-OLD");
+        assert_eq!(
+            mismatch
+                .controller
+                .request_save_profile("P-NEW".to_string()),
+            ProfileSaveOutcome::Rejected(ProfileSaveRejection::Storage)
+        );
+        assert_eq!(mismatch.sends().len(), 0);
+        assert_eq!(mismatch.controller.snapshot().messages().len(), 0);
+        assert_eq!(mismatch.profile_read_calls(), 1);
+        assert_eq!(
+            mismatch
+                .controller
+                .snapshot()
+                .settings
+                .summary()
+                .unwrap()
+                .settings_version,
+            2
+        );
+        assert_eq!(
+            mismatch.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        assert_eq!(
+            body_messages(&mismatch.last_send().request_body)[0],
+            ("system".to_string(), "P-OLD".to_string())
+        );
+
+        let mut read_unreadable = Harness::new(plain_state(1, true)).load();
+        read_unreadable.set_save_profile_responses(vec![Err(SaveProfileError::Unknown)]);
+        read_unreadable.set_recheck_responses(vec![rechecked()]);
+        read_unreadable.set_read_profile_responses(vec![ProfileRead::Unreadable]);
+        assert_eq!(
+            read_unreadable
+                .controller
+                .request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Unverifiable
+        );
+        assert!(matches!(
+            read_unreadable.controller.snapshot().settings,
+            SettingsState::Unreadable
+        ));
+
+        let mut read_newer = Harness::new(plain_state(1, true)).load();
+        read_newer.set_save_profile_responses(vec![Err(SaveProfileError::Unknown)]);
+        read_newer.set_recheck_responses(vec![rechecked()]);
+        read_newer.set_read_profile_responses(vec![ProfileRead::Newer]);
+        assert_eq!(
+            read_newer.controller.request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Newer
+        );
+        assert!(read_newer.controller.snapshot().settings.is_newer());
+
+        let mut recheck_unreadable = Harness::new(plain_state(1, true)).load();
+        recheck_unreadable.set_save_profile_responses(vec![Err(SaveProfileError::Unknown)]);
+        recheck_unreadable.set_recheck_responses(vec![SettingsState::Unreadable]);
+        assert_eq!(
+            recheck_unreadable
+                .controller
+                .request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Unverifiable
+        );
+        assert!(matches!(
+            recheck_unreadable.controller.snapshot().settings,
+            SettingsState::Unreadable
+        ));
+
+        let mut recheck_newer = Harness::new(plain_state(1, true)).load();
+        recheck_newer.set_save_profile_responses(vec![Err(SaveProfileError::Unknown)]);
+        recheck_newer.set_recheck_responses(vec![SettingsState::Newer]);
+        assert_eq!(
+            recheck_newer
+                .controller
+                .request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Newer
+        );
+        assert!(recheck_newer.controller.snapshot().settings.is_newer());
+
+        let mut empty = Harness::new(plain_state(1, true)).load();
+        empty.set_save_profile_responses(vec![Err(SaveProfileError::Unknown)]);
+        empty.set_recheck_responses(vec![rechecked()]);
+        empty.set_profile("");
+        assert_eq!(
+            empty.controller.request_save_profile("   ".to_string()),
+            ProfileSaveOutcome::Saved
+        );
+        assert_eq!(empty.profile_save_requests(), vec![String::new()]);
+        assert_eq!(empty.profile_read_calls(), 1);
+
+        let mut save_unreadable = Harness::new(plain_state(1, true)).load();
+        save_unreadable.set_save_profile_responses(vec![Err(SaveProfileError::Unreadable)]);
+        assert_eq!(
+            save_unreadable
+                .controller
+                .request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Unverifiable
+        );
+        assert!(matches!(
+            save_unreadable.controller.snapshot().settings,
+            SettingsState::Unreadable
+        ));
+        let mut save_newer = Harness::new(plain_state(1, true)).load();
+        save_newer.set_save_profile_responses(vec![Err(SaveProfileError::Newer)]);
+        assert_eq!(
+            save_newer.controller.request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Newer
+        );
+        assert!(save_newer.controller.snapshot().settings.is_newer());
+    }
+
+    #[test]
+    fn profile_locked_read_failure_recheck_and_rejections() {
+        let mut recovered = Harness::new(plain_state(1, true)).load();
+        recovered.set_profile("P-RE");
+        recovered.set_read_profile_responses(vec![ProfileRead::Unreadable]);
+        recovered.set_recheck_responses(vec![plain_state(1, true)]);
+        assert_eq!(
+            recovered.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let send = recovered.last_send();
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![
+                ("system".to_string(), "P-RE".to_string()),
+                ("user".to_string(), "hi".to_string())
+            ]
+        );
+        assert_eq!(recovered.profile_read_calls(), 2);
+
+        let mut second_unreadable = Harness::new(plain_state(1, true)).load();
+        second_unreadable
+            .set_read_profile_responses(vec![ProfileRead::Unreadable, ProfileRead::Unreadable]);
+        second_unreadable.set_recheck_responses(vec![plain_state(1, true)]);
+        assert_eq!(
+            second_unreadable.controller.send_message("hi"),
+            SendOutcome::Rejected(SendRejection::Unavailable)
+        );
+        assert!(second_unreadable.sends().is_empty());
+        assert_eq!(second_unreadable.controller.snapshot().messages().len(), 0);
+        assert!(matches!(
+            second_unreadable.controller.snapshot().settings,
+            SettingsState::Unreadable
+        ));
+        assert_eq!(second_unreadable.profile_read_calls(), 2);
+
+        let mut recheck_unreadable = Harness::new(plain_state(1, true)).load();
+        recheck_unreadable.set_read_profile_responses(vec![ProfileRead::Unreadable]);
+        recheck_unreadable.set_recheck_responses(vec![SettingsState::Unreadable]);
+        assert_eq!(
+            recheck_unreadable.controller.send_message("hi"),
+            SendOutcome::Rejected(SendRejection::Unavailable)
+        );
+        assert!(recheck_unreadable.sends().is_empty());
+        assert!(matches!(
+            recheck_unreadable.controller.snapshot().settings,
+            SettingsState::Unreadable
+        ));
+
+        let mut recheck_newer = Harness::new(plain_state(1, true)).load();
+        recheck_newer.set_read_profile_responses(vec![ProfileRead::Unreadable]);
+        recheck_newer.set_recheck_responses(vec![SettingsState::Newer]);
+        assert_eq!(
+            recheck_newer.controller.send_message("hi"),
+            SendOutcome::Rejected(SendRejection::Unavailable)
+        );
+        assert!(recheck_newer.sends().is_empty());
+        assert!(recheck_newer.controller.snapshot().settings.is_newer());
+
+        let mut newer_recovered = Harness::new(plain_state(1, true)).load();
+        newer_recovered.set_profile("P-NEWER");
+        newer_recovered.set_read_profile_responses(vec![ProfileRead::Newer]);
+        newer_recovered.set_recheck_responses(vec![plain_state(1, true)]);
+        assert_eq!(
+            newer_recovered.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        assert_eq!(
+            body_messages(&newer_recovered.last_send().request_body)[0],
+            ("system".to_string(), "P-NEWER".to_string())
+        );
+        assert_eq!(newer_recovered.profile_read_calls(), 2);
+
+        let mut unconfigured = Harness::new(default_state(0, 1)).load();
+        assert_eq!(
+            unconfigured.controller.send_message("hi"),
+            SendOutcome::Rejected(SendRejection::NotConfigured)
+        );
+        assert_eq!(unconfigured.profile_read_calls(), 0);
+
+        let mut retry_failure = Harness::new(plain_state(1, true)).load();
+        retry_failure.set_profile("P1");
+        retry_failure.controller.send_message("hi");
+        let first = retry_failure.last_send();
+        retry_failure
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &error_result("auth"));
+        retry_failure.set_read_profile_responses(vec![ProfileRead::Unreadable]);
+        retry_failure.set_recheck_responses(vec![plain_state(1, true)]);
+        assert_eq!(
+            retry_failure.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let retry = retry_failure.last_send();
+        assert_eq!(
+            body_messages(&retry.request_body),
+            vec![
+                ("system".to_string(), "P1".to_string()),
+                ("user".to_string(), "hi".to_string())
+            ]
+        );
+        assert_eq!(retry_failure.profile_read_calls(), 3);
+    }
+
+    #[test]
+    fn profile_shared_across_roles_with_different_services() {
+        let mut summary = default_summary(1, 1);
+        summary.services.push(ServiceSummary {
+            id: 2,
+            base_url: "https://b.example".to_string(),
+            source: "https://b.example".to_string(),
+            has_key: true,
+            credential_version: 1,
+            role_count: 1,
+        });
+        summary.services[0].role_count = 1;
+        summary.roles[2].service_id = Some(2);
+        summary.roles[2].model = "m2".to_string();
+        summary.roles[2].reasoning_effort = None;
+        let mut harness = Harness::new(SettingsState::Ok(summary.clone())).load();
+        harness.set_profile("P-SHARED");
+        assert_eq!(
+            harness.controller.send_message("q1"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let first = harness.last_send();
+        assert_eq!(first.role_id, 1);
+        assert_eq!(first.service_id, 1);
+        assert_eq!(
+            first.endpoint_url,
+            format!("{DEFAULT_BASE_URL}/chat/completions")
+        );
+        assert_eq!(
+            body_messages(&first.request_body),
+            vec![
+                ("system".to_string(), "设定一".to_string()),
+                ("system".to_string(), "P-SHARED".to_string()),
+                ("user".to_string(), "q1".to_string())
+            ]
+        );
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &success_result("a1"));
+        let mut state2 = summary.clone();
+        state2.selected_role_id = 2;
+        state2.settings_version = 2;
+        state2.selected_role_prompt = "设定二".to_string();
+        assert_eq!(
+            switch_to(&mut harness, 2, SettingsState::Ok(state2)),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        assert_eq!(
+            harness.controller.send_message("q2"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let second = harness.last_send();
+        assert_eq!(second.role_id, 2);
+        assert_eq!(second.service_id, 2);
+        assert_eq!(second.endpoint_url, "https://b.example/chat/completions");
+        assert_eq!(
+            body_messages(&second.request_body),
+            vec![
+                ("system".to_string(), "设定二".to_string()),
+                ("system".to_string(), "P-SHARED".to_string()),
+                ("user".to_string(), "q2".to_string())
+            ]
+        );
+        harness
+            .controller
+            .on_request_result(RequestId::new(second.request_id), &success_result("a2"));
+        let mut state1 = summary;
+        state1.settings_version = 3;
+        assert_eq!(
+            switch_to(&mut harness, 1, SettingsState::Ok(state1)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        assert_eq!(
+            harness.controller.send_message("q3"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let third = harness.last_send();
+        assert_eq!(
+            body_messages(&third.request_body),
+            vec![
+                ("system".to_string(), "设定一".to_string()),
+                ("system".to_string(), "P-SHARED".to_string()),
+                ("user".to_string(), "q1".to_string()),
+                ("assistant".to_string(), "a1".to_string()),
+                ("user".to_string(), "q3".to_string())
+            ]
+        );
+        assert_eq!(harness.profile_read_calls(), 3);
+        assert_eq!(harness.controller.request_list().entries.len(), 2);
+        assert!(!String::from_utf8(harness.on_disk_bytes(1).unwrap())
+            .unwrap()
+            .contains("P-SHARED"));
+        assert!(!String::from_utf8(harness.on_disk_bytes(2).unwrap())
+            .unwrap()
+            .contains("P-SHARED"));
+    }
+
+    #[test]
+    fn profile_budget_excluded_not_marked_sent_and_keeps_recent_turn() {
+        let mut conversation = Conversation::new();
+        conversation.begin_new_turn(&"u".repeat(5)).unwrap();
+        conversation.complete_turn(1, "a".repeat(5)).unwrap();
+        conversation.begin_new_turn(&"u".repeat(2000)).unwrap();
+        conversation.complete_turn(2, "a".repeat(3990)).unwrap();
+        let harness = Harness::new(plain_state(1, true));
+        harness.store().save_role(1, &conversation).unwrap();
+        let mut harness = harness;
+        harness.controller.load();
+        let profile = "P".repeat(1000);
+        harness.set_profile(&profile);
+        assert_eq!(
+            harness.controller.send_message("now"),
+            SendOutcome::Accepted { attempt_id: 3 }
+        );
+        let send = harness.last_send();
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![
+                ("user".to_string(), "u".repeat(2000)),
+                ("assistant".to_string(), "a".repeat(3990)),
+                ("user".to_string(), "now".to_string())
+            ]
+        );
+        assert!(!send.request_body.contains(&profile));
+        let record = harness.controller.request_detail(send.request_id).unwrap();
+        let content = record.content.as_ref().unwrap();
+        assert_eq!(content.profile, None);
+        assert!(content.profile_excluded);
+        assert!(!format!("{content:?}").contains(&profile));
+        assert_eq!(
+            content.unselected,
+            vec![crate::chat::conversation::UnselectedTurns {
+                first_turn: 1,
+                last_turn: 1,
+                reason: crate::chat::conversation::UnselectedReason::BudgetStop,
+            }]
+        );
+        assert_eq!(record.body.as_deref(), Some(send.request_body.as_str()));
+    }
+
+    #[test]
+    fn profile_clear_history_preserves_and_role_save_preserves() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.set_profile("P-KEEP");
+        assert_eq!(
+            harness.controller.send_message("q1"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &success_result("a1"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Start,
+                    ClearScopeKind::Current,
+                    snapshot.clear_generation
+                )
+                .result,
+            ClearResult::Cleared
+        );
+        assert!(harness.profile_save_requests().is_empty());
+        assert_eq!(
+            harness.controller.request_profile(),
+            ProfileReadOutcome::Loaded {
+                text: "P-KEEP".to_string()
+            }
+        );
+        assert_eq!(
+            harness.controller.send_message("q2"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        assert_eq!(
+            body_messages(&harness.last_send().request_body),
+            vec![
+                ("system".to_string(), "P-KEEP".to_string()),
+                ("user".to_string(), "q2".to_string())
+            ]
+        );
+
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.set_profile("P-ROLE");
+        let mut summary = default_summary(1, 2);
+        summary.selected_role_prompt = "新设定".to_string();
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(summary))]);
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(edit_draft(1, 1, "阿禾")),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(
+            harness.controller.request_profile(),
+            ProfileReadOutcome::Loaded {
+                text: "P-ROLE".to_string()
+            }
+        );
+        assert_eq!(
+            harness.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        assert_eq!(
+            body_messages(&harness.last_send().request_body),
+            vec![
+                ("system".to_string(), "新设定".to_string()),
+                ("system".to_string(), "P-ROLE".to_string()),
+                ("user".to_string(), "hi".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn profile_read_recheck_does_not_change_selection_or_records() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        assert_eq!(
+            harness.controller.send_message("q1"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let send = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(send.request_id), &success_result("a1"));
+        harness.set_profile("P-READ");
+        let before = harness.controller.snapshot();
+        let list_before = harness.controller.request_list();
+        harness.set_read_profile_responses(vec![ProfileRead::Unreadable]);
+        harness.set_recheck_responses(vec![default_state(1, 2)]);
+        assert_eq!(
+            harness.controller.request_profile(),
+            ProfileReadOutcome::Loaded {
+                text: "P-READ".to_string()
+            }
+        );
+        let after = harness.controller.snapshot();
+        assert_eq!(after.selected_role_id, before.selected_role_id);
+        assert_eq!(after.timeline_generation, before.timeline_generation);
+        assert_eq!(after.messages(), before.messages());
+        assert_eq!(harness.controller.request_list(), list_before);
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.profile_read_calls(), 3);
+    }
+
+    #[test]
+    fn profile_read_command_recheck_outcomes() {
+        let mut second_unreadable = Harness::new(plain_state(1, true)).load();
+        second_unreadable
+            .set_read_profile_responses(vec![ProfileRead::Unreadable, ProfileRead::Unreadable]);
+        second_unreadable.set_recheck_responses(vec![default_state(1, 2)]);
+        assert_eq!(
+            second_unreadable.controller.request_profile(),
+            ProfileReadOutcome::Unverifiable
+        );
+        assert!(matches!(
+            second_unreadable.controller.snapshot().settings,
+            SettingsState::Unreadable
+        ));
+        assert_eq!(second_unreadable.profile_read_calls(), 2);
+
+        let mut recheck_unreadable = Harness::new(plain_state(1, true)).load();
+        recheck_unreadable.set_read_profile_responses(vec![ProfileRead::Unreadable]);
+        recheck_unreadable.set_recheck_responses(vec![SettingsState::Unreadable]);
+        assert_eq!(
+            recheck_unreadable.controller.request_profile(),
+            ProfileReadOutcome::Unverifiable
+        );
+        assert!(matches!(
+            recheck_unreadable.controller.snapshot().settings,
+            SettingsState::Unreadable
+        ));
+
+        let mut recheck_newer = Harness::new(plain_state(1, true)).load();
+        recheck_newer.set_read_profile_responses(vec![ProfileRead::Unreadable]);
+        recheck_newer.set_recheck_responses(vec![SettingsState::Newer]);
+        assert_eq!(
+            recheck_newer.controller.request_profile(),
+            ProfileReadOutcome::Newer
+        );
+        assert!(recheck_newer.controller.snapshot().settings.is_newer());
+
+        let mut second_newer = Harness::new(plain_state(1, true)).load();
+        second_newer.set_read_profile_responses(vec![ProfileRead::Unreadable, ProfileRead::Newer]);
+        second_newer.set_recheck_responses(vec![default_state(1, 2)]);
+        assert_eq!(
+            second_newer.controller.request_profile(),
+            ProfileReadOutcome::Newer
+        );
+        assert!(second_newer.controller.snapshot().settings.is_newer());
+
+        let mut newer_recovered = Harness::new(plain_state(1, true)).load();
+        newer_recovered.set_profile("P-READ");
+        newer_recovered.set_read_profile_responses(vec![ProfileRead::Newer]);
+        newer_recovered.set_recheck_responses(vec![default_state(1, 2)]);
+        assert_eq!(
+            newer_recovered.controller.request_profile(),
+            ProfileReadOutcome::Loaded {
+                text: "P-READ".to_string()
+            }
+        );
+        assert_eq!(newer_recovered.profile_read_calls(), 2);
     }
 }
