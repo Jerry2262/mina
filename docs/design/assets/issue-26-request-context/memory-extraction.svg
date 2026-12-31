@@ -46,21 +46,21 @@
     <text x="30" y="228" class="bold">记忆整理 · 第 12–15 轮</text>
     <rect x="252" y="210" width="78" height="24" rx="12" class="ok"/>
     <text x="291" y="226" class="ok-text center">已生成提案</text>
-    <text x="30" y="254" class="meta">来源：4 轮对话 + 核心记忆/索引摘要 + 约束</text>
+    <text x="30" y="254" class="meta">来源：4 轮对话 + 核心记忆全文/索引摘要</text>
     <text x="30" y="278" class="meta">发送：收到响应 · 结果：生成 3 项提案</text>
 
     <rect x="16" y="308" width="328" height="96" rx="12" class="paper"/>
     <text x="30" y="334" class="bold">记忆整理 · 第 8–11 轮</text>
     <rect x="252" y="316" width="78" height="24" rx="12" class="bad"/>
     <text x="291" y="332" class="bad-text center">整理失败</text>
-    <text x="30" y="360" class="meta">来源：4 轮对话 + 核心记忆/索引摘要 + 约束</text>
+    <text x="30" y="360" class="meta">来源：4 轮对话 + 核心记忆全文/索引摘要</text>
     <text x="30" y="384" class="meta">记忆没有改变，可回记忆页重试</text>
 
     <rect x="16" y="414" width="328" height="96" rx="12" class="paper"/>
     <text x="30" y="440" class="bold">记忆整理 · 第 4–7 轮</text>
     <rect x="252" y="422" width="78" height="24" rx="12" class="ok"/>
     <text x="291" y="438" class="ok-text center">已生成提案</text>
-    <text x="30" y="466" class="meta">来源：4 轮对话 + 核心记忆/索引摘要 + 约束</text>
+    <text x="30" y="466" class="meta">来源：4 轮对话 + 核心记忆全文/索引摘要</text>
     <text x="30" y="490" class="meta">发送：已写出 · 结果：生成 2 项提案</text>
 
     <rect x="16" y="540" width="328" height="92" rx="12" class="warn"/>
@@ -92,7 +92,7 @@
     <text x="16" y="328" class="bold">请求内容</text><text x="344" y="328" class="meta end">按请求顺序</text>
     <text x="16" y="358">固定整理指令</text><text x="344" y="358" class="label end">已发送</text><path d="M16 372H344" class="rule"/>
     <text x="16" y="398">第 12–15 轮对话</text><text x="344" y="398" class="label end">4 轮</text><path d="M16 412H344" class="rule"/>
-    <text x="16" y="438">核心记忆与二层索引摘要</text><text x="344" y="438" class="label end">已发送</text><path d="M16 452H344" class="rule"/>
+    <text x="16" y="438">当前核心记忆全文 + 索引摘要</text><text x="344" y="438" class="label end">已发送</text><path d="M16 452H344" class="rule"/>
     <text x="16" y="478">已纠正/已移除约束</text><text x="344" y="478" class="label end">已发送</text><path d="M16 492H344" class="rule"/>
     <text x="16" y="520" fill="#6B513C" font-weight="700">展开查看完整请求体　›</text>
 
@@ -130,7 +130,7 @@
     <text x="16" y="420" class="bold">请求内容</text>
     <text x="16" y="450">固定整理指令</text><text x="344" y="450" class="label end">已发送</text><path d="M16 464H344" class="rule"/>
     <text x="16" y="490">第 8–11 轮对话</text><text x="344" y="490" class="label end">4 轮</text><path d="M16 504H344" class="rule"/>
-    <text x="16" y="530">核心记忆与二层索引摘要</text><text x="344" y="530" class="label end">已发送</text><path d="M16 544H344" class="rule"/>
+    <text x="16" y="530">当前核心记忆全文 + 索引摘要</text><text x="344" y="530" class="label end">已发送</text><path d="M16 544H344" class="rule"/>
     <text x="16" y="570">已纠正/已移除约束</text><text x="344" y="570" class="label end">已发送</text><path d="M16 584H344" class="rule"/>
     <text x="16" y="612" fill="#6B513C" font-weight="700">展开查看完整请求体　›</text>
 
