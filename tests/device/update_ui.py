@@ -1,4 +1,4 @@
-"""Issue #1 更新交互设备验收：真实 GitHub 发布源 + 隔离旧版测试包。
+"""Issue #1 更新交互与 #45 失败说明设备验收：真实 GitHub 发布源 + 隔离旧版测试包。
 
 被测包是含当前更新界面实现、版本低于目标正式版的隔离测试包（例如
 .local/update-issue1/build.sh 产出：源码相同，仅副本 Cargo 版本降到旧版，沿用正式
@@ -20,10 +20,12 @@ update.json，字段恰为 versionName、versionCode、size、sha256）。脚本
     --expected-manifest .local/artifacts/published/v<目标版本>/update.json
 
 覆盖：在线检查即时持续状态与连接/读取阶段、发现新版本且确认前不自动下载、离开返回；
-离线固定失败原因与 Toast 后仍可重试、恢复网络重试；大包下载中连接状态、ProgressBar、
-真实字节进度单调不越界、校验阶段、验证通过等待确认（不点安装/去设置、不打开安装器，
-只点取消）；下载中离开再返回无过期状态。失败、超时都不算通过；真实观察与无法验证项
-写入 summary.json。
+离线检查失败时按阶段显示持续失败说明、匹配主按钮“重新检查”且不显示额外“检查更新”，
+恢复网络后点主按钮重新检查；大包下载中连接状态、ProgressBar、真实字节进度单调不越界、
+校验阶段、验证通过等待确认（不点安装/去设置、不打开安装器，只点取消）；下载中离开再
+返回无过期状态。失败、超时都不算通过；真实观察与无法验证项写入 summary.json。
+系统安装器授权、拒绝/返回、存储不足、校验失败等 #45 其他失败分支的分类与文案由 JVM
+单元测试覆盖，未在本设备脚本执行。
 """
 
 import argparse
@@ -60,7 +62,9 @@ VERSION_PATTERN = re.compile(r'(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]?)){2}')
 PROGRESS_DESC = '更新进度'
 CHECK = '检查更新'
 DOWNLOAD = '下载'
-RETRY = '重试'
+RECHECK = '重新检查'
+REDOWNLOAD = '重新下载'
+CONTINUE_INSTALL = '继续安装'
 CANCEL = '取消'
 READY_ACTIONS = ('安装', '去设置')
 READY_TITLE = '安装包验证通过'
@@ -72,20 +76,20 @@ DOWNLOAD_CONNECTING = '正在连接下载地址…'
 VERIFYING = '正在校验安装包…'
 VALIDATED = '安装包验证通过，等待确认安装'
 CHECK_STAGES = (CHECKING, CONNECTING_SOURCE, READING_METADATA)
+ACTION_LABELS = (CHECK, DOWNLOAD, RECHECK, REDOWNLOAD, CONTINUE_INSTALL)
+# 检查阶段网络失败的持续说明（#45）。标题与说明在同一个状态节点，以换行分隔；
+# UI XML 的属性空白可能被归一化为空格，比较前统一归一化。
+NETWORK_FAILURE = (
+    '检查更新未完成 无法连接更新服务或连接超时。未安装新版本，当前版本仍可使用；'
+    '没有已验证的安装包。请检查网络后重新检查。'
+)
 FIXED_STATUSES = frozenset({
     INITIAL, CHECKING, CONNECTING_SOURCE, READING_METADATA,
     '当前已是最新版本', DOWNLOAD_CONNECTING, VERIFYING, VALIDATED,
     '请在系统设置中允许 mina 安装应用，返回后继续',
     '已打开系统安装器，请按系统提示确认安装',
-    '暂未找到已发布的更新文件',
-    '更新信息或安装包校验失败，已停止更新',
-    '更新失败，请检查网络和剩余存储空间后重试',
-    '无法打开系统设置，请手动允许 mina 安装应用后重试',
-    '无法打开系统安装器，请检查安装权限后重试',
-    '未授权安装，可重新授权后继续',
-    '安装尚未完成，可重新确认安装',
+    NETWORK_FAILURE,
 })
-NETWORK_FAILURE = '更新失败，请检查网络和剩余存储空间后重试'
 BUSY_STATUSES = frozenset({
     CHECKING, CONNECTING_SOURCE, READING_METADATA, DOWNLOAD_CONNECTING,
     VERIFYING, VALIDATED,
@@ -228,6 +232,11 @@ def is_status_text(text):
             or PROGRESS_PATTERN.fullmatch(text) is not None)
 
 
+def normalize_status(text):
+    """UITree 可能把 TextView 中的换行归一化为空格；按空白归一化后比对固定文案。"""
+    return ' '.join((text or '').split())
+
+
 def snapshot(device):
     """一次读取维护页/对话框的当前状态、按钮、进度条与标题。"""
     info = {'status': None, 'progress': None, 'buttons': {},
@@ -238,14 +247,15 @@ def snapshot(device):
         desc = (node.get('content-desc') or '').strip()
         if text:
             info['texts'].add(text)
-        if text and is_status_text(text):
-            info['status'] = text
+        normalized = normalize_status(text)
+        if normalized and is_status_text(normalized):
+            info['status'] = normalized
         if desc == PROGRESS_DESC:
             info['progress'] = {
                 'class': class_name.rsplit('.', 1)[-1],
                 'bounds': node.get('bounds'),
             }
-        if text in (CHECK, DOWNLOAD, RETRY, CANCEL) + READY_ACTIONS:
+        if text in (CHECK, DOWNLOAD, RECHECK, REDOWNLOAD, CONTINUE_INSTALL, CANCEL) + READY_ACTIONS:
             info['buttons'][text] = {
                 'enabled': node.get('enabled') != 'false',
                 'clickable': node.get('clickable') == 'true',
@@ -409,12 +419,14 @@ class Observations:
         if self.phase is not None:
             self.phases[self.phase].append(status)
         buttons = snap['buttons']
-        require(CHECK in buttons, f'维护页缺少“{CHECK}”按钮')
+        require(any(label in buttons for label in ACTION_LABELS),
+                '维护页缺少更新操作按钮')
         if is_busy(status):
-            require(not buttons[CHECK]['enabled'],
+            require(CHECK in buttons and not buttons[CHECK]['enabled'],
                     f'{status} 期间“{CHECK}”按钮应禁用')
-            require(DOWNLOAD not in buttons and RETRY not in buttons,
-                    f'{status} 期间不应显示“{DOWNLOAD}”或“{RETRY}”按钮')
+            require(all(label not in buttons
+                        for label in (DOWNLOAD, RECHECK, REDOWNLOAD, CONTINUE_INSTALL)),
+                    f'{status} 期间不应显示下载或失败恢复按钮')
         match = PROGRESS_PATTERN.fullmatch(status)
         if match:
             require(snap['progress'] is not None,
@@ -576,21 +588,28 @@ class UpdateRun:
         click(session, CHECK)
         snap = self.wait_until(
             lambda s: s['status'] == NETWORK_FAILURE,
-            '离线检查未显示固定的网络失败原因', 45)
-        require(snap['buttons'].get(RETRY, {}).get('clickable')
-                and snap['buttons'].get(RETRY, {}).get('enabled'),
-                '失败后缺少可点击的“重试”')
-        require(snap['buttons'].get(CHECK, {}).get('enabled'),
-                '失败后“检查更新”应恢复可用')
+            '离线检查未显示检查阶段的网络失败说明', 45)
+        require(snap['buttons'].get(RECHECK, {}).get('clickable')
+                and snap['buttons'].get(RECHECK, {}).get('enabled'),
+                '检查失败后缺少可点击的“重新检查”主按钮')
+        require(CHECK not in snap['buttons'],
+                '检查失败时不应显示额外的“检查更新”按钮')
+        require(DOWNLOAD not in snap['buttons'], '检查失败时不应显示“下载”按钮')
+        require([label for label in ACTION_LABELS if label in snap['buttons']] == [RECHECK],
+                '检查失败应只有一个匹配的“重新检查”主按钮')
         require(snap['progress'] is None, '失败后不应保留进度条')
         require(not snap['dialogTitle'], '失败后不应出现安装确认')
         time.sleep(4.0)
         snap = snapshot(session.device)
         obs.note(snap)
         require(snap['status'] == NETWORK_FAILURE,
-                'Toast 时长后维护页未保留失败原因')
-        require(snap['buttons'].get(RETRY, {}).get('clickable'),
-                'Toast 消失后“重试”不可用')
+                'Toast 时长后维护页未保留失败说明')
+        require(snap['buttons'].get(RECHECK, {}).get('clickable'),
+                'Toast 消失后“重新检查”不可用')
+        require(CHECK not in snap['buttons'],
+                '失败说明持续期间显示了额外“检查更新”')
+        require([label for label in ACTION_LABELS if label in snap['buttons']] == [RECHECK],
+                '失败说明持续期间应仍只有一个“重新检查”主按钮')
         require(snap['progress'] is None and not snap['dialogTitle'],
                 '失败状态出现了进度条或安装确认')
         session.device.screenshot(str(self.out / 'offline-failure.png'))
@@ -599,20 +618,21 @@ class UpdateRun:
         self.network.online()
         obs.start_phase('retry-check')
         self.expect_immediate(
-            RETRY, lambda status: status in CHECK_STAGES,
-            '点击重试后未立即重新显示进行中状态')
+            RECHECK, lambda status: status in CHECK_STAGES,
+            '点击“重新检查”后未立即重新显示进行中状态')
         snap = self.wait_until(
             lambda s: s['status'] == found_text(self.target),
-            '恢复网络后重试未发现新版本', 30)
+            '恢复网络后点“重新检查”未发现新版本', 30)
         observed = [stage for stage in CHECK_STAGES
                     if stage in obs.phase_statuses('retry-check')]
-        require(observed, '重试期间未观察到任何进行中状态')
-        obs.unobserved += [f'重试检查未采样到阶段：{stage}'
+        require(observed, '重新检查期间未观察到任何进行中状态')
+        obs.unobserved += [f'重新检查未采样到阶段：{stage}'
                            for stage in CHECK_STAGES if stage not in observed]
-        self.require_available(snap, '重试成功后')
+        self.require_available(snap, '重新检查成功后')
         self.pass_scenario(
-            '离线检查：固定失败原因与可点击重试在 Toast 消失后仍保留；'
-            f'恢复网络后重试重新执行并发现新版本（观察到：{"、".join(observed)}）')
+            '离线检查：显示检查阶段的持续失败说明（旧版本仍可使用、未安装新包、没有已验证安装包），'
+            '匹配主按钮“重新检查”在 Toast 消失后仍可用且不显示额外“检查更新”；'
+            f'恢复网络后点击主按钮重新检查并发现新版本（观察到：{"、".join(observed)}）')
 
     def scenario_download_validate_cancel(self):
         session, obs = self.session, self.obs

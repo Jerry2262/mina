@@ -22,12 +22,4 @@ internal object InstallResumePolicy {
         status is UpdateStatus.Installing -> InstallResumeAction.INSTALL_NOT_COMPLETED
         else -> InstallResumeAction.NONE
     }
-
-    /** 返回状态的重试都复用已验证 APK 重新确认安装，不重新下载。 */
-    fun retryAction(action: InstallResumeAction): RetryAction? = when (action) {
-        InstallResumeAction.PERMISSION_DENIED,
-        InstallResumeAction.INSTALL_NOT_COMPLETED,
-        -> RetryAction.INSTALL
-        else -> null
-    }
 }

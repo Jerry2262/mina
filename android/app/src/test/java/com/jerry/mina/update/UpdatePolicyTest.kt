@@ -6,6 +6,8 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.OutputStream
 import java.net.URI
 
 class UpdatePolicyTest {
@@ -54,13 +56,21 @@ class UpdatePolicyTest {
         val output = ByteArrayOutputStream()
         release.copyVerified("abc".byteInputStream(), output)
         assertEquals("abc", output.toString("UTF-8"))
-        for (body in listOf("ab", "abcd", "xyz")) {
-            output.reset()
-            assertThrows(IllegalArgumentException::class.java) {
-                release.copyVerified(body.byteInputStream(), output)
-            }
-            assertTrue(output.size() <= release.size)
+        output.reset()
+        assertThrows(DownloadInterrupted::class.java) {
+            release.copyVerified("ab".byteInputStream(), output)
         }
+        assertTrue(output.size() <= release.size)
+        output.reset()
+        assertThrows(PayloadTooLarge::class.java) {
+            release.copyVerified("abcd".byteInputStream(), output)
+        }
+        assertTrue(output.size() <= release.size)
+        output.reset()
+        assertThrows(VerificationFailed::class.java) {
+            release.copyVerified("xyz".byteInputStream(), output)
+        }
+        assertTrue(output.size() <= release.size)
     }
 
     @Test fun reportsActualProgressThenVerificationBeforeCheckingHash() {
@@ -76,7 +86,7 @@ class UpdatePolicyTest {
         assertEquals(listOf("progress:3", "verifying"), events)
 
         val failedEvents = mutableListOf<String>()
-        assertThrows(IllegalArgumentException::class.java) {
+        assertThrows(VerificationFailed::class.java) {
             release.copyVerified(
                 "xyz".byteInputStream(),
                 ByteArrayOutputStream(),
@@ -85,6 +95,18 @@ class UpdatePolicyTest {
             )
         }
         assertEquals(listOf("progress:3", "verifying"), failedEvents)
+
+        // 未收满声明大小就结束属于下载中断，不进入校验阶段。
+        val truncatedEvents = mutableListOf<String>()
+        assertThrows(DownloadInterrupted::class.java) {
+            release.copyVerified(
+                "ab".byteInputStream(),
+                ByteArrayOutputStream(),
+                onProgress = { truncatedEvents += "progress:$it" },
+                onVerifying = { truncatedEvents += "verifying" },
+            )
+        }
+        assertEquals(listOf("progress:2"), truncatedEvents)
     }
 
     @Test fun boundedCopyReportsActualBytesAndStopsBeforeWritingPastLimit() {
@@ -98,10 +120,31 @@ class UpdatePolicyTest {
         val oversized = ByteArray(70_001) { 1 }
         val limited = ByteArrayOutputStream()
         val limitedProgress = mutableListOf<Long>()
-        assertThrows(IllegalArgumentException::class.java) {
+        assertThrows(PayloadTooLarge::class.java) {
             copyBounded(oversized.inputStream(), limited, 70_000) { limitedProgress += it }
         }
         assertTrue(limited.size() <= 70_000)
         assertTrue(limitedProgress.all { it <= 70_000 })
+    }
+
+    @Test fun storageOutputWrapsWriteFailuresSoTheyAreNotClassifiedAsNetworkErrors() {
+        val full = StorageOutputStream(object : OutputStream() {
+            override fun write(b: Int) = throw IOException("write failed: ENOSPC (No space left on device)")
+        })
+        val error = assertThrows(StorageWriteFailed::class.java) { full.write(byteArrayOf(1)) }
+        assertEquals(
+            FailureCause.STORAGE_INSUFFICIENT,
+            UpdateFailures.download(error, receiving = true, packageSize = release.size).cause,
+        )
+
+        val denied = StorageOutputStream(object : OutputStream() {
+            override fun write(b: Int) = throw IOException("Permission denied")
+        })
+        val deniedError = assertThrows(StorageWriteFailed::class.java) { denied.write(byteArrayOf(1)) }
+        assertEquals(
+            FailureCause.STORAGE_WRITE,
+            UpdateFailures.download(deniedError, receiving = true, packageSize = release.size).cause,
+        )
+        assertTrue(UpdateFailures.download(deniedError, receiving = true, packageSize = release.size).packageSize == null)
     }
 }

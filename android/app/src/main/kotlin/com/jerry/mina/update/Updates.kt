@@ -12,6 +12,7 @@ import androidx.core.content.FileProvider
 import com.jerry.mina.BuildConfig
 import com.jerry.mina.diagnostics.DiagnosticEvents
 import com.jerry.mina.diagnostics.Diagnostics
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -30,12 +31,12 @@ internal class Updates(
         Thread(task, "mina-update").apply { isDaemon = true }
     }
     private val attempts = AtomicLong(0)
+    private val taskGate = UpdateGate()
 
     @Volatile
     private var closed = false
 
     // 以下字段只在主线程读写。
-    private var busy = false
     private var currentStatus: UpdateStatus = UpdateStatus.Idle
     private var pendingUpdate: Update? = null
     private var verifiedApk: File? = null
@@ -50,17 +51,16 @@ internal class Updates(
     val status: UpdateStatus get() = currentStatus
 
     fun check() {
-        if (closed || busy || !currentStatus.canCheck) return
-        busy = true
+        if (closed || !currentStatus.canCheck || !taskGate.begin()) return
         pendingUpdate = null
         Diagnostics.record(activity, DiagnosticEvents.UPDATE_CHECK)
         val attempt = nextAttempt()
         publishOnMain(UpdateStatus.Checking(CheckStep.CHECKING))
-        submit(attempt, RetryAction.CHECK) {
+        submit(attempt, UpdateFailures.unknown(UpdateStage.CHECK)) {
             val result = runCatching { latest(attempt) }
             activity.runOnUiThread {
                 if (!isCurrent(attempt) || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                busy = false
+                taskGate.end()
                 result.fold(
                     onSuccess = { update ->
                         if (update.versionCode <= BuildConfig.VERSION_CODE) {
@@ -70,37 +70,37 @@ internal class Updates(
                             publishOnMain(UpdateStatus.Available(update))
                         }
                     },
-                    onFailure = { error -> fail(UpdateFailure.message(error), RetryAction.CHECK) },
+                    onFailure = { error -> fail(UpdateFailures.check(error)) },
                 )
             }
         }
     }
 
     fun download() {
-        if (closed || busy || !currentStatus.canDownload) return
+        if (closed || !currentStatus.canDownload) return
         val update = pendingUpdate ?: return
         startDownload(update)
     }
 
     fun retry() {
-        if (closed || busy) return
+        if (closed || taskGate.busy) return
         val failed = currentStatus as? UpdateStatus.Failed ?: return
-        when (failed.retry) {
-            RetryAction.CHECK -> check()
-            RetryAction.DOWNLOAD -> {
-                val update = pendingUpdate
-                if (update != null) startDownload(update) else check()
+        val update = pendingUpdate
+        val apk = verifiedApk
+        when (val outcome = RetryPolicy.resolve(
+            failure = failed.failure,
+            hasUpdateInfo = update != null,
+            hasVerifiedPackage = apk != null && apk.isFile,
+        )) {
+            RetryOutcome.Check -> check()
+            RetryOutcome.Download -> update?.let(::startDownload)
+            RetryOutcome.Install -> if (update != null && apk != null) {
+                publishOnMain(UpdateStatus.Ready(update))
+                showReadyDialog(update, apk)
+            } else {
+                fail(UpdateFailures.packageUnavailable(update != null), record = false)
             }
-            RetryAction.INSTALL -> {
-                val update = pendingUpdate
-                val apk = verifiedApk
-                if (update != null && apk != null && apk.isFile) {
-                    publishOnMain(UpdateStatus.Ready(update))
-                    showReadyDialog(update, apk)
-                } else {
-                    check()
-                }
-            }
+            is RetryOutcome.Unavailable -> fail(outcome.failure, record = false)
         }
     }
 
@@ -119,31 +119,36 @@ internal class Updates(
                 val apk = awaitingPermission ?: return
                 awaitingPermission = null
                 val update = pendingUpdate
-                if (update == null || !apk.isFile) {
-                    verifiedApk = apk
-                    fail(UpdateText.INSTALL_NOT_COMPLETED, RetryAction.CHECK, record = false)
-                    return
+                if (update != null && apk.isFile) {
+                    startInstall(update, apk)
+                } else {
+                    fail(UpdateFailures.packageUnavailable(update != null), record = false)
                 }
-                startInstall(update, apk)
             }
             InstallResumeAction.PERMISSION_DENIED -> {
                 val apk = awaitingPermission
                 awaitingPermission = null
                 if (apk != null) verifiedApk = apk
-                // 保留已验证 APK，允许用户显式重试授权；保持现有语义不记 update_failed。
-                val retry = InstallResumePolicy.retryAction(action) ?: RetryAction.INSTALL
-                fail(UpdateText.PERMISSION_DENIED, retry, record = false)
+                // 保留已验证 APK，允许用户显式继续安装；保持现有语义不记 update_failed。
+                fail(
+                    UpdateFailures.install(
+                        cause = FailureCause.PERMISSION_NOT_GRANTED,
+                        packageAvailable = apk?.isFile == true,
+                        updateInfoAvailable = pendingUpdate != null,
+                    ),
+                    record = false,
+                )
             }
             InstallResumeAction.INSTALL_NOT_COMPLETED -> {
-                val update = pendingUpdate
-                val apk = verifiedApk
-                if (update != null && apk != null && apk.isFile) {
-                    // 保留已验证 APK 与更新信息；重试只重新确认安装，不重新下载。
-                    val retry = InstallResumePolicy.retryAction(action) ?: RetryAction.INSTALL
-                    fail(UpdateText.INSTALL_NOT_COMPLETED, retry, record = false)
-                } else {
-                    fail(UpdateText.INSTALL_NOT_COMPLETED, RetryAction.CHECK, record = false)
-                }
+                // 保留已验证 APK 与更新信息时重试只重新确认安装，不重新下载；缺失时进入回退状态。
+                fail(
+                    UpdateFailures.install(
+                        cause = FailureCause.INSTALLER_NOT_COMPLETED,
+                        packageAvailable = verifiedApk?.isFile == true,
+                        updateInfoAvailable = pendingUpdate != null,
+                    ),
+                    record = false,
+                )
             }
         }
     }
@@ -159,15 +164,14 @@ internal class Updates(
     }
 
     private fun startDownload(update: Update) {
-        if (closed || busy) return
-        busy = true
+        if (closed || !taskGate.begin()) return
         val attempt = nextAttempt()
         publishOnMain(UpdateStatus.Downloading(update, progress = null))
-        submit(attempt, RetryAction.DOWNLOAD) {
+        submit(attempt, UpdateFailures.unknown(UpdateStage.DOWNLOAD)) {
             val result = runCatching { downloadApk(attempt, update) }
             activity.runOnUiThread {
                 if (!isCurrent(attempt) || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                busy = false
+                taskGate.end()
                 result.fold(
                     onSuccess = { apk ->
                         verifiedApk = apk
@@ -176,7 +180,11 @@ internal class Updates(
                         publishOnMain(UpdateStatus.Ready(update))
                         showReadyDialog(update, apk)
                     },
-                    onFailure = { error -> fail(UpdateFailure.message(error), RetryAction.DOWNLOAD) },
+                    onFailure = { error ->
+                        val failure = (error as? FailedUpdate)?.failure
+                            ?: UpdateFailures.unknown(UpdateStage.DOWNLOAD)
+                        fail(failure)
+                    },
                 )
             }
         }
@@ -190,13 +198,19 @@ internal class Updates(
     ) { input ->
         val bytes = ByteArrayOutputStream()
         copyBounded(input, bytes, 8192)
-        val json = JSONObject(bytes.toString("UTF-8"))
-        fun number(key: String): Long {
-            val value = json.get(key)
-            require(value is Int || value is Long)
-            return (value as Number).toLong()
+        try {
+            val json = JSONObject(bytes.toString("UTF-8"))
+            fun number(key: String): Long {
+                val value = json.get(key)
+                require(value is Int || value is Long)
+                return (value as Number).toLong()
+            }
+            Update(json.getString("versionName"), number("versionCode"), number("size"), json.getString("sha256"))
+        } catch (_: JSONException) {
+            throw InvalidUpdateInfo()
+        } catch (_: IllegalArgumentException) {
+            throw InvalidUpdateInfo()
         }
-        Update(json.getString("versionName"), number("versionCode"), number("size"), json.getString("sha256"))
     }
 
     @Suppress("DEPRECATION") // Android 8、9 使用旧的 int flags 重载。
@@ -205,27 +219,40 @@ internal class Updates(
         dir.mkdirs()
         // 使用独立文件名，避免新下载覆盖已授权给系统安装器的 URI。
         dir.listFiles()?.filter { it.lastModified() < System.currentTimeMillis() - 86_400_000 }?.forEach { it.delete() }
-        val apk = File.createTempFile("mina-", ".apk", dir)
+        val apk = try {
+            File.createTempFile("mina-", ".apk", dir)
+        } catch (error: IOException) {
+            throw FailedUpdate(
+                UpdateFailures.download(StorageWriteFailed(error), receiving = false, packageSize = update.size),
+            )
+        }
+        var receiving = false
         try {
-            val gate = ProgressGate()
-            gate.begin(attempt, update.size)
+            val progression = ProgressGate()
+            progression.begin(attempt, update.size)
             fetch(
                 update.apkUri,
                 update.size,
                 onConnecting = { publishIfCurrent(attempt, UpdateStatus.Downloading(update, progress = null)) },
                 onResponse = {
+                    receiving = true
                     publishIfCurrent(
                         attempt,
                         UpdateStatus.Downloading(update, DownloadProgress(0, update.size)),
                     )
                 },
             ) { input ->
-                apk.outputStream().use { output ->
+                val output = try {
+                    StorageOutputStream(apk.outputStream())
+                } catch (error: IOException) {
+                    throw StorageWriteFailed(error)
+                }
+                output.use { stream ->
                     update.copyVerified(
                         input,
-                        output,
+                        stream,
                         onProgress = { bytes ->
-                            val progress = gate.offer(attempt, bytes, System.nanoTime())
+                            val progress = progression.offer(attempt, bytes, System.nanoTime())
                             if (progress != null) {
                                 publishIfCurrent(attempt, UpdateStatus.Downloading(update, progress))
                             }
@@ -234,16 +261,27 @@ internal class Updates(
                     )
                 }
             }
+            verifyArchive(apk, update)
+            return apk
+        } catch (error: Exception) {
+            apk.delete()
+            throw FailedUpdate(UpdateFailures.download(error, receiving, update.size))
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun verifyArchive(apk: File, update: Update) {
+        try {
             val pm = activity.packageManager
             val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
                         else PackageManager.GET_SIGNATURES
             val installed = pm.getPackageInfo(activity.packageName, flags)
             val archive = requireNotNull(pm.getPackageArchiveInfo(apk.absolutePath, flags))
-            require(update.accepts(installed.identity(), archive.identity()))
-            return apk
-        } catch (e: Exception) {
-            apk.delete()
-            throw e
+            if (!update.accepts(installed.identity(), archive.identity())) throw VerificationFailed()
+        } catch (error: VerificationFailed) {
+            throw error
+        } catch (_: Exception) {
+            throw VerificationFailed()
         }
     }
 
@@ -282,6 +320,10 @@ internal class Updates(
 
     private fun requestPermission(update: Update, apk: File) {
         dialog = null
+        if (pendingUpdate == null || !apk.isFile) {
+            fail(UpdateFailures.packageUnavailable(pendingUpdate != null))
+            return
+        }
         awaitingPermission = apk
         publishOnMain(UpdateStatus.AwaitingPermission(update))
         try {
@@ -293,14 +335,24 @@ internal class Updates(
             )
         } catch (_: RuntimeException) {
             awaitingPermission = null
-            fail(UpdateText.SETTINGS_OPEN_FAILED, RetryAction.INSTALL)
+            fail(
+                UpdateFailures.install(
+                    cause = FailureCause.SETTINGS_OPEN_FAILED,
+                    packageAvailable = apk.isFile,
+                    updateInfoAvailable = pendingUpdate != null,
+                ),
+            )
         }
     }
 
     private fun startInstall(update: Update, apk: File) {
         dialog = null
+        if (pendingUpdate == null || !apk.isFile) {
+            // 缺失时直接显示回退状态，不自动检查、下载或重试。
+            fail(UpdateFailures.packageUnavailable(pendingUpdate != null))
+            return
+        }
         try {
-            require(apk.isFile)
             val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.updates", apk)
             activity.startActivity(
                 Intent(Intent.ACTION_VIEW)
@@ -310,24 +362,30 @@ internal class Updates(
             verifiedApk = apk
             publishOnMain(UpdateStatus.Installing(update))
         } catch (_: RuntimeException) {
-            fail(UpdateText.INSTALLER_OPEN_FAILED, RetryAction.INSTALL)
+            fail(
+                UpdateFailures.install(
+                    cause = FailureCause.INSTALLER_OPEN_FAILED,
+                    packageAvailable = apk.isFile,
+                    updateInfoAvailable = pendingUpdate != null,
+                ),
+            )
         }
     }
 
-    private fun fail(message: String, retry: RetryAction, record: Boolean = true) {
+    private fun fail(failure: UpdateFailure, record: Boolean = true) {
         if (record) Diagnostics.record(activity, DiagnosticEvents.UPDATE_FAILED)
-        publishOnMain(UpdateStatus.Failed(message, retry))
+        publishOnMain(UpdateStatus.Failed(failure))
     }
 
-    private fun submit(attempt: Long, retry: RetryAction, task: () -> Unit) {
+    private fun submit(attempt: Long, failure: UpdateFailure, task: () -> Unit) {
         try {
             worker.execute {
                 if (isCurrent(attempt)) task()
             }
         } catch (_: Throwable) {
             if (!closed && isCurrent(attempt)) {
-                busy = false
-                fail(UpdateFailure.GENERAL, retry)
+                taskGate.end()
+                fail(failure)
             }
         }
     }
@@ -362,7 +420,7 @@ private fun <T> fetch(
 ): T {
     var uri = start
     repeat(5) {
-        require(isReleaseUri(uri))
+        if (!isReleaseUri(uri)) throw UnsafeAddress()
         onConnecting()
         val connection = uri.toURL().openConnection() as HttpsURLConnection
         try {
@@ -372,17 +430,28 @@ private fun <T> fetch(
             connection.readTimeout = 20_000
             when (connection.responseCode) {
                 200 -> {
-                    require(connection.contentLengthLong <= limit)
+                    if (connection.contentLengthLong > limit) throw PayloadTooLarge()
                     onResponse()
                     return connection.inputStream.use(consume)
                 }
-                301, 302, 303, 307, 308 -> uri = uri.resolve(requireNotNull(connection.getHeaderField("Location")))
-                404 -> throw NoRelease()
-                else -> throw IOException("HTTP ${connection.responseCode}")
+                301, 302, 303, 307, 308 -> {
+                    val location = connection.getHeaderField("Location")
+                    uri = if (location == null) {
+                        throw UnsafeAddress()
+                    } else {
+                        try {
+                            uri.resolve(location)
+                        } catch (_: IllegalArgumentException) {
+                            throw UnsafeAddress()
+                        }
+                    }
+                }
+                404 -> throw ReleaseNotFound()
+                else -> throw HttpFailure()
             }
         } finally {
             connection.disconnect()
         }
     }
-    throw IOException("Too many redirects")
+    throw UnknownUpdateFailure()
 }

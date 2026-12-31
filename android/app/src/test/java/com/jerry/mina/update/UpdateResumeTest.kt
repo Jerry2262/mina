@@ -1,11 +1,20 @@
 package com.jerry.mina.update
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Test
 
 class UpdateResumeTest {
     private val update = Update("0.1.3", 103, 2L * 1024 * 1024, "a".repeat(64))
+    private val permissionFailure = UpdateFailure(
+        UpdateStage.INSTALL,
+        FailureCause.PERMISSION_NOT_GRANTED,
+        RetryAction.INSTALL,
+    )
+    private val installNotCompleted = UpdateFailure(
+        UpdateStage.INSTALL,
+        FailureCause.INSTALLER_NOT_COMPLETED,
+        RetryAction.INSTALL,
+    )
 
     @Test
     fun grantedPermissionLaunchesInstallerOnceThenReturnIsNotCompleted() {
@@ -23,13 +32,12 @@ class UpdateResumeTest {
             status = UpdateStatus.Installing(update),
         )
         assertEquals(InstallResumeAction.INSTALL_NOT_COMPLETED, returned)
-        assertEquals(RetryAction.INSTALL, InstallResumePolicy.retryAction(returned))
 
         // 转为“安装尚未完成”后再次 onResume 不再自动循环。
         val settled = InstallResumePolicy.action(
             awaitingPermission = false,
             permissionGranted = true,
-            status = UpdateStatus.Failed(UpdateText.INSTALL_NOT_COMPLETED, RetryAction.INSTALL),
+            status = UpdateStatus.Failed(installNotCompleted),
         )
         assertEquals(InstallResumeAction.NONE, settled)
     }
@@ -42,12 +50,11 @@ class UpdateResumeTest {
             status = UpdateStatus.AwaitingPermission(update),
         )
         assertEquals(InstallResumeAction.PERMISSION_DENIED, denied)
-        assertEquals(RetryAction.INSTALL, InstallResumePolicy.retryAction(denied))
 
         val settled = InstallResumePolicy.action(
             awaitingPermission = false,
             permissionGranted = false,
-            status = UpdateStatus.Failed(UpdateText.PERMISSION_DENIED, RetryAction.INSTALL),
+            status = UpdateStatus.Failed(permissionFailure),
         )
         assertEquals(InstallResumeAction.NONE, settled)
     }
@@ -60,7 +67,6 @@ class UpdateResumeTest {
             status = UpdateStatus.Installing(update),
         )
         assertEquals(InstallResumeAction.INSTALL_NOT_COMPLETED, returned)
-        assertEquals(RetryAction.INSTALL, InstallResumePolicy.retryAction(returned))
 
         assertEquals(InstallResumeAction.NONE, InstallResumePolicy.action(false, true, UpdateStatus.Idle))
         assertEquals(InstallResumeAction.NONE, InstallResumePolicy.action(false, true, UpdateStatus.UpToDate))
@@ -74,7 +80,7 @@ class UpdateResumeTest {
         )
         assertEquals(
             InstallResumeAction.NONE,
-            InstallResumePolicy.action(false, true, UpdateStatus.Failed("x", RetryAction.INSTALL)),
+            InstallResumePolicy.action(false, true, UpdateStatus.Failed(installNotCompleted)),
         )
     }
 
@@ -88,7 +94,5 @@ class UpdateResumeTest {
             InstallResumeAction.PERMISSION_DENIED,
             InstallResumePolicy.action(true, false, UpdateStatus.Installing(update)),
         )
-        assertNull(InstallResumePolicy.retryAction(InstallResumeAction.NONE))
-        assertNull(InstallResumePolicy.retryAction(InstallResumeAction.LAUNCH_INSTALLER))
     }
 }

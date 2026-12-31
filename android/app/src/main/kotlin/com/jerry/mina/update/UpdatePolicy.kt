@@ -1,5 +1,6 @@
 package com.jerry.mina.update
 
+import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
 import java.io.OutputStream
@@ -50,9 +51,29 @@ internal data class Update(val versionName: String, val versionCode: Long, val s
     ) {
         val hash = MessageDigest.getInstance("SHA-256")
         val total = copyBounded(input, DigestOutputStream(output, hash), size, onProgress)
+        // 收满声明大小才进入校验；此前连接结束一律按下载中断处理，不显示校验阶段。
+        if (total < size) throw DownloadInterrupted()
         onVerifying()
-        require(total == size)
-        require(hash.digest().joinToString("") { "%02x".format(it) } == sha256)
+        if (hash.digest().joinToString("") { "%02x".format(it) } != sha256) throw VerificationFailed()
+    }
+}
+
+// 本地文件写入失败单独记录，避免把存储错误当作网络错误；ENOSPC 由 storageIsFull 识别。
+internal class StorageOutputStream(private val delegate: OutputStream) : OutputStream() {
+    override fun write(b: Int) = guard { delegate.write(b) }
+
+    override fun write(b: ByteArray, off: Int, len: Int) = guard { delegate.write(b, off, len) }
+
+    override fun flush() = guard { delegate.flush() }
+
+    override fun close() = guard { delegate.close() }
+
+    private fun guard(block: () -> Unit) {
+        try {
+            block()
+        } catch (error: IOException) {
+            throw StorageWriteFailed(error)
+        }
     }
 }
 
@@ -70,7 +91,8 @@ internal fun copyBounded(
         val count = input.read(buffer)
         if (count < 0) return total
         total += count
-        require(total <= limit)
+        // 超过清单大小按校验不通过处理，不再写入超出的字节。
+        if (total > limit) throw PayloadTooLarge()
         output.write(buffer, 0, count)
         onProgress(total)
     }
