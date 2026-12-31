@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900" viewBox="0 0 1200 900" font-family="'Noto Sans CJK SC','Noto Sans SC',sans-serif" font-size="15" fill="#3E352D" xml:lang="zh-CN">
+  <title>最近请求 · 记忆整理请求</title>
+  <desc>记忆整理作为独立请求种类出现在最近请求中：列表、成功详情与失败详情。示例均为虚构内容。</desc>
+  <defs>
+    <style>
+      .bold {font-weight:700} .meta {font-size:12px;fill:#6E6257} .label {font-size:13px;fill:#6E6257}
+      .center {text-anchor:middle} .end {text-anchor:end} .paper {fill:#FFFDF8;stroke:#D9CCBC}
+      .rule {fill:none;stroke:#D9CCBC} .chip {fill:#FBF0DD} .chip-text {fill:#8A5A1F;font-size:12px}
+      .ok {fill:#E7F0E5} .ok-text {fill:#3F6B4A;font-size:12px} .bad {fill:#F9E5DF} .bad-text {fill:#9B3A2A;font-size:12px}
+      .warn {fill:#FBF0DD} .warn-text {fill:#8A5A1F;font-size:12px}
+    </style>
+    <g id="device">
+      <rect x="0" y="6" width="360" height="780" rx="24" fill="#3E352D" opacity=".10"/>
+      <rect width="360" height="780" rx="24" fill="#FAF8EF"/>
+      <g fill="#6E6257">
+        <text x="16" y="16" font-size="11">9:41</text>
+        <path d="M303 15v-5h3v5zm5 0V7h3v8zm5 0V4h3v11z"/>
+        <rect x="324" y="5" width="18" height="10" rx="3" fill="none" stroke="#6E6257" stroke-width="1.2"/><rect x="326" y="7" width="12" height="6" rx="1.5"/><rect x="343" y="8" width="2" height="4" rx="1"/>
+      </g>
+      <rect x="126" y="766" width="108" height="4" rx="2" fill="#CDBFB0"/>
+    </g>
+    <path id="down" d="M-5 -2L0 3L5 -2" fill="none" stroke="#6B513C" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <g id="back">
+      <path d="M30 43L20 52L30 61" fill="none" stroke="#3E352D" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    </g>
+  </defs>
+
+  <rect width="1200" height="900" fill="#E8DFD3"/>
+  <text x="32" y="42" font-size="19" class="bold">最近请求 · 记忆整理请求</text>
+  <text x="1168" y="42" class="meta" text-anchor="end">mina　/　#31 → #26　　设计示意 · 虚构内容</text>
+
+  <g transform="translate(24 70)">
+    <use href="#device"/>
+    <use href="#back"/>
+    <text x="68" y="59" class="bold" font-size="20">最近请求</text>
+    <text x="16" y="98" class="meta">记忆整理只保留本次运行中最近 10 次</text>
+
+    <rect x="16" y="112" width="160" height="44" rx="12" fill="#EFE3D6"/>
+    <text x="96" y="139" class="center">对话</text>
+    <rect x="184" y="112" width="160" height="44" rx="12" fill="#6B513C"/>
+    <text x="264" y="139" class="center" fill="#FFF9F2" font-weight="700">记忆整理</text>
+
+    <text x="16" y="184" class="meta">与对话轮次分开显示；不占对话轮次号/尝试号</text>
+
+    <rect x="16" y="202" width="328" height="96" rx="12" fill="#FFFDF8" stroke="#9E8A77"/>
+    <text x="30" y="228" class="bold">记忆整理 · 第 12–15 轮</text>
+    <rect x="252" y="210" width="78" height="24" rx="12" class="ok"/>
+    <text x="291" y="226" class="ok-text center">已生成提案</text>
+    <text x="30" y="254" class="meta">来源：4 轮对话 + 核心记忆/索引摘要 + 约束</text>
+    <text x="30" y="278" class="meta">发送：收到响应 · 结果：生成 3 项提案</text>
+
+    <rect x="16" y="308" width="328" height="96" rx="12" class="paper"/>
+    <text x="30" y="334" class="bold">记忆整理 · 第 8–11 轮</text>
+    <rect x="252" y="316" width="78" height="24" rx="12" class="bad"/>
+    <text x="291" y="332" class="bad-text center">整理失败</text>
+    <text x="30" y="360" class="meta">来源：4 轮对话 + 核心记忆/索引摘要 + 约束</text>
+    <text x="30" y="384" class="meta">记忆没有改变，可回记忆页重试</text>
+
+    <rect x="16" y="414" width="328" height="96" rx="12" class="paper"/>
+    <text x="30" y="440" class="bold">记忆整理 · 第 4–7 轮</text>
+    <rect x="252" y="422" width="78" height="24" rx="12" class="ok"/>
+    <text x="291" y="438" class="ok-text center">已生成提案</text>
+    <text x="30" y="466" class="meta">来源：4 轮对话 + 核心记忆/索引摘要 + 约束</text>
+    <text x="30" y="490" class="meta">发送：已写出 · 结果：生成 2 项提案</text>
+
+    <rect x="16" y="540" width="328" height="92" rx="12" class="warn"/>
+    <text x="30" y="564" class="warn-text">记录只在本次运行内存，不写入聊天历史、</text>
+    <text x="30" y="586" class="warn-text">日志或诊断；进程结束、清除本机历史或角色</text>
+    <text x="30" y="608" class="warn-text">时间线失效后不可用。</text>
+
+    <text x="16" y="670" class="meta">对话视图保留既有轮次与尝试；记忆整理视图</text>
+    <text x="16" y="692" class="meta">只显示当前角色时间线的记录，不显示其他角色。</text>
+  </g>
+
+  <g transform="translate(420 70)">
+    <use href="#device"/>
+    <use href="#back"/>
+    <text x="68" y="59" class="bold" font-size="20">记忆整理</text>
+    <text x="16" y="98" class="meta">第 12–15 轮 · 记忆整理请求，不属于聊天轮次</text>
+
+    <text x="16" y="134" class="label">服务类别</text>
+    <text x="344" y="134" class="end">官方 · deepseek-flash</text>
+    <text x="16" y="158" class="meta">受理顺序 #3 · 非流式 · 当前角色时间线</text>
+    <path d="M16 174H344" class="rule"/>
+
+    <text x="16" y="202" class="bold">发送阶段</text>
+    <text x="16" y="230">发送</text><text x="344" y="230" class="label end">已写出</text>
+    <text x="16" y="256">响应</text><text x="344" y="256" class="label end">收到响应</text>
+    <text x="16" y="282">结果</text><text x="344" y="282" class="label end">生成 3 项提案（记忆页确认保存）</text>
+    <path d="M16 300H344" class="rule"/>
+
+    <text x="16" y="328" class="bold">请求内容</text><text x="344" y="328" class="meta end">按请求顺序</text>
+    <text x="16" y="358">固定整理指令</text><text x="344" y="358" class="label end">已发送</text><path d="M16 372H344" class="rule"/>
+    <text x="16" y="398">第 12–15 轮对话</text><text x="344" y="398" class="label end">4 轮</text><path d="M16 412H344" class="rule"/>
+    <text x="16" y="438">核心记忆与二层索引摘要</text><text x="344" y="438" class="label end">已发送</text><path d="M16 452H344" class="rule"/>
+    <text x="16" y="478">已纠正/已移除约束</text><text x="344" y="478" class="label end">已发送</text><path d="M16 492H344" class="rule"/>
+    <text x="16" y="520" fill="#6B513C" font-weight="700">展开查看完整请求体　›</text>
+
+    <rect x="16" y="546" width="328" height="126" rx="12" class="warn"/>
+    <text x="30" y="570" class="warn-text">只保留在本次运行内存，不写入聊天历史、</text>
+    <text x="30" y="592" class="warn-text">日志或诊断；进程结束、清除本机历史或角色</text>
+    <text x="30" y="614" class="warn-text">时间线失效后不可用。</text>
+    <text x="30" y="642" class="warn-text">不显示其他角色/时间线数据；内部角色引用与</text>
+    <text x="30" y="664" class="warn-text">批次不展示；不显示完整地址或密钥。</text>
+
+    <text x="16" y="704" class="meta">查看只读：不重发、不改变记忆、不推进整理范围。</text>
+  </g>
+
+  <g transform="translate(816 70)">
+    <use href="#device"/>
+    <use href="#back"/>
+    <text x="68" y="59" class="bold" font-size="20">记忆整理</text>
+    <text x="16" y="98" class="meta">第 8–11 轮 · 记忆整理请求，不属于聊天轮次</text>
+
+    <text x="16" y="134" class="label">服务类别</text>
+    <text x="344" y="134" class="end">官方 · deepseek-flash</text>
+    <text x="16" y="158" class="meta">受理顺序 #2 · 非流式 · 当前角色时间线</text>
+    <path d="M16 174H344" class="rule"/>
+
+    <text x="16" y="202" class="bold">发送阶段</text>
+    <text x="16" y="230">发送</text><text x="344" y="230" class="label end">是否发出无法确认</text>
+    <text x="16" y="256">响应</text><text x="344" y="256" class="label end">无法确认</text>
+    <text x="16" y="282">结果</text><text x="344" y="282" class="end" fill="#9B3A2A">整理失败，记忆没有改变</text>
+    <path d="M16 300H344" class="rule"/>
+
+    <rect x="16" y="318" width="328" height="70" rx="12" class="bad"/>
+    <text x="30" y="342" class="bad-text">未收到可证实的阶段证据；按最强可证实状态</text>
+    <text x="30" y="364" class="bad-text">显示，不推断已发出、已写出或收到响应。</text>
+
+    <text x="16" y="420" class="bold">请求内容</text>
+    <text x="16" y="450">固定整理指令</text><text x="344" y="450" class="label end">已发送</text><path d="M16 464H344" class="rule"/>
+    <text x="16" y="490">第 8–11 轮对话</text><text x="344" y="490" class="label end">4 轮</text><path d="M16 504H344" class="rule"/>
+    <text x="16" y="530">核心记忆与二层索引摘要</text><text x="344" y="530" class="label end">已发送</text><path d="M16 544H344" class="rule"/>
+    <text x="16" y="570">已纠正/已移除约束</text><text x="344" y="570" class="label end">已发送</text><path d="M16 584H344" class="rule"/>
+    <text x="16" y="612" fill="#6B513C" font-weight="700">展开查看完整请求体　›</text>
+
+    <text x="16" y="650" class="meta">可回记忆页重试；重试会产生新的记忆整理记录，</text>
+    <text x="16" y="672" class="meta">旧记录仍按实际结果保留。</text>
+    <rect x="16" y="696" width="328" height="46" rx="12" class="warn"/>
+    <text x="30" y="724" class="warn-text">清除、进程结束或角色时间线失效后不可用。</text>
+  </g>
+</svg>

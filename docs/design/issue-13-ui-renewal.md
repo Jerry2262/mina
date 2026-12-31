@@ -1,9 +1,9 @@
 ---
 issue: 13
-status: changed
+status: approved
 design_pr: "#51"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-31T14:27:43+08:00"
 ---
 
 # #13 UI 全面更新设计：暖纸·克制
@@ -419,3 +419,4 @@ flowchart TD
 | 2026-12-31 | #49 | [#30 个人档案](issue-30-profile.md) 增补 §2.3「入口」、§3.2 信息架构的「更多」菜单、§3.3 菜单项顺序与返回层级、§5.1 中更多菜单可用性：在「设置」后新增「个人档案」次级页；与「设置」同一可用性；保存/返回回对话。 | 设计评审中；front matter 置为 `changed`，待批准后恢复 `approved` 并记录本次设计 PR；合并前仍以 #47 批准版本为准（`maintainer`、`user` 于 `2026-12-31T12:09:44+08:00` 批准）。 |
 | 2026-12-31 | #49 | 批准记录：用户已授权主负责人决定常规交互，未逐稿确认视觉；独立 Agent profile-review 复核最终 SHA 05d1d7a 无阻断（非 GitHub 审批，见评论 8245719104；首轮 46f250a 复核见 8244387545）；[主负责人批准 design 05d1d7a](https://github.com/Jerry2262/mina/pull/49#issuecomment-8245725972)。 | 设计 PR #49 记录批准结论，front matter 更新为 `approved`、`design_pr: "#49"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T13:51:23+08:00"`；合并后生效；历史批准（#15、#34、#41、#43、#47）保留。 |
 | 2026-12-31 | #51 | [#31 角色长期记忆](issue-31-role-memory.md) 增补 §2.3、§3.1–3.3、§5.1：在「个人档案」后新增「角色记忆」次级页与记忆页（核心/索引/纠正/整理），等待/流式时仍可查看，整理请求期间全局禁止发送/设置/创建，提案待确认可继续聊天；目标菜单顺序为「设置」「个人档案」「角色记忆」「最近请求」「更新与诊断」＋分隔线＋「清除本机历史…」，首焦点按设置→个人档案（同禁用）→角色记忆（等待/流式可用）→最近请求，清除中仅「更新与诊断」可用。 | 设计 PR #51 评审中，合并前沿用 #49（`maintainer`、`user` 于 `2026-12-31T13:51:23+08:00` 批准）；本变更为 #31 草案，未批准。 |
+| 2026-12-31 | #51 | 批准记录：用户已授权主负责人决定常规交互细节（未逐稿确认视觉）；主负责人（`maintainer`）批准 #31 设计内容 b4bbbcd（[批准评论](https://github.com/Jerry2262/mina/pull/51#issuecomment-8246425208)，created_at 2026-12-31T14:27:43+08:00）；独立 Agent memory31-review 复核 b4bbbcd 无阻断（[评论](https://github.com/Jerry2262/mina/pull/51#issuecomment-8246417602)，非 GitHub 审批）；front matter 更新为 `approved`、`design_pr: "#51"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T14:27:43+08:00"`；合并后生效；历史批准（#15、#34、#41、#43、#47、#49）保留。 |

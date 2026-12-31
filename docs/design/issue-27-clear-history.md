@@ -1,9 +1,9 @@
 ---
 issue: 27
-status: changed
+status: approved
 design_pr: "#51"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-31T14:27:43+08:00"
 ---
 
 # 清除本机历史，保留设置
@@ -95,3 +95,5 @@ approved_at: ""
 2026-12-31 · 批准记录：[主负责人批准 design 05d1d7a](https://github.com/Jerry2262/mina/pull/49#issuecomment-8245725972)。用户已授权主负责人决定常规交互，未逐稿确认视觉；独立 Agent profile-review 复核最终 SHA 05d1d7a 无阻断（非 GitHub 审批，见评论 8245719104）。设计 PR #49 记录批准结论，front matter 更新为 `approved`、`design_pr: "#49"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T13:51:23+08:00"`；合并后生效；历史批准（#41、#43）保留。
 
 2026-12-31 · [#31 角色记忆](issue-31-role-memory.md) 接入 §2：原生核心、索引、明细、已纠正/已移除记录、派生索引、整理进度与提案随所属角色清除；清除后不重建，迟到整理结果不能回写；转交副本按 #33 增补（用户确认独立副本：清源不删副本、清中间角色不删其已交出副本、清目标删副本、全清全删、源更正不联动）。设计 PR #51 评审中，合并前沿用 #49（`maintainer`、`user` 于 `2026-12-31T13:51:23+08:00` 批准）。
+
+2026-12-31 · 批准记录：用户已授权主负责人决定常规交互细节（未逐稿确认视觉）；主负责人（`maintainer`）批准 #31 设计内容 b4bbbcd（[批准评论](https://github.com/Jerry2262/mina/pull/51#issuecomment-8246425208)，created_at 2026-12-31T14:27:43+08:00）；独立 Agent memory31-review 复核 b4bbbcd 无阻断（[评论](https://github.com/Jerry2262/mina/pull/51#issuecomment-8246417602)，非 GitHub 审批）；front matter 更新为 `approved`、`design_pr: "#51"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T14:27:43+08:00"`；合并后生效；历史批准（#41、#43、#49）保留。
