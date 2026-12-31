@@ -59,19 +59,7 @@ def _field_nodes(session):
 
 
 def _field_for_label(session, label):
-    nodes = pkg_nodes(session.device)
-    start = None
-    for index, node in enumerate(nodes):
-        if any((node.get(attr) or '').strip() == label
-               for attr in ('text', 'content-desc')):
-            start = index
-            break
-    if start is None:
-        return None
-    for node in nodes[start + 1:]:
-        if (node.get('class') or '').endswith('EditText'):
-            return node
-    return None
+    return ui.field_for_label(pkg_nodes(session.device), label)
 
 
 def _field_visible(session, label):
