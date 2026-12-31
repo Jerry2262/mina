@@ -1263,3 +1263,207 @@
     grid-template-columns: 3rem minmax(0, 1fr);
   }
 }
+
+/* #31 最近请求：对话 / 记忆整理切换与记忆整理列表/详情。 */
+
+.request-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: 4px var(--gutter) 8px;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}
+
+.request-tab {
+  flex: 1 1 120px;
+  min-height: var(--tap);
+  padding: 8px 16px;
+  border: 1px solid var(--outline);
+  border-radius: var(--radius-button);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-size: 1rem;
+  line-height: 1.5;
+  font-weight: 500;
+  text-align: center;
+  box-sizing: border-box;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.request-tab:active {
+  background-color: var(--primary-container);
+}
+
+.request-tab-selected {
+  border-color: var(--primary);
+  background-color: var(--primary);
+  color: var(--on-primary);
+  font-weight: 600;
+}
+
+.request-tab-selected:active {
+  background-color: var(--primary);
+}
+
+.request-memory-view,
+.request-memory-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+}
+
+.request-memory-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.538;
+  overflow-wrap: anywhere;
+}
+
+.request-memory-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  padding-top: 4px;
+  box-sizing: border-box;
+}
+
+.request-memory-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-height: var(--tap);
+  padding: 14px 16px;
+  border: 1px solid var(--outline);
+  border-radius: var(--radius-card);
+  background-color: var(--surface);
+  color: var(--ink);
+  text-align: left;
+  box-sizing: border-box;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.request-memory-card:active {
+  background-color: var(--primary-container);
+}
+
+.request-memory-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.request-memory-card-title {
+  font-size: 1rem;
+  line-height: 1.5;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.request-memory-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: var(--radius-s);
+  font-size: 0.8125rem;
+  line-height: 1.538;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+
+.request-memory-badge-success {
+  background-color: var(--success-container);
+  color: var(--success);
+}
+
+.request-memory-badge-error {
+  background-color: var(--error-container);
+  color: var(--error);
+}
+
+.request-memory-badge-pending {
+  background-color: var(--warning-container);
+  color: var(--warning);
+}
+
+.request-memory-meta {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.538;
+  overflow-wrap: anywhere;
+}
+
+.request-memory-source,
+.request-memory-stage {
+  color: var(--ink);
+  font-size: 0.875rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.request-memory-hint {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.538;
+  overflow-wrap: anywhere;
+}
+
+.request-memory-range {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.request-memory-warning {
+  width: 100%;
+  padding: 12px 16px;
+  border-radius: var(--radius-m);
+  background-color: var(--warning-container);
+  color: var(--warning);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+
+.request-memory-failure {
+  width: 100%;
+  padding: 12px 16px;
+  border-radius: var(--radius-m);
+  background-color: var(--error-container);
+  color: var(--error);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+
+.request-memory-expand .request-chevron {
+  margin-left: auto;
+}
+
+.request-memory-body {
+  max-width: 100%;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}

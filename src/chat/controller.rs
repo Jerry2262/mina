@@ -1,7 +1,8 @@
 //! 多角色对话控制器：角色设置保存/切换/重查、全局单在途请求、按角色历史与请求记录、
 //! 按范围清除与恢复。同步、无界面依赖；设置与传输由最小网关注入，方便主机测试。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::clear::{
     ClearAction, ClearBlockReason, ClearOutcome, ClearResult, ClearScope, ClearScopeKind,
@@ -9,6 +10,18 @@ use super::clear::{
 };
 use super::conversation::{
     self, Conversation, ErrorCode, InputError, Message, ProfileSelection, Turn, TurnState,
+};
+use super::memory::{
+    self, MemoryEntryView, MemoryKind, MemoryProposalDraft, MemorySnapshot, MemoryTopicView,
+    SourceRef, UserCorrectionAction,
+};
+use super::memory_extract::{
+    MemoryExtractionDetailView, MemoryExtractionListView, MemoryExtractionLog,
+    MemoryExtractionResult, MemoryExtractionSource,
+};
+use super::memory_organize::{self, OrganizeComposition, OrganizeTurn};
+use super::memory_store::{
+    MemoryClearOutcome, MemoryCommit, MemoryLoad, MemoryStore, MemoryUnavailableReason,
 };
 use super::protocol::{
     self, ProfileError, ProfileRead, RequestConfig, RoleSaveDraft, SaveProfileError,
@@ -94,6 +107,14 @@ pub struct StreamProjection {
     pub state: StreamProjectionState,
 }
 
+/// 选中角色的记忆可用性；不携带任何记忆正文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryAvailability {
+    Ready,
+    Unavailable,
+    Unverified,
+}
+
 /// 界面渲染所需的完整投影；规则与存档才是真源。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatSnapshot {
@@ -113,6 +134,12 @@ pub struct ChatSnapshot {
     pub role_loading: bool,
     /// 全局唯一在途请求所属角色。
     pub in_flight_role_id: Option<u64>,
+    pub memory_availability: MemoryAvailability,
+    pub memory_revision: u64,
+    pub native_revision: u64,
+    pub memory_extraction_revision: u64,
+    pub organizing_role_id: Option<u64>,
+    pub memory_proposal_pending: bool,
 }
 
 impl ChatSnapshot {
@@ -131,6 +158,12 @@ impl ChatSnapshot {
             clear_all_block_reason: Some(ClearBlockReason::Loading),
             role_loading: false,
             in_flight_role_id: None,
+            memory_availability: MemoryAvailability::Unavailable,
+            memory_revision: 0,
+            native_revision: 0,
+            memory_extraction_revision: 0,
+            organizing_role_id: None,
+            memory_proposal_pending: false,
         }
     }
 
@@ -241,6 +274,7 @@ impl ChatSnapshot {
         !self.loading
             && !self.role_loading
             && self.in_flight_role_id.is_none()
+            && self.organizing_role_id.is_none()
             && !self.clear_state.locks_chat()
             && matches!(
                 &self.settings,
@@ -370,6 +404,262 @@ pub enum ProfileSaveOutcome {
     Newer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryScopeToken {
+    pub role_id: u64,
+    pub timeline_generation: u64,
+    pub clear_generation: u64,
+    pub memory_revision: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryOrganizeFailure {
+    Invalid,
+    Error(ErrorCode),
+}
+
+impl MemoryOrganizeFailure {
+    pub fn message_key(self) -> &'static str {
+        match self {
+            MemoryOrganizeFailure::Invalid => "invalid",
+            MemoryOrganizeFailure::Error(code) => code.as_wire(),
+        }
+    }
+
+    pub fn reason_text(self) -> &'static str {
+        match self {
+            MemoryOrganizeFailure::Invalid => "整理结果无效",
+            MemoryOrganizeFailure::Error(code) => code.user_message(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryView {
+    pub token: MemoryScopeToken,
+    pub memory_availability: MemoryAvailability,
+    pub memory_revision: u64,
+    pub native_revision: u64,
+    pub now: String,
+    pub unavailable_reason: Option<MemoryUnavailableReason>,
+    pub core: Vec<MemoryEntryView>,
+    pub topics: Vec<MemoryTopicView>,
+    pub corrected: Vec<MemoryEntryView>,
+    pub organized_turn_count: usize,
+    pub remaining_turns: u32,
+    pub can_organize: bool,
+    pub proposal_pending: bool,
+    pub organize_failure: Option<MemoryOrganizeFailure>,
+    pub no_proposals_notice: bool,
+    pub organizing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryViewOutcome {
+    View(MemoryView),
+    Stale,
+    ClearInProgress,
+    Busy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryDetailOutcome {
+    Detail {
+        token: MemoryScopeToken,
+        memory_revision: u64,
+        entries: Vec<MemoryEntryView>,
+    },
+    Stale,
+    ClearInProgress,
+    Busy,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryWriteRejection {
+    EntryNotFound,
+    EntryNotEditable,
+    TextTooLong,
+    EndTimeInvalid,
+    Storage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryWriteOutcome {
+    Updated { memory_revision: u64 },
+    Rejected(MemoryWriteRejection),
+    Stale,
+    ClearInProgress,
+    Busy,
+    ProposalPending,
+    Unavailable,
+    Unverified,
+    PendingVerification,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryResolution {
+    Saved,
+    NotSaved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryRecheckOutcome {
+    Rechecked {
+        memory_availability: MemoryAvailability,
+        memory_revision: u64,
+        native_revision: u64,
+        resolution: Option<MemoryResolution>,
+    },
+    Stale,
+    ClearInProgress,
+    Busy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryOrganizePreview {
+    pub preview_id: u64,
+    pub role_id: u64,
+    pub timeline_generation: u64,
+    pub clear_generation: u64,
+    pub memory_revision: u64,
+    pub service_category: ServiceCategory,
+    pub model: String,
+    pub base_url: String,
+    pub turns: Vec<u64>,
+    pub first_turn: u64,
+    pub last_turn: u64,
+    pub turn_count: u32,
+    pub remaining_turns: u32,
+    pub request_body: String,
+    pub composition: OrganizeComposition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryOrganizePreviewOutcome {
+    Preview(MemoryOrganizePreview),
+    NoTurns,
+    TooLarge,
+    NotConfigured,
+    Unavailable,
+    Unverified,
+    ProposalPending,
+    Stale,
+    ClearInProgress,
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryOrganizeStartRejection {
+    Stale,
+    Busy,
+    ClearInProgress,
+    ProposalPending,
+    NotConfigured,
+    Unavailable,
+    Unverified,
+    Internal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryOrganizeStartOutcome {
+    Started { request_id: u64 },
+    Rejected(MemoryOrganizeStartRejection),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryProposalItemOp {
+    Add,
+    Change,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryProposalOldEntry {
+    pub id: String,
+    pub title: String,
+    pub time: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryProposalEntryView {
+    pub title: String,
+    pub body: String,
+    pub kind: MemoryKind,
+    pub time: String,
+    pub participants: Vec<String>,
+    pub tags: Vec<String>,
+    pub source_turns: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryProposalItemView {
+    pub index: usize,
+    pub op: MemoryProposalItemOp,
+    pub old_entry: Option<MemoryProposalOldEntry>,
+    pub entry: MemoryProposalEntryView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryProposalView {
+    pub token: MemoryScopeToken,
+    pub role_id: u64,
+    pub timeline_generation: u64,
+    pub clear_generation: u64,
+    pub memory_revision: u64,
+    pub base_memory_revision: u64,
+    pub request_id: u64,
+    pub turns: Vec<u64>,
+    pub first_turn: u64,
+    pub last_turn: u64,
+    pub count: u32,
+    pub remaining_turns: u32,
+    pub service_category: ServiceCategory,
+    pub model: String,
+    pub request_body: String,
+    pub composition: OrganizeComposition,
+    pub items: Vec<MemoryProposalItemView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryProposalOutcome {
+    Proposal(MemoryProposalView),
+    None,
+    Stale,
+    ClearInProgress,
+    Busy,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryProposalSaveRejection {
+    NothingSelected,
+    Stale,
+    Storage,
+    Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryProposalSaveOutcome {
+    Saved { memory_revision: u64 },
+    Rejected(MemoryProposalSaveRejection),
+    Stale,
+    ClearInProgress,
+    Busy,
+    ProposalMissing,
+    Unavailable,
+    Unverified,
+    PendingVerification,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryProposalDiscardOutcome {
+    Discarded,
+    Stale,
+    ClearInProgress,
+    Busy,
+    None,
+}
+
 #[derive(Debug, Clone)]
 struct RoleState {
     loaded: bool,
@@ -377,6 +667,48 @@ struct RoleState {
     unavailable: Option<UnavailableReason>,
     corrupted: bool,
     stream: Option<StreamProjection>,
+    memory: MemoryRoleState,
+}
+
+#[derive(Debug, Clone)]
+struct MemoryRoleState {
+    availability: MemoryAvailability,
+    snapshot: Option<MemorySnapshot>,
+    reason: Option<MemoryUnavailableReason>,
+    memory_revision: u64,
+    native_revision: u64,
+}
+
+impl MemoryRoleState {
+    fn ready(snapshot: MemorySnapshot) -> Self {
+        Self {
+            availability: MemoryAvailability::Ready,
+            memory_revision: snapshot.memory_revision,
+            native_revision: snapshot.native_revision,
+            snapshot: Some(snapshot),
+            reason: None,
+        }
+    }
+
+    fn unavailable(reason: MemoryUnavailableReason) -> Self {
+        Self {
+            availability: MemoryAvailability::Unavailable,
+            snapshot: None,
+            reason: Some(reason),
+            memory_revision: 0,
+            native_revision: 0,
+        }
+    }
+
+    fn unverified(memory_revision: u64, native_revision: u64) -> Self {
+        Self {
+            availability: MemoryAvailability::Unverified,
+            snapshot: None,
+            reason: None,
+            memory_revision,
+            native_revision,
+        }
+    }
 }
 
 impl RoleState {
@@ -387,6 +719,7 @@ impl RoleState {
             unavailable: None,
             corrupted: false,
             stream: None,
+            memory: MemoryRoleState::ready(MemorySnapshot::empty()),
         }
     }
 }
@@ -407,8 +740,89 @@ struct LockedRequest {
     profile: String,
 }
 
+#[derive(Debug, Clone)]
+struct PreviewCache {
+    preview: MemoryOrganizePreview,
+    service_id: u64,
+    credential_version: u64,
+    endpoint_url: String,
+    role_name: String,
+    batch: Vec<OrganizeTurn>,
+    now: String,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveOrganize {
+    request_id: RequestId,
+    role_id: u64,
+    role_name: String,
+    preview: MemoryOrganizePreview,
+    batch: Vec<OrganizeTurn>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingProposal {
+    base_memory_revision: u64,
+    request_id: u64,
+    turns: Vec<u64>,
+    remaining_turns: u32,
+    request_body: String,
+    composition: OrganizeComposition,
+    proposals: Vec<MemoryProposalDraft>,
+    anchors: BTreeMap<u64, Vec<SourceRef>>,
+    service_category: ServiceCategory,
+    model: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryResolutionOperation {
+    Correction,
+    ProposalSave,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingMemoryResolution {
+    role_id: u64,
+    base_revision: u64,
+    expected_revision: u64,
+    operation: MemoryResolutionOperation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryAccessError {
+    Stale,
+    ClearInProgress,
+    Busy,
+}
+
+#[derive(Debug, Clone)]
+struct OrganizeTarget {
+    role_id: u64,
+    role_name: String,
+    model: String,
+    service_id: u64,
+    credential_version: u64,
+    base_url: String,
+    endpoint_url: String,
+    service_category: ServiceCategory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrganizeTargetError {
+    NotConfigured,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryCommitOutcome {
+    Committed { memory_revision: u64 },
+    RejectedStorage,
+    PendingVerification,
+}
+
 pub struct ChatController {
     store: Store,
+    memory_store: MemoryStore,
     settings: Box<dyn SettingsGateway>,
     transport: Box<dyn TransportGateway>,
     settings_state: SettingsState,
@@ -431,16 +845,26 @@ pub struct ChatController {
     clear_scope: Option<ClearScope>,
     clear_files_confirmed: bool,
     role_clear_blocks: HashMap<u64, Option<ClearBlockReason>>,
+    memory_extractions: MemoryExtractionLog,
+    active_organize: Option<ActiveOrganize>,
+    pending_organize_preview: HashMap<u64, PreviewCache>,
+    proposals: HashMap<u64, PendingProposal>,
+    organize_failure: HashMap<u64, MemoryOrganizeFailure>,
+    organize_no_proposals: HashSet<u64>,
+    pending_memory_resolution: Option<PendingMemoryResolution>,
+    next_preview_id: u64,
 }
 
 impl ChatController {
     pub fn new(
         store: Store,
+        memory_store: MemoryStore,
         settings: Box<dyn SettingsGateway>,
         transport: Box<dyn TransportGateway>,
     ) -> Self {
         Self {
             store,
+            memory_store,
             settings,
             transport,
             settings_state: SettingsState::Missing(SettingsSummary::missing_default()),
@@ -463,6 +887,14 @@ impl ChatController {
             clear_scope: None,
             clear_files_confirmed: false,
             role_clear_blocks: HashMap::new(),
+            memory_extractions: MemoryExtractionLog::new(),
+            active_organize: None,
+            pending_organize_preview: HashMap::new(),
+            proposals: HashMap::new(),
+            organize_failure: HashMap::new(),
+            organize_no_proposals: HashSet::new(),
+            pending_memory_resolution: None,
+            next_preview_id: 0,
         }
     }
 
@@ -544,6 +976,22 @@ impl ChatController {
         } else {
             selected.and_then(|state| state.stream.clone())
         };
+        let memory = selected.map(|state| &state.memory);
+        let memory_availability = memory
+            .map(|memory| memory.availability)
+            .unwrap_or(MemoryAvailability::Unavailable);
+        let memory_revision = memory.map_or(0, |memory| memory.memory_revision);
+        let native_revision = memory.map_or(0, |memory| memory.native_revision);
+        let memory_proposal_pending =
+            self.proposals
+                .get(&self.selected_role_id)
+                .is_some_and(|proposal| {
+                    memory
+                        .and_then(|memory| memory.snapshot.as_ref())
+                        .is_some_and(|snapshot| {
+                            snapshot.memory_revision == proposal.base_memory_revision
+                        })
+                });
         ChatSnapshot {
             loading,
             settings: self.settings_state.clone(),
@@ -560,6 +1008,12 @@ impl ChatController {
             clear_all_block_reason: self.compute_clear_all_block_reason(),
             role_loading,
             in_flight_role_id: self.active_request.as_ref().map(|active| active.role_id),
+            memory_availability,
+            memory_revision,
+            native_revision,
+            memory_extraction_revision: self.memory_extractions.revision(self.selected_role_id),
+            organizing_role_id: self.active_organize.as_ref().map(|active| active.role_id),
+            memory_proposal_pending,
         }
     }
 
@@ -669,6 +1123,7 @@ impl ChatController {
     }
 
     fn apply_settings_state(&mut self, state: SettingsState) -> bool {
+        self.pending_organize_preview.clear();
         match state {
             SettingsState::Ok(_) | SettingsState::Missing(_) => {
                 let valid = state
@@ -697,6 +1152,7 @@ impl ChatController {
     }
 
     fn set_settings_anomaly(&mut self, state: SettingsState) {
+        self.pending_organize_preview.clear();
         self.settings_state = state;
         self.role_clear_blocks.clear();
         self.role_loading = false;
@@ -710,12 +1166,57 @@ impl ChatController {
             .unwrap_or_default();
         let mut blocks = HashMap::new();
         for id in ids {
-            blocks.insert(id, self.store.role_clear_block(id));
+            let chat_block = self.store.role_clear_block(id);
+            let mut memory_block = self.memory_store.role_clear_block(id);
+            if self
+                .roles
+                .get(&id)
+                .is_some_and(|state| state.memory.availability == MemoryAvailability::Unverified)
+            {
+                memory_block = Some(ClearBlockReason::Storage);
+            }
+            blocks.insert(id, merge_clear_blocks(chat_block, memory_block));
         }
         self.role_clear_blocks = blocks;
     }
 
+    fn load_memory_state(&self, role_id: u64) -> MemoryRoleState {
+        match self.memory_store.load(role_id) {
+            MemoryLoad::Ready(snapshot) => MemoryRoleState::ready(snapshot),
+            MemoryLoad::Unavailable(reason) => MemoryRoleState::unavailable(reason),
+        }
+    }
+
+    fn reload_memory_state(&mut self, role_id: u64) {
+        let state = self.load_memory_state(role_id);
+        if let Some(role) = self.roles.get_mut(&role_id) {
+            role.memory = state;
+        }
+    }
+
+    fn invalidate_role_ephemera(&mut self, role_id: u64) {
+        self.memory_extractions.invalidate_timeline(role_id);
+        self.proposals.remove(&role_id);
+        self.organize_failure.remove(&role_id);
+        self.organize_no_proposals.remove(&role_id);
+        self.pending_organize_preview.remove(&role_id);
+        if self
+            .pending_memory_resolution
+            .is_some_and(|pending| pending.role_id == role_id)
+        {
+            self.pending_memory_resolution = None;
+        }
+        if self
+            .active_organize
+            .as_ref()
+            .is_some_and(|active| active.role_id == role_id)
+        {
+            self.active_organize = None;
+        }
+    }
+
     fn load_role_state(&mut self, role_id: u64) {
+        let memory = self.load_memory_state(role_id);
         match self.store.load_role(role_id) {
             LoadOutcome::Loaded {
                 conversation,
@@ -723,6 +1224,7 @@ impl ChatController {
             } => {
                 if corrupted {
                     self.requests.invalidate_timeline(TimelineId::new(role_id));
+                    self.invalidate_role_ephemera(role_id);
                 }
                 self.roles.insert(
                     role_id,
@@ -732,12 +1234,14 @@ impl ChatController {
                         unavailable: None,
                         corrupted,
                         stream: None,
+                        memory,
                     },
                 );
             }
             LoadOutcome::Unavailable(reason) => {
                 if matches!(reason, UnavailableReason::CorruptNotPreserved) {
                     self.requests.invalidate_timeline(TimelineId::new(role_id));
+                    self.invalidate_role_ephemera(role_id);
                 }
                 self.roles.insert(
                     role_id,
@@ -747,6 +1251,7 @@ impl ChatController {
                         unavailable: Some(reason),
                         corrupted: false,
                         stream: None,
+                        memory,
                     },
                 );
             }
@@ -761,18 +1266,25 @@ impl ChatController {
         }
         let selected = self.settings_state.selected_role_id();
         let active_role = self.active_request.as_ref().map(|active| active.role_id);
-        let preserved = active_role.and_then(|role| self.roles.remove(&role));
+        let organize_role = self.active_organize.as_ref().map(|active| active.role_id);
+        let mut preserved: HashMap<u64, RoleState> = HashMap::new();
+        for role in [active_role, organize_role].into_iter().flatten() {
+            if let Some(state) = self.roles.remove(&role) {
+                preserved.insert(role, state);
+            }
+        }
         self.roles.clear();
-        if let (Some(role), Some(state)) = (active_role, preserved) {
+        for (role, state) in preserved {
             self.roles.insert(role, state);
         }
         self.selected_role_id = selected;
-        if active_role == Some(selected) && self.roles.contains_key(&selected) {
+        if self.roles.contains_key(&selected) {
             // 保留在途/已载入角色的 live 状态，不用磁盘覆盖。
         } else {
             self.roles.remove(&selected);
             self.load_role_state(selected);
         }
+        self.pending_organize_preview.clear();
         if bump_timeline {
             self.timeline_generation += 1;
         }
@@ -788,7 +1300,10 @@ impl ChatController {
             if !self.roles.get(&selected).is_some_and(|state| state.loaded) {
                 self.roles.remove(&selected);
                 self.load_role_state(selected);
+            } else {
+                self.reload_memory_state(selected);
             }
+            self.pending_organize_preview.clear();
         }
     }
 
@@ -867,7 +1382,7 @@ impl ChatController {
         if self.clear_state.locks_chat() {
             return RoleSaveOutcome::Rejected(RoleSaveRejection::ClearInProgress);
         }
-        if self.role_loading || self.active_request.is_some() {
+        if self.role_loading || self.active_request.is_some() || self.active_organize.is_some() {
             return RoleSaveOutcome::Rejected(RoleSaveRejection::Busy);
         }
         if matches!(
@@ -904,6 +1419,7 @@ impl ChatController {
             self.selected_role_id = selected;
             self.timeline_generation += 1;
             self.roles.insert(selected, RoleState::empty());
+            self.reload_memory_state(selected);
             self.requests.invalidate_timeline(TimelineId::new(selected));
         } else {
             self.adopt_selected_from_settings();
@@ -1045,9 +1561,12 @@ impl ChatController {
         if !self.roles.get(&target).is_some_and(|state| state.loaded) {
             self.roles.remove(&target);
             self.load_role_state(target);
+        } else {
+            self.reload_memory_state(target);
         }
         self.timeline_generation += 1;
         self.role_loading = false;
+        self.pending_organize_preview.clear();
         self.refresh_clear_blocks();
         SwitchOutcome::Switched { role_id: target }
     }
@@ -1137,19 +1656,27 @@ impl ChatController {
                 }
                 let selected = self.settings_state.selected_role_id();
                 let active_role = self.active_request.as_ref().map(|active| active.role_id);
-                let preserved = active_role.and_then(|role| self.roles.remove(&role));
+                let organize_role = self.active_organize.as_ref().map(|active| active.role_id);
+                let mut preserved: HashMap<u64, RoleState> = HashMap::new();
+                for role in [active_role, organize_role].into_iter().flatten() {
+                    if let Some(state) = self.roles.remove(&role) {
+                        preserved.insert(role, state);
+                    }
+                }
                 self.roles.clear();
-                if let (Some(role), Some(state)) = (active_role, preserved) {
+                for (role, mut state) in preserved {
+                    state.memory = self.load_memory_state(role);
                     self.roles.insert(role, state);
                 }
                 self.selected_role_id = selected;
-                if active_role == Some(selected) && self.roles.contains_key(&selected) {
+                if self.roles.contains_key(&selected) {
                     // 目标即在途角色：保留 live 状态，不重读覆盖。
                 } else {
                     self.roles.remove(&selected);
                     self.load_role_state(selected);
                 }
                 self.timeline_generation += 1;
+                self.pending_organize_preview.clear();
                 self.refresh_clear_blocks();
                 RecheckRolesOutcome::Reloaded
             }
@@ -1167,6 +1694,9 @@ impl ChatController {
             return ProfileReadOutcome::ClearInProgress;
         }
         if self.active_request.is_some() {
+            return ProfileReadOutcome::Busy;
+        }
+        if self.active_organize.is_some() {
             return ProfileReadOutcome::Busy;
         }
         match self.settings_state {
@@ -1223,6 +1753,9 @@ impl ChatController {
             return ProfileSaveOutcome::ClearInProgress;
         }
         if self.active_request.is_some() {
+            return ProfileSaveOutcome::Busy;
+        }
+        if self.active_organize.is_some() {
             return ProfileSaveOutcome::Busy;
         }
         match self.settings_state {
@@ -1308,6 +1841,907 @@ impl ChatController {
                 self.set_settings_anomaly(SettingsState::Newer);
                 ProfileSaveOutcome::Newer
             }
+        }
+    }
+
+    pub fn memory_scope_token(&self) -> MemoryScopeToken {
+        MemoryScopeToken {
+            role_id: self.selected_role_id,
+            timeline_generation: self.timeline_generation,
+            clear_generation: self.clear_generation,
+            memory_revision: self
+                .roles
+                .get(&self.selected_role_id)
+                .map_or(0, |state| state.memory.memory_revision),
+        }
+    }
+
+    fn has_valid_proposal(&self, role_id: u64) -> bool {
+        self.proposals.get(&role_id).is_some_and(|proposal| {
+            self.roles
+                .get(&role_id)
+                .and_then(|state| state.memory.snapshot.as_ref())
+                .is_some_and(|snapshot| snapshot.memory_revision == proposal.base_memory_revision)
+        })
+    }
+
+    fn check_memory_access(&self, token: &MemoryScopeToken) -> Result<(), MemoryAccessError> {
+        if !self.loaded || self.role_loading {
+            return Err(MemoryAccessError::Busy);
+        }
+        if self.clear_state.locks_chat() {
+            return Err(MemoryAccessError::ClearInProgress);
+        }
+        if *token != self.memory_scope_token() {
+            return Err(MemoryAccessError::Stale);
+        }
+        Ok(())
+    }
+
+    fn organize_target(&self) -> Result<OrganizeTarget, OrganizeTargetError> {
+        let summary = match &self.settings_state {
+            SettingsState::Ok(summary) | SettingsState::Missing(summary) => summary,
+            SettingsState::Unreadable | SettingsState::Newer => {
+                return Err(OrganizeTargetError::Unavailable)
+            }
+        };
+        let role = summary
+            .roles
+            .iter()
+            .find(|role| role.id == self.selected_role_id)
+            .ok_or(OrganizeTargetError::NotConfigured)?;
+        if role.id != self.selected_role_id || !role.configured {
+            return Err(OrganizeTargetError::NotConfigured);
+        }
+        let service_id = role.service_id.ok_or(OrganizeTargetError::NotConfigured)?;
+        let service = summary
+            .services
+            .iter()
+            .find(|service| service.id == service_id)
+            .ok_or(OrganizeTargetError::NotConfigured)?;
+        if !service.has_key {
+            return Err(OrganizeTargetError::NotConfigured);
+        }
+        let config = protocol::prepare_request_config(
+            role.id,
+            service.id,
+            service.credential_version,
+            &service.base_url,
+            &role.model,
+        )
+        .map_err(|_| OrganizeTargetError::NotConfigured)?;
+        Ok(OrganizeTarget {
+            role_id: role.id,
+            role_name: role.name.clone(),
+            model: role.model.clone(),
+            service_id: service.id,
+            credential_version: service.credential_version,
+            base_url: config.base_url.clone(),
+            endpoint_url: config.endpoint_url.clone(),
+            service_category: ServiceCategory::from_base_url(&service.base_url),
+        })
+    }
+
+    fn set_role_memory_ready(&mut self, role_id: u64, snapshot: MemorySnapshot) {
+        if let Some(state) = self.roles.get_mut(&role_id) {
+            state.memory = MemoryRoleState::ready(snapshot);
+        }
+    }
+
+    fn set_role_memory_unavailable(&mut self, role_id: u64, reason: MemoryUnavailableReason) {
+        if let Some(state) = self.roles.get_mut(&role_id) {
+            state.memory = MemoryRoleState::unavailable(reason);
+        }
+    }
+
+    fn set_role_memory_unverified(
+        &mut self,
+        role_id: u64,
+        memory_revision: u64,
+        native_revision: u64,
+    ) {
+        if let Some(state) = self.roles.get_mut(&role_id) {
+            state.memory = MemoryRoleState::unverified(memory_revision, native_revision);
+        }
+    }
+
+    fn finish_memory_committed(&mut self, role_id: u64, snapshot: MemorySnapshot) {
+        self.set_role_memory_ready(role_id, snapshot);
+        self.proposals.remove(&role_id);
+        self.organize_failure.remove(&role_id);
+        self.organize_no_proposals.remove(&role_id);
+        self.pending_organize_preview.clear();
+        if self
+            .pending_memory_resolution
+            .is_some_and(|pending| pending.role_id == role_id)
+        {
+            self.pending_memory_resolution = None;
+        }
+        self.refresh_clear_blocks();
+    }
+
+    fn commit_memory_operation(
+        &mut self,
+        role_id: u64,
+        base_revision: u64,
+        expected_revision: u64,
+        snapshot: MemorySnapshot,
+        operation: MemoryResolutionOperation,
+    ) -> MemoryCommitOutcome {
+        let base_native = self
+            .roles
+            .get(&role_id)
+            .map_or(0, |state| state.memory.native_revision);
+        match self.memory_store.commit(role_id, &snapshot) {
+            MemoryCommit::Committed { memory_revision } => {
+                self.finish_memory_committed(role_id, snapshot);
+                MemoryCommitOutcome::Committed { memory_revision }
+            }
+            MemoryCommit::NotCommitted => MemoryCommitOutcome::RejectedStorage,
+            MemoryCommit::Unknown => match self.memory_store.recheck(role_id) {
+                MemoryLoad::Ready(actual) if actual.memory_revision == expected_revision => {
+                    let memory_revision = actual.memory_revision;
+                    self.finish_memory_committed(role_id, actual);
+                    MemoryCommitOutcome::Committed { memory_revision }
+                }
+                MemoryLoad::Ready(actual) if actual.memory_revision == base_revision => {
+                    self.set_role_memory_ready(role_id, actual);
+                    self.refresh_clear_blocks();
+                    MemoryCommitOutcome::RejectedStorage
+                }
+                MemoryLoad::Ready(_) | MemoryLoad::Unavailable(_) => {
+                    self.set_role_memory_unverified(role_id, base_revision, base_native);
+                    self.pending_memory_resolution = Some(PendingMemoryResolution {
+                        role_id,
+                        base_revision,
+                        expected_revision,
+                        operation,
+                    });
+                    self.refresh_clear_blocks();
+                    MemoryCommitOutcome::PendingVerification
+                }
+            },
+        }
+    }
+
+    pub fn request_memory_view(&mut self, token: MemoryScopeToken) -> MemoryViewOutcome {
+        if let Err(error) = self.check_memory_access(&token) {
+            return match error {
+                MemoryAccessError::Stale => MemoryViewOutcome::Stale,
+                MemoryAccessError::ClearInProgress => MemoryViewOutcome::ClearInProgress,
+                MemoryAccessError::Busy => MemoryViewOutcome::Busy,
+            };
+        }
+        let role_id = self.selected_role_id;
+        let current_token = self.memory_scope_token();
+        let Some(state) = self.roles.get(&role_id) else {
+            return MemoryViewOutcome::View(MemoryView {
+                token: current_token,
+                memory_availability: MemoryAvailability::Unavailable,
+                memory_revision: 0,
+                native_revision: 0,
+                now: now_utc_iso8601(),
+                unavailable_reason: None,
+                core: Vec::new(),
+                topics: Vec::new(),
+                corrected: Vec::new(),
+                organized_turn_count: 0,
+                remaining_turns: 0,
+                can_organize: false,
+                proposal_pending: false,
+                organize_failure: None,
+                no_proposals_notice: false,
+                organizing: self.active_organize.is_some(),
+            });
+        };
+        let memory = state.memory.clone();
+        let (core, topics, corrected, organized_turn_count) = match &memory.snapshot {
+            Some(snapshot) => (
+                snapshot.core_view(),
+                snapshot.detail_topics(),
+                snapshot.corrected_view(),
+                snapshot.organized_turns.len(),
+            ),
+            None => (Vec::new(), Vec::new(), Vec::new(), 0),
+        };
+        let mut remaining_turns = 0u32;
+        let mut can_organize = false;
+        if let Some(snapshot) = &memory.snapshot {
+            if let Some(conversation) = self
+                .roles
+                .get(&role_id)
+                .and_then(|state| state.conversation.as_ref())
+            {
+                let eligible = memory_organize::eligible_turns(conversation, snapshot);
+                remaining_turns = eligible.len() as u32;
+                can_organize = !eligible.is_empty();
+            }
+        }
+        MemoryViewOutcome::View(MemoryView {
+            token: current_token,
+            memory_availability: memory.availability,
+            memory_revision: memory.memory_revision,
+            native_revision: memory.native_revision,
+            now: now_utc_iso8601(),
+            unavailable_reason: memory.reason,
+            core,
+            topics,
+            corrected,
+            organized_turn_count,
+            remaining_turns,
+            can_organize,
+            proposal_pending: self.has_valid_proposal(role_id),
+            organize_failure: self.organize_failure.get(&role_id).copied(),
+            no_proposals_notice: self.organize_no_proposals.contains(&role_id),
+            organizing: self.active_organize.is_some(),
+        })
+    }
+
+    pub fn request_memory_detail(
+        &mut self,
+        token: MemoryScopeToken,
+        ids: Vec<String>,
+    ) -> MemoryDetailOutcome {
+        if let Err(error) = self.check_memory_access(&token) {
+            return match error {
+                MemoryAccessError::Stale => MemoryDetailOutcome::Stale,
+                MemoryAccessError::ClearInProgress => MemoryDetailOutcome::ClearInProgress,
+                MemoryAccessError::Busy => MemoryDetailOutcome::Busy,
+            };
+        }
+        let current_token = self.memory_scope_token();
+        let role_id = self.selected_role_id;
+        let Some(memory) = self.roles.get(&role_id).map(|state| &state.memory) else {
+            return MemoryDetailOutcome::Unavailable;
+        };
+        let Some(snapshot) = &memory.snapshot else {
+            return MemoryDetailOutcome::Unavailable;
+        };
+        let mut entries = Vec::new();
+        for id in &ids {
+            if let Some(mut found) = snapshot.detail_views(std::slice::from_ref(id)) {
+                entries.append(&mut found);
+            }
+        }
+        MemoryDetailOutcome::Detail {
+            token: current_token,
+            memory_revision: memory.memory_revision,
+            entries,
+        }
+    }
+
+    pub fn request_memory_correct(
+        &mut self,
+        token: MemoryScopeToken,
+        entry_id: String,
+        action: UserCorrectionAction,
+        new_text: Option<String>,
+        end_time: Option<String>,
+    ) -> MemoryWriteOutcome {
+        if let Err(error) = self.check_memory_access(&token) {
+            return match error {
+                MemoryAccessError::Stale => MemoryWriteOutcome::Stale,
+                MemoryAccessError::ClearInProgress => MemoryWriteOutcome::ClearInProgress,
+                MemoryAccessError::Busy => MemoryWriteOutcome::Busy,
+            };
+        }
+        if self.active_organize.is_some() {
+            return MemoryWriteOutcome::Busy;
+        }
+        let role_id = self.selected_role_id;
+        if self.has_valid_proposal(role_id) {
+            return MemoryWriteOutcome::ProposalPending;
+        }
+        let Some(memory) = self.roles.get(&role_id).map(|state| state.memory.clone()) else {
+            return MemoryWriteOutcome::Unavailable;
+        };
+        match memory.availability {
+            MemoryAvailability::Unavailable => return MemoryWriteOutcome::Unavailable,
+            MemoryAvailability::Unverified => return MemoryWriteOutcome::Unverified,
+            MemoryAvailability::Ready => {}
+        }
+        let Some(base) = memory.snapshot else {
+            return MemoryWriteOutcome::Unavailable;
+        };
+        let now = now_utc_iso8601();
+        let next = match memory::apply_user_correction(
+            &base,
+            &entry_id,
+            action,
+            new_text.as_deref(),
+            end_time.as_deref(),
+            &now,
+        ) {
+            Ok(next) => next,
+            Err(error) => return MemoryWriteOutcome::Rejected(correction_rejection(error)),
+        };
+        let base_revision = base.memory_revision;
+        let expected_revision = next.memory_revision;
+        match self.commit_memory_operation(
+            role_id,
+            base_revision,
+            expected_revision,
+            next,
+            MemoryResolutionOperation::Correction,
+        ) {
+            MemoryCommitOutcome::Committed { memory_revision } => {
+                MemoryWriteOutcome::Updated { memory_revision }
+            }
+            MemoryCommitOutcome::RejectedStorage => {
+                MemoryWriteOutcome::Rejected(MemoryWriteRejection::Storage)
+            }
+            MemoryCommitOutcome::PendingVerification => MemoryWriteOutcome::PendingVerification,
+        }
+    }
+
+    pub fn request_memory_recheck(&mut self, token: MemoryScopeToken) -> MemoryRecheckOutcome {
+        if !self.loaded || self.role_loading {
+            return MemoryRecheckOutcome::Busy;
+        }
+        if self.clear_state.locks_chat() {
+            return MemoryRecheckOutcome::ClearInProgress;
+        }
+        if token != self.memory_scope_token() {
+            return MemoryRecheckOutcome::Stale;
+        }
+        let role_id = self.selected_role_id;
+        let mut resolution = None;
+        match self.memory_store.recheck(role_id) {
+            MemoryLoad::Ready(snapshot) => {
+                if let Some(pending) = self
+                    .pending_memory_resolution
+                    .filter(|pending| pending.role_id == role_id)
+                {
+                    if snapshot.memory_revision == pending.expected_revision {
+                        resolution = Some(MemoryResolution::Saved);
+                        self.pending_memory_resolution = None;
+                        if pending.operation == MemoryResolutionOperation::ProposalSave {
+                            self.proposals.remove(&role_id);
+                            self.organize_failure.remove(&role_id);
+                            self.organize_no_proposals.remove(&role_id);
+                            self.pending_organize_preview.clear();
+                        }
+                    } else if snapshot.memory_revision == pending.base_revision {
+                        resolution = Some(MemoryResolution::NotSaved);
+                        self.pending_memory_resolution = None;
+                    }
+                }
+                self.set_role_memory_ready(role_id, snapshot);
+            }
+            MemoryLoad::Unavailable(reason) => {
+                self.set_role_memory_unavailable(role_id, reason);
+            }
+        }
+        self.refresh_clear_blocks();
+        let (availability, memory_revision, native_revision) = self
+            .roles
+            .get(&role_id)
+            .map(|state| {
+                (
+                    state.memory.availability,
+                    state.memory.memory_revision,
+                    state.memory.native_revision,
+                )
+            })
+            .unwrap_or((MemoryAvailability::Unavailable, 0, 0));
+        MemoryRecheckOutcome::Rechecked {
+            memory_availability: availability,
+            memory_revision,
+            native_revision,
+            resolution,
+        }
+    }
+
+    pub fn request_memory_proposal(&mut self, token: MemoryScopeToken) -> MemoryProposalOutcome {
+        if let Err(error) = self.check_memory_access(&token) {
+            return match error {
+                MemoryAccessError::Stale => MemoryProposalOutcome::Stale,
+                MemoryAccessError::ClearInProgress => MemoryProposalOutcome::ClearInProgress,
+                MemoryAccessError::Busy => MemoryProposalOutcome::Busy,
+            };
+        }
+        let role_id = self.selected_role_id;
+        let Some(memory) = self.roles.get(&role_id).map(|state| state.memory.clone()) else {
+            return MemoryProposalOutcome::Unavailable;
+        };
+        let Some(snapshot) = memory.snapshot else {
+            return MemoryProposalOutcome::Unavailable;
+        };
+        let Some(proposal) = self.proposals.get(&role_id).cloned() else {
+            return MemoryProposalOutcome::None;
+        };
+        if proposal.base_memory_revision != snapshot.memory_revision {
+            self.proposals.remove(&role_id);
+            return MemoryProposalOutcome::None;
+        }
+        let current_token = self.memory_scope_token();
+        let items = proposal
+            .proposals
+            .iter()
+            .enumerate()
+            .map(|(index, draft)| match draft {
+                MemoryProposalDraft::Add { entry } => MemoryProposalItemView {
+                    index,
+                    op: MemoryProposalItemOp::Add,
+                    old_entry: None,
+                    entry: proposal_entry_view(entry),
+                },
+                MemoryProposalDraft::Change {
+                    target_id,
+                    new_entry,
+                } => MemoryProposalItemView {
+                    index,
+                    op: MemoryProposalItemOp::Change,
+                    old_entry: Some(match snapshot.entry(target_id) {
+                        Some(entry) => MemoryProposalOldEntry {
+                            id: entry.id.clone(),
+                            title: entry.title.clone(),
+                            time: entry.time.clone(),
+                        },
+                        None => MemoryProposalOldEntry {
+                            id: target_id.clone(),
+                            title: String::new(),
+                            time: String::new(),
+                        },
+                    }),
+                    entry: proposal_entry_view(new_entry),
+                },
+            })
+            .collect();
+        let first_turn = proposal.turns.first().copied().unwrap_or(0);
+        let last_turn = proposal.turns.last().copied().unwrap_or(0);
+        MemoryProposalOutcome::Proposal(MemoryProposalView {
+            token: current_token,
+            role_id,
+            timeline_generation: self.timeline_generation,
+            clear_generation: self.clear_generation,
+            memory_revision: snapshot.memory_revision,
+            base_memory_revision: proposal.base_memory_revision,
+            request_id: proposal.request_id,
+            turns: proposal.turns.clone(),
+            first_turn,
+            last_turn,
+            count: proposal.turns.len() as u32,
+            remaining_turns: proposal.remaining_turns,
+            service_category: proposal.service_category,
+            model: proposal.model.clone(),
+            request_body: proposal.request_body.clone(),
+            composition: proposal.composition.clone(),
+            items,
+        })
+    }
+
+    pub fn request_memory_proposal_save(
+        &mut self,
+        token: MemoryScopeToken,
+        selected: Vec<usize>,
+    ) -> MemoryProposalSaveOutcome {
+        if let Err(error) = self.check_memory_access(&token) {
+            return match error {
+                MemoryAccessError::Stale => MemoryProposalSaveOutcome::Stale,
+                MemoryAccessError::ClearInProgress => MemoryProposalSaveOutcome::ClearInProgress,
+                MemoryAccessError::Busy => MemoryProposalSaveOutcome::Busy,
+            };
+        }
+        if self.active_organize.is_some() {
+            return MemoryProposalSaveOutcome::Busy;
+        }
+        let role_id = self.selected_role_id;
+        let Some(memory) = self.roles.get(&role_id).map(|state| state.memory.clone()) else {
+            return MemoryProposalSaveOutcome::Unavailable;
+        };
+        match memory.availability {
+            MemoryAvailability::Unavailable => return MemoryProposalSaveOutcome::Unavailable,
+            MemoryAvailability::Unverified => return MemoryProposalSaveOutcome::Unverified,
+            MemoryAvailability::Ready => {}
+        }
+        let Some(snapshot) = memory.snapshot else {
+            return MemoryProposalSaveOutcome::Unavailable;
+        };
+        let Some(proposal) = self.proposals.get(&role_id).cloned() else {
+            return MemoryProposalSaveOutcome::ProposalMissing;
+        };
+        if proposal.base_memory_revision != snapshot.memory_revision {
+            self.proposals.remove(&role_id);
+            return MemoryProposalSaveOutcome::Rejected(MemoryProposalSaveRejection::Stale);
+        }
+        let mut indices = selected;
+        indices.sort_unstable();
+        indices.dedup();
+        if indices.is_empty() {
+            return MemoryProposalSaveOutcome::Rejected(
+                MemoryProposalSaveRejection::NothingSelected,
+            );
+        }
+        let now = now_utc_iso8601();
+        let source_label = memory_organize::source_label(&proposal.turns);
+        let next = match memory::apply_proposal_selection(
+            &snapshot,
+            &proposal.proposals,
+            &indices,
+            &proposal.turns,
+            &proposal.anchors,
+            &source_label,
+            &now,
+        ) {
+            Ok(next) => next,
+            Err(memory::MemoryError::EmptySelection) => {
+                return MemoryProposalSaveOutcome::Rejected(
+                    MemoryProposalSaveRejection::NothingSelected,
+                )
+            }
+            Err(_) => {
+                return MemoryProposalSaveOutcome::Rejected(MemoryProposalSaveRejection::Invalid)
+            }
+        };
+        let base_revision = snapshot.memory_revision;
+        let expected_revision = next.memory_revision;
+        match self.commit_memory_operation(
+            role_id,
+            base_revision,
+            expected_revision,
+            next,
+            MemoryResolutionOperation::ProposalSave,
+        ) {
+            MemoryCommitOutcome::Committed { memory_revision } => {
+                MemoryProposalSaveOutcome::Saved { memory_revision }
+            }
+            MemoryCommitOutcome::RejectedStorage => {
+                MemoryProposalSaveOutcome::Rejected(MemoryProposalSaveRejection::Storage)
+            }
+            MemoryCommitOutcome::PendingVerification => {
+                MemoryProposalSaveOutcome::PendingVerification
+            }
+        }
+    }
+
+    pub fn request_memory_proposal_discard(
+        &mut self,
+        token: MemoryScopeToken,
+    ) -> MemoryProposalDiscardOutcome {
+        if let Err(error) = self.check_memory_access(&token) {
+            return match error {
+                MemoryAccessError::Stale => MemoryProposalDiscardOutcome::Stale,
+                MemoryAccessError::ClearInProgress => MemoryProposalDiscardOutcome::ClearInProgress,
+                MemoryAccessError::Busy => MemoryProposalDiscardOutcome::Busy,
+            };
+        }
+        if self.active_organize.is_some() {
+            return MemoryProposalDiscardOutcome::Busy;
+        }
+        if self.proposals.remove(&self.selected_role_id).is_some() {
+            MemoryProposalDiscardOutcome::Discarded
+        } else {
+            MemoryProposalDiscardOutcome::None
+        }
+    }
+
+    pub fn request_memory_organize_preview(
+        &mut self,
+        token: MemoryScopeToken,
+    ) -> MemoryOrganizePreviewOutcome {
+        if !self.loaded || self.role_loading {
+            return MemoryOrganizePreviewOutcome::Busy;
+        }
+        if self.clear_state.locks_chat() {
+            return MemoryOrganizePreviewOutcome::ClearInProgress;
+        }
+        if token != self.memory_scope_token() {
+            return MemoryOrganizePreviewOutcome::Stale;
+        }
+        if self.active_request.is_some() || self.active_organize.is_some() {
+            return MemoryOrganizePreviewOutcome::Busy;
+        }
+        let role_id = self.selected_role_id;
+        if self.has_valid_proposal(role_id) {
+            return MemoryOrganizePreviewOutcome::ProposalPending;
+        }
+        let Some(memory) = self.roles.get(&role_id).map(|state| state.memory.clone()) else {
+            return MemoryOrganizePreviewOutcome::Unavailable;
+        };
+        match memory.availability {
+            MemoryAvailability::Unavailable => return MemoryOrganizePreviewOutcome::Unavailable,
+            MemoryAvailability::Unverified => return MemoryOrganizePreviewOutcome::Unverified,
+            MemoryAvailability::Ready => {}
+        }
+        let Some(snapshot) = memory.snapshot else {
+            return MemoryOrganizePreviewOutcome::Unavailable;
+        };
+        let target = match self.organize_target() {
+            Ok(target) => target,
+            Err(OrganizeTargetError::NotConfigured) => {
+                return MemoryOrganizePreviewOutcome::NotConfigured
+            }
+            Err(OrganizeTargetError::Unavailable) => {
+                return MemoryOrganizePreviewOutcome::Unavailable
+            }
+        };
+        let Some(conversation) = self
+            .roles
+            .get(&role_id)
+            .and_then(|state| state.conversation.as_ref())
+        else {
+            return MemoryOrganizePreviewOutcome::Unavailable;
+        };
+        self.organize_failure.remove(&role_id);
+        self.organize_no_proposals.remove(&role_id);
+        let now = now_utc_iso8601();
+        let plan = match memory_organize::plan_organize(
+            &target.model,
+            &target.role_name,
+            &snapshot,
+            conversation,
+            &now,
+        ) {
+            Ok(plan) => plan,
+            Err(memory_organize::OrganizeError::NoTurns) => {
+                return MemoryOrganizePreviewOutcome::NoTurns
+            }
+            Err(memory_organize::OrganizeError::TooLarge) => {
+                return MemoryOrganizePreviewOutcome::TooLarge
+            }
+        };
+        let turns: Vec<u64> = plan.turns.iter().map(|turn| turn.turn_number).collect();
+        let (Some(first_turn), Some(last_turn)) = (turns.first().copied(), turns.last().copied())
+        else {
+            return MemoryOrganizePreviewOutcome::NoTurns;
+        };
+        self.next_preview_id = self.next_preview_id.saturating_add(1);
+        let preview_id = self.next_preview_id;
+        let preview = MemoryOrganizePreview {
+            preview_id,
+            role_id,
+            timeline_generation: self.timeline_generation,
+            clear_generation: self.clear_generation,
+            memory_revision: snapshot.memory_revision,
+            service_category: target.service_category,
+            model: target.model.clone(),
+            base_url: target.base_url.clone(),
+            turns: turns.clone(),
+            first_turn,
+            last_turn,
+            turn_count: turns.len() as u32,
+            remaining_turns: plan.remaining as u32,
+            request_body: plan.body.clone(),
+            composition: plan.composition.clone(),
+        };
+        let cache = PreviewCache {
+            preview: preview.clone(),
+            service_id: target.service_id,
+            credential_version: target.credential_version,
+            endpoint_url: target.endpoint_url,
+            role_name: target.role_name,
+            batch: plan.turns,
+            now,
+        };
+        self.pending_organize_preview.insert(role_id, cache);
+        MemoryOrganizePreviewOutcome::Preview(preview)
+    }
+
+    pub fn request_memory_organize_start(
+        &mut self,
+        token: MemoryScopeToken,
+        preview_id: u64,
+    ) -> MemoryOrganizeStartOutcome {
+        if !self.loaded || self.role_loading {
+            return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Busy);
+        }
+        if self.clear_state.locks_chat() {
+            return MemoryOrganizeStartOutcome::Rejected(
+                MemoryOrganizeStartRejection::ClearInProgress,
+            );
+        }
+        if token != self.memory_scope_token() {
+            return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Stale);
+        }
+        if self.active_request.is_some() || self.active_organize.is_some() {
+            return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Busy);
+        }
+        let role_id = self.selected_role_id;
+        if self.has_valid_proposal(role_id) {
+            return MemoryOrganizeStartOutcome::Rejected(
+                MemoryOrganizeStartRejection::ProposalPending,
+            );
+        }
+        self.organize_failure.remove(&role_id);
+        self.organize_no_proposals.remove(&role_id);
+        let Some(cache) = self.pending_organize_preview.remove(&role_id) else {
+            return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Stale);
+        };
+        if cache.preview.preview_id != preview_id
+            || cache.preview.role_id != token.role_id
+            || cache.preview.timeline_generation != token.timeline_generation
+            || cache.preview.clear_generation != token.clear_generation
+            || cache.preview.memory_revision != token.memory_revision
+        {
+            return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Stale);
+        }
+        let Some(memory) = self.roles.get(&role_id).map(|state| state.memory.clone()) else {
+            return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Unavailable);
+        };
+        match memory.availability {
+            MemoryAvailability::Unavailable => {
+                return MemoryOrganizeStartOutcome::Rejected(
+                    MemoryOrganizeStartRejection::Unavailable,
+                )
+            }
+            MemoryAvailability::Unverified => {
+                return MemoryOrganizeStartOutcome::Rejected(
+                    MemoryOrganizeStartRejection::Unverified,
+                )
+            }
+            MemoryAvailability::Ready => {}
+        }
+        let Some(snapshot) = memory.snapshot else {
+            return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Unavailable);
+        };
+        let target = match self.organize_target() {
+            Ok(target) => target,
+            Err(OrganizeTargetError::NotConfigured) => {
+                return MemoryOrganizeStartOutcome::Rejected(
+                    MemoryOrganizeStartRejection::NotConfigured,
+                )
+            }
+            Err(OrganizeTargetError::Unavailable) => {
+                return MemoryOrganizeStartOutcome::Rejected(
+                    MemoryOrganizeStartRejection::Unavailable,
+                )
+            }
+        };
+        if target.role_id != cache.preview.role_id
+            || target.role_name != cache.role_name
+            || target.model != cache.preview.model
+            || target.service_id != cache.service_id
+            || target.credential_version != cache.credential_version
+            || target.base_url != cache.preview.base_url
+            || target.service_category != cache.preview.service_category
+        {
+            return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Stale);
+        }
+        let Some(conversation) = self
+            .roles
+            .get(&role_id)
+            .and_then(|state| state.conversation.as_ref())
+        else {
+            return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Unavailable);
+        };
+        let plan = match memory_organize::plan_organize(
+            &target.model,
+            &target.role_name,
+            &snapshot,
+            conversation,
+            &cache.now,
+        ) {
+            Ok(plan) => plan,
+            Err(_) => {
+                return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Stale)
+            }
+        };
+        let turns: Vec<u64> = plan.turns.iter().map(|turn| turn.turn_number).collect();
+        if plan.body != cache.preview.request_body
+            || turns != cache.preview.turns
+            || snapshot.memory_revision != cache.preview.memory_revision
+        {
+            return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Stale);
+        }
+        let Some(source) = MemoryExtractionSource::new(turns, plan.remaining as u32) else {
+            return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Stale);
+        };
+        let request_id = self.memory_extractions.accept(
+            role_id,
+            source,
+            target.service_category,
+            target.model.clone(),
+            plan.body.clone(),
+            Some(plan.composition.clone()),
+        );
+        let request_id_u64 = request_id.get();
+        let preview = cache.preview.clone();
+        self.active_organize = Some(ActiveOrganize {
+            request_id,
+            role_id,
+            role_name: target.role_name.clone(),
+            preview,
+            batch: cache.batch.clone(),
+        });
+        if self
+            .transport
+            .send(
+                request_id_u64,
+                0,
+                self.clear_generation,
+                role_id,
+                target.service_id,
+                target.credential_version,
+                &cache.endpoint_url,
+                &plan.body,
+            )
+            .is_err()
+        {
+            self.memory_extractions.mark_result(
+                request_id,
+                MemoryExtractionResult::Failed(ErrorCode::Internal),
+            );
+            self.active_organize = None;
+            self.organize_failure
+                .insert(role_id, MemoryOrganizeFailure::Error(ErrorCode::Internal));
+            return MemoryOrganizeStartOutcome::Started {
+                request_id: request_id_u64,
+            };
+        }
+        self.memory_extractions.mark_handed(request_id);
+        MemoryOrganizeStartOutcome::Started {
+            request_id: request_id_u64,
+        }
+    }
+
+    pub fn request_memory_extraction_list(
+        &mut self,
+        token: RequestScopeToken,
+    ) -> MemoryExtractionListView {
+        let current = self.request_scope_token();
+        let revision = self.memory_extractions.revision(current.role_id);
+        let empty = || MemoryExtractionListView {
+            role_id: current.role_id,
+            timeline_generation: current.timeline_generation,
+            clear_generation: current.clear_generation,
+            memory_extraction_revision: revision,
+            list: Vec::new(),
+            has_evicted: false,
+        };
+        if !self.loaded || self.role_loading || self.clear_state.locks_chat() || token != current {
+            return empty();
+        }
+        let Some(state) = self.roles.get(&current.role_id) else {
+            return empty();
+        };
+        if !state.loaded || state.corrupted || state.unavailable.is_some() {
+            return empty();
+        }
+        let list = self.memory_extractions.list(current.role_id);
+        MemoryExtractionListView {
+            role_id: current.role_id,
+            timeline_generation: current.timeline_generation,
+            clear_generation: current.clear_generation,
+            memory_extraction_revision: revision,
+            list: list.entries,
+            has_evicted: list.has_evicted,
+        }
+    }
+
+    pub fn request_memory_extraction_detail(
+        &mut self,
+        id: u64,
+        token: RequestScopeToken,
+    ) -> MemoryExtractionDetailView {
+        let current = self.request_scope_token();
+        let revision = self.memory_extractions.revision(current.role_id);
+        let empty = || MemoryExtractionDetailView {
+            role_id: current.role_id,
+            timeline_generation: current.timeline_generation,
+            clear_generation: current.clear_generation,
+            memory_extraction_revision: revision,
+            id,
+            record: None,
+        };
+        if !self.loaded || self.role_loading || self.clear_state.locks_chat() || token != current {
+            return empty();
+        }
+        let Some(state) = self.roles.get(&current.role_id) else {
+            return empty();
+        };
+        if !state.loaded || state.corrupted || state.unavailable.is_some() {
+            return empty();
+        }
+        MemoryExtractionDetailView {
+            role_id: current.role_id,
+            timeline_generation: current.timeline_generation,
+            clear_generation: current.clear_generation,
+            memory_extraction_revision: revision,
+            id,
+            record: self
+                .memory_extractions
+                .detail(current.role_id, RequestId::new(id)),
         }
     }
 
@@ -1431,6 +2865,9 @@ impl ChatController {
         if self.active_request.is_some() {
             return SendOutcome::Rejected(SendRejection::Busy);
         }
+        if self.active_organize.is_some() {
+            return SendOutcome::Rejected(SendRejection::Busy);
+        }
         if self.role_loading {
             return SendOutcome::Rejected(SendRejection::Unavailable);
         }
@@ -1527,6 +2964,9 @@ impl ChatController {
             return RetryOutcome::Rejected(RetryRejection::ClearInProgress);
         }
         if self.active_request.is_some() {
+            return RetryOutcome::Rejected(RetryRejection::Busy);
+        }
+        if self.active_organize.is_some() {
             return RetryOutcome::Rejected(RetryRejection::Busy);
         }
         if self.role_loading {
@@ -1777,7 +3217,135 @@ impl ChatController {
         }
     }
 
+    fn handle_organize_result(&mut self, request_id: RequestId, result_json: &str) {
+        let Some(active) = self.active_organize.take() else {
+            return;
+        };
+        let role_id = active.role_id;
+        if self.clear_state.locks_chat()
+            && self
+                .clear_scope
+                .as_ref()
+                .is_some_and(|scope| scope.contains(role_id))
+        {
+            self.memory_extractions.mark_result(
+                active.request_id,
+                MemoryExtractionResult::Failed(ErrorCode::Interrupted),
+            );
+            return;
+        }
+        let memory_snapshot = self
+            .roles
+            .get(&role_id)
+            .and_then(|state| state.memory.snapshot.clone());
+        match protocol::parse_transport_terminal(result_json) {
+            Ok(TransportTerminal::Body(body)) => {
+                self.memory_extractions.mark_response(request_id);
+                let Some(snapshot) = memory_snapshot else {
+                    self.memory_extractions
+                        .mark_result(request_id, MemoryExtractionResult::Invalid);
+                    self.organize_failure
+                        .insert(role_id, MemoryOrganizeFailure::Invalid);
+                    self.organize_no_proposals.remove(&role_id);
+                    return;
+                };
+                let completion = protocol::parse_chat_completion(&body);
+                let content = match completion.result {
+                    Ok(content) => content,
+                    Err(code) => {
+                        self.memory_extractions
+                            .mark_result(request_id, MemoryExtractionResult::Failed(code));
+                        self.organize_failure
+                            .insert(role_id, MemoryOrganizeFailure::Error(code));
+                        self.organize_no_proposals.remove(&role_id);
+                        return;
+                    }
+                };
+                match memory_organize::parse_organize_response(
+                    &content,
+                    &snapshot,
+                    &active.batch,
+                    &active.role_name,
+                ) {
+                    Ok(proposals) => {
+                        self.memory_extractions
+                            .mark_result(request_id, MemoryExtractionResult::ProposalGenerated);
+                        self.organize_failure.remove(&role_id);
+                        if proposals.is_empty() {
+                            self.proposals.remove(&role_id);
+                            self.organize_no_proposals.insert(role_id);
+                        } else {
+                            let mut anchors = BTreeMap::new();
+                            for turn in &active.batch {
+                                anchors.insert(
+                                    turn.turn_number,
+                                    memory_organize::anchors_for_turn(turn),
+                                );
+                            }
+                            let turns: Vec<u64> =
+                                active.batch.iter().map(|turn| turn.turn_number).collect();
+                            self.proposals.insert(
+                                role_id,
+                                PendingProposal {
+                                    base_memory_revision: snapshot.memory_revision,
+                                    request_id: request_id.get(),
+                                    turns,
+                                    remaining_turns: active.preview.remaining_turns,
+                                    request_body: active.preview.request_body.clone(),
+                                    composition: active.preview.composition.clone(),
+                                    proposals,
+                                    anchors,
+                                    service_category: active.preview.service_category,
+                                    model: active.preview.model.clone(),
+                                },
+                            );
+                            self.organize_no_proposals.remove(&role_id);
+                        }
+                    }
+                    Err(_) => {
+                        self.memory_extractions
+                            .mark_result(request_id, MemoryExtractionResult::Invalid);
+                        self.organize_failure
+                            .insert(role_id, MemoryOrganizeFailure::Invalid);
+                        self.organize_no_proposals.remove(&role_id);
+                        self.proposals.remove(&role_id);
+                    }
+                }
+            }
+            Ok(TransportTerminal::StreamEnd) => {
+                let code = ErrorCode::InvalidResponse;
+                self.memory_extractions
+                    .mark_result(request_id, MemoryExtractionResult::Failed(code));
+                self.organize_failure
+                    .insert(role_id, MemoryOrganizeFailure::Error(code));
+                self.organize_no_proposals.remove(&role_id);
+            }
+            Ok(TransportTerminal::Error(code)) => {
+                self.memory_extractions
+                    .mark_result(request_id, MemoryExtractionResult::Failed(code));
+                self.organize_failure
+                    .insert(role_id, MemoryOrganizeFailure::Error(code));
+                self.organize_no_proposals.remove(&role_id);
+            }
+            Err(code) => {
+                self.memory_extractions
+                    .mark_result(request_id, MemoryExtractionResult::Failed(code));
+                self.organize_failure
+                    .insert(role_id, MemoryOrganizeFailure::Error(code));
+                self.organize_no_proposals.remove(&role_id);
+            }
+        }
+    }
+
     pub fn on_request_result(&mut self, request_id: RequestId, result_json: &str) {
+        if self
+            .active_organize
+            .as_ref()
+            .is_some_and(|active| active.request_id == request_id)
+        {
+            self.handle_organize_result(request_id, result_json);
+            return;
+        }
         let Some(active) = self.active_request else {
             return;
         };
@@ -1875,6 +3443,18 @@ impl ChatController {
 
     /// 原生阶段证据只更新记录，不改变对话状态；未知或失效请求忽略。
     pub fn on_request_stage(&mut self, request_id: RequestId, stage: &str) -> bool {
+        // 请求标识全局唯一；终态后 active_organize 已清空，仍须把迟到证据补到
+        // 尚未淘汰/失效的整理记录（#26 最强证据归并）。命中整理记录即返回；
+        // 否则按既有对话尝试记录处理。
+        let memory_changed = match stage {
+            "pre_write" => self.memory_extractions.mark_pre_write_rejected(request_id),
+            "written" => self.memory_extractions.mark_written(request_id),
+            "response" => self.memory_extractions.mark_response(request_id),
+            _ => false,
+        };
+        if memory_changed {
+            return true;
+        }
         match stage {
             "pre_write" => self.requests.mark_pre_write_rejected(request_id),
             "written" => self.requests.mark_written(request_id),
@@ -1950,6 +3530,25 @@ impl ChatController {
     }
 
     pub fn expire_request(&mut self, request_id: RequestId) -> bool {
+        if self
+            .active_organize
+            .as_ref()
+            .is_some_and(|active| active.request_id == request_id)
+        {
+            let Some(active) = self.active_organize.take() else {
+                return false;
+            };
+            self.memory_extractions.mark_result(
+                request_id,
+                MemoryExtractionResult::Failed(ErrorCode::Timeout),
+            );
+            self.organize_failure.insert(
+                active.role_id,
+                MemoryOrganizeFailure::Error(ErrorCode::Timeout),
+            );
+            self.organize_no_proposals.remove(&active.role_id);
+            return true;
+        }
         let Some(active) = self.active_request else {
             return false;
         };
@@ -2179,10 +3778,15 @@ impl ChatController {
                         let mut all_absent = true;
                         let mut unknown = false;
                         for role in &scope.targets {
-                            match self.store.has_role_conversation_files(*role) {
-                                Some(false) => {}
-                                Some(true) => all_absent = false,
-                                None => unknown = true,
+                            for check in [
+                                self.store.has_role_conversation_files(*role),
+                                self.memory_store.has_role_data(*role),
+                            ] {
+                                match check {
+                                    Some(false) => {}
+                                    Some(true) => all_absent = false,
+                                    None => unknown = true,
+                                }
                             }
                         }
                         if unknown {
@@ -2246,6 +3850,7 @@ impl ChatController {
     }
 
     fn run_committed_clear(&mut self, scope: &ClearScope) -> ClearOutcome {
+        self.pending_organize_preview.clear();
         for role in &scope.targets {
             self.invalidate_role_for_clear(*role);
         }
@@ -2265,6 +3870,14 @@ impl ChatController {
             if self.store.clear_role_files(*role) != ClearFilesOutcome::Cleared {
                 all_cleared = false;
                 break;
+            }
+        }
+        if all_cleared {
+            for role in &scope.targets {
+                if self.memory_store.clear_role(*role) != MemoryClearOutcome::Cleared {
+                    all_cleared = false;
+                    break;
+                }
             }
         }
         if !all_cleared {
@@ -2304,19 +3917,28 @@ impl ChatController {
         }
     }
 
-    fn after_clear_success(&mut self, _scope: &ClearScope) {
+    fn after_clear_success(&mut self, scope: &ClearScope) {
         if matches!(
             self.settings_state,
             SettingsState::Unreadable | SettingsState::Newer
         ) {
             self.reload_settings_and_selected_role(false);
-        } else {
-            self.refresh_clear_blocks();
         }
+        for role in &scope.targets {
+            if self.roles.contains_key(role) {
+                self.reload_memory_state(*role);
+            }
+        }
+        if !self.roles.contains_key(&self.selected_role_id) {
+            self.load_role_state(self.selected_role_id);
+        }
+        self.pending_organize_preview.clear();
+        self.refresh_clear_blocks();
     }
 
     fn invalidate_role_for_clear(&mut self, role_id: u64) {
         self.requests.invalidate_timeline(TimelineId::new(role_id));
+        self.invalidate_role_ephemera(role_id);
         if self
             .active_request
             .is_some_and(|active| active.role_id == role_id)
@@ -2331,6 +3953,10 @@ impl ChatController {
             state.corrupted = false;
             state.stream = None;
             state.loaded = true;
+            state.memory = MemoryRoleState::unverified(
+                state.memory.memory_revision,
+                state.memory.native_revision,
+            );
         }
     }
 }
@@ -2340,10 +3966,75 @@ fn factor_reload_needed(settings: SettingsState) -> bool {
     matches!(settings, SettingsState::Unreadable | SettingsState::Newer)
 }
 
+fn merge_clear_blocks(
+    chat: Option<ClearBlockReason>,
+    memory: Option<ClearBlockReason>,
+) -> Option<ClearBlockReason> {
+    let blocks = [chat, memory];
+    if blocks.contains(&Some(ClearBlockReason::UnsupportedVersion)) {
+        Some(ClearBlockReason::UnsupportedVersion)
+    } else if blocks.contains(&Some(ClearBlockReason::Storage)) {
+        Some(ClearBlockReason::Storage)
+    } else {
+        None
+    }
+}
+
+fn correction_rejection(error: memory::MemoryError) -> MemoryWriteRejection {
+    match error {
+        memory::MemoryError::EntryNotFound => MemoryWriteRejection::EntryNotFound,
+        memory::MemoryError::EntryNotEditable => MemoryWriteRejection::EntryNotEditable,
+        memory::MemoryError::TextTooLong => MemoryWriteRejection::TextTooLong,
+        memory::MemoryError::EndTimeInvalid => MemoryWriteRejection::EndTimeInvalid,
+        _ => MemoryWriteRejection::Storage,
+    }
+}
+
+fn proposal_entry_view(entry: &memory::ProposedEntry) -> MemoryProposalEntryView {
+    MemoryProposalEntryView {
+        title: entry.title.clone(),
+        body: entry.body.clone(),
+        kind: entry.kind,
+        time: entry.time.clone(),
+        participants: entry.participants.clone(),
+        tags: entry.tags.clone(),
+        source_turns: entry.source_turns.clone(),
+    }
+}
+
+fn now_utc_iso8601() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64);
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60
+    )
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    (year + i64::from(month <= 2), month as u32, day as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chat::conversation::Role;
+    use crate::chat::memory_store::MemoryStoreFaults;
     use crate::chat::protocol::{
         Avatar, ReasoningEffort, RoleSummary, ServiceChoice, ServiceSummary, SettingsSummary,
         DEFAULT_BASE_URL, DEFAULT_MODEL,
@@ -2727,6 +4418,26 @@ mod tests {
             &self.controller.store
         }
 
+        fn memory_store(&self) -> &MemoryStore {
+            &self.controller.memory_store
+        }
+
+        fn memory_role_dir(&self, role_id: u64) -> PathBuf {
+            self.chat_dir
+                .parent()
+                .map(|parent| parent.join("memory"))
+                .unwrap_or_else(|| self.chat_dir.join("memory"))
+                .join(format!("role-{role_id}"))
+        }
+
+        fn set_memory_faults(&self, faults: MemoryStoreFaults) {
+            self.controller.memory_store.set_faults(faults);
+        }
+
+        fn clear_memory_faults(&self) {
+            self.controller.memory_store.clear_faults();
+        }
+
         fn set_save_responses(&self, responses: Vec<Result<SettingsState, SaveSettingsError>>) {
             self.settings.0.lock().unwrap().save_responses = responses.into();
         }
@@ -2887,10 +4598,94 @@ mod tests {
         })));
         let controller = ChatController::new(
             Store::new(chat_dir.to_path_buf()),
+            MemoryStore::new(
+                chat_dir
+                    .parent()
+                    .map(|parent| parent.join("memory"))
+                    .unwrap_or_else(|| chat_dir.join("memory")),
+            ),
             Box::new(settings.clone()),
             Box::new(transport.clone()),
         );
         (controller, settings, transport)
+    }
+
+    fn send_complete(harness: &mut Harness, user: &str, reply: &str) -> SendCall {
+        assert!(matches!(
+            harness.controller.send_message(user),
+            SendOutcome::Accepted { .. }
+        ));
+        let send = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(send.request_id), &success_result(reply));
+        send
+    }
+
+    fn begin_organize(harness: &mut Harness) -> (MemoryScopeToken, MemoryOrganizePreview, u64) {
+        let token = harness.controller.memory_scope_token();
+        let preview = match harness.controller.request_memory_organize_preview(token) {
+            MemoryOrganizePreviewOutcome::Preview(preview) => preview,
+            other => panic!("preview failed: {other:?}"),
+        };
+        let request_id = match harness
+            .controller
+            .request_memory_organize_start(token, preview.preview_id)
+        {
+            MemoryOrganizeStartOutcome::Started { request_id } => request_id,
+            other => panic!("start failed: {other:?}"),
+        };
+        (token, preview, request_id)
+    }
+
+    fn seed_memory_entry(
+        harness: &Harness,
+        role_id: u64,
+        title: &str,
+        body: &str,
+        turn: u64,
+    ) -> MemorySnapshot {
+        let anchors = BTreeMap::from([(
+            turn,
+            vec![
+                SourceRef {
+                    turn_number: turn,
+                    message_id: turn * 2 - 1,
+                    fingerprint: 1,
+                },
+                SourceRef {
+                    turn_number: turn,
+                    message_id: turn * 2,
+                    fingerprint: 1,
+                },
+            ],
+        )]);
+        let draft = MemoryProposalDraft::Add {
+            entry: memory::ProposedEntry {
+                title: title.to_string(),
+                body: body.to_string(),
+                kind: MemoryKind::UserStatement,
+                time: "现在".to_string(),
+                participants: vec!["你".to_string()],
+                tags: vec!["测试".to_string()],
+                source_turns: vec![turn],
+            },
+        };
+        let snapshot = memory::apply_proposal_selection(
+            &MemorySnapshot::empty(),
+            &[draft],
+            &[0],
+            &[turn],
+            &anchors,
+            &memory_organize::source_label(&[turn]),
+            "2026-12-31T12:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(
+            harness.memory_store().commit(role_id, &snapshot),
+            MemoryCommit::Committed { memory_revision: 1 }
+        );
+        snapshot
     }
 
     #[test]
@@ -7456,5 +9251,1274 @@ mod tests {
             }
         );
         assert_eq!(newer_recovered.profile_read_calls(), 2);
+    }
+
+    #[test]
+    fn memory_organize_proposal_save_and_correction() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut harness, "hi", "hello");
+        let sends_before = harness.sends().len();
+        let token = harness.controller.memory_scope_token();
+        assert_eq!(token.role_id, 1);
+        assert_eq!(token.memory_revision, 0);
+        let MemoryViewOutcome::View(view) = harness.controller.request_memory_view(token) else {
+            panic!("view failed");
+        };
+        assert_eq!(view.memory_availability, MemoryAvailability::Ready);
+        assert_eq!(view.memory_revision, 0);
+        assert_eq!(view.native_revision, 0);
+        assert!(view.core.is_empty());
+        assert!(view.can_organize);
+        assert_eq!(view.remaining_turns, 1);
+        assert!(!view.proposal_pending);
+        assert!(view.now.starts_with("20") && view.now.ends_with('Z'));
+
+        let preview = match harness.controller.request_memory_organize_preview(token) {
+            MemoryOrganizePreviewOutcome::Preview(preview) => preview,
+            other => panic!("preview failed: {other:?}"),
+        };
+        assert_eq!(preview.turns, vec![1]);
+        assert_eq!(preview.first_turn, 1);
+        assert_eq!(preview.last_turn, 1);
+        assert_eq!(preview.turn_count, 1);
+        assert_eq!(preview.remaining_turns, 0);
+        assert_eq!(preview.service_category, ServiceCategory::Official);
+        assert_eq!(preview.model, DEFAULT_MODEL);
+        assert_eq!(preview.memory_revision, 0);
+        assert!(preview.request_body.contains("当前时间："));
+        assert!(preview.request_body.contains("## 待整理对话"));
+        assert_eq!(preview.composition.turn_count, 1);
+        assert_eq!(harness.sends().len(), sends_before);
+        assert_eq!(
+            harness.controller.request_profile(),
+            ProfileReadOutcome::Loaded {
+                text: String::new()
+            }
+        );
+
+        let request_id = match harness
+            .controller
+            .request_memory_organize_start(token, preview.preview_id)
+        {
+            MemoryOrganizeStartOutcome::Started { request_id } => request_id,
+            other => panic!("start failed: {other:?}"),
+        };
+        assert_eq!(harness.sends().len(), sends_before + 1);
+        let organize_send = harness.last_send();
+        assert_eq!(organize_send.request_id, request_id);
+        assert_eq!(organize_send.attempt_id, 0);
+        assert_eq!(organize_send.request_body, preview.request_body);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.organizing_role_id, Some(1));
+        assert_eq!(snapshot.memory_extraction_revision, 2);
+        assert!(!snapshot.settings_enabled());
+        assert_eq!(
+            harness.controller.send_message("blocked"),
+            SendOutcome::Rejected(SendRejection::Busy)
+        );
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Rejected(RetryRejection::Busy)
+        );
+        assert_eq!(
+            harness.controller.request_profile(),
+            ProfileReadOutcome::Busy
+        );
+        assert_eq!(
+            harness.controller.request_save_profile("P".to_string()),
+            ProfileSaveOutcome::Busy
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(edit_draft(1, 1, "阿禾")),
+            RoleSaveOutcome::Rejected(RoleSaveRejection::Busy)
+        );
+        assert_eq!(
+            harness.controller.request_memory_correct(
+                token,
+                "m_0".to_string(),
+                UserCorrectionAction::Mistaken,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::Busy
+        );
+        assert_eq!(
+            harness.controller.request_memory_organize_preview(token),
+            MemoryOrganizePreviewOutcome::Busy
+        );
+        assert!(matches!(
+            harness.controller.request_memory_view(token),
+            MemoryViewOutcome::View(_)
+        ));
+        let list = harness
+            .controller
+            .request_memory_extraction_list(harness.controller.request_scope_token());
+        assert_eq!(list.list.len(), 1);
+        assert_eq!(list.list[0].id.get(), request_id);
+        assert_eq!(list.list[0].accepted_order, 1);
+        assert_eq!(list.list[0].turns, vec![1]);
+        assert_eq!(list.list[0].stage, SendStage::Sending);
+        assert_eq!(list.list[0].result, None);
+        let detail = harness
+            .controller
+            .request_memory_extraction_detail(request_id, harness.controller.request_scope_token());
+        let record = detail.record.unwrap();
+        assert_eq!(record.body.as_deref(), Some(preview.request_body.as_str()));
+        assert_eq!(record.composition, Some(preview.composition.clone()));
+        assert_eq!(record.stream, false);
+
+        let content = serde_json::json!({
+            "proposals": [{
+                "op": "add",
+                "entry": {
+                    "title": "喜欢乌龙茶",
+                    "body": "你平时更喜欢喝乌龙茶。",
+                    "kind": "user_statement",
+                    "time": "现在",
+                    "participants": ["你"],
+                    "tags": ["饮食"],
+                    "source_turns": [1]
+                }
+            }]
+        })
+        .to_string();
+        harness
+            .controller
+            .on_request_result(RequestId::new(request_id), &success_result(&content));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.organizing_role_id, None);
+        assert!(snapshot.memory_proposal_pending);
+        assert!(snapshot.settings_enabled());
+        let MemoryViewOutcome::View(view) = harness.controller.request_memory_view(token) else {
+            panic!("view failed");
+        };
+        assert!(view.proposal_pending);
+        assert_eq!(view.organize_failure, None);
+        let detail = harness
+            .controller
+            .request_memory_extraction_detail(request_id, harness.controller.request_scope_token());
+        let record = detail.record.unwrap();
+        assert_eq!(
+            record.result,
+            Some(MemoryExtractionResult::ProposalGenerated)
+        );
+        assert_eq!(record.stage, SendStage::ResponseReceived);
+        assert_eq!(
+            harness.controller.request_memory_correct(
+                token,
+                "m_0".to_string(),
+                UserCorrectionAction::Mistaken,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::ProposalPending
+        );
+        assert_eq!(
+            harness.controller.request_memory_organize_preview(token),
+            MemoryOrganizePreviewOutcome::ProposalPending
+        );
+        let proposal = match harness.controller.request_memory_proposal(token) {
+            MemoryProposalOutcome::Proposal(proposal) => proposal,
+            other => panic!("proposal failed: {other:?}"),
+        };
+        assert_eq!(proposal.items.len(), 1);
+        assert_eq!(proposal.items[0].op, MemoryProposalItemOp::Add);
+        assert!(proposal.items[0].old_entry.is_none());
+        assert_eq!(proposal.items[0].entry.title, "喜欢乌龙茶");
+        assert_eq!(proposal.items[0].entry.kind, MemoryKind::UserStatement);
+        assert_eq!(proposal.items[0].entry.source_turns, vec![1]);
+        assert_eq!(proposal.turns, vec![1]);
+        assert_eq!(proposal.count, 1);
+        assert_eq!(proposal.request_id, request_id);
+        assert_eq!(proposal.base_memory_revision, 0);
+        assert_eq!(proposal.request_body, preview.request_body);
+        assert_eq!(proposal.composition, preview.composition);
+
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_proposal_save(token, vec![0, 0]),
+            MemoryProposalSaveOutcome::Saved { memory_revision: 1 }
+        );
+        assert_eq!(harness.sends().len(), sends_before + 1);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.memory_revision, 1);
+        assert_eq!(snapshot.native_revision, 1);
+        assert!(!snapshot.memory_proposal_pending);
+        assert_eq!(harness.controller.request_list().entries.len(), 1);
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_proposal(harness.controller.memory_scope_token()),
+            MemoryProposalOutcome::None
+        );
+        let snapshot_debug = format!("{snapshot:?}");
+        assert!(!snapshot_debug.contains("喜欢乌龙茶"));
+        assert!(!snapshot_debug.contains("乌龙茶"));
+        let store_snapshot = match harness.memory_store().load(1) {
+            MemoryLoad::Ready(snapshot) => snapshot,
+            other => panic!("memory load failed: {other:?}"),
+        };
+        assert_eq!(store_snapshot.memory_revision, 1);
+        assert_eq!(store_snapshot.entries.len(), 1);
+        let MemoryViewOutcome::View(view) = harness
+            .controller
+            .request_memory_view(harness.controller.memory_scope_token())
+        else {
+            panic!("view failed");
+        };
+        assert_eq!(view.memory_revision, 1);
+        assert_eq!(view.core.len(), 1);
+        assert_eq!(view.core[0].title, "喜欢乌龙茶");
+        assert_eq!(
+            view.core[0].transferable,
+            store_snapshot.entries[0].transferable
+        );
+        assert!(!view.can_organize);
+        assert_eq!(view.remaining_turns, 0);
+        let entry_id = view.core[0].id.clone();
+
+        let token_done = harness.controller.memory_scope_token();
+        assert!(matches!(
+            harness.controller.request_memory_view(token),
+            MemoryViewOutcome::Stale
+        ));
+        assert_eq!(
+            harness.controller.request_memory_correct(
+                token_done,
+                entry_id.clone(),
+                UserCorrectionAction::Changed,
+                Some("现在喜欢绿茶".to_string()),
+                Some("2026-12-31".to_string())
+            ),
+            MemoryWriteOutcome::Updated { memory_revision: 2 }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.memory_revision, 2);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(harness.sends().len(), sends_before + 1);
+        let MemoryViewOutcome::View(view) = harness
+            .controller
+            .request_memory_view(harness.controller.memory_scope_token())
+        else {
+            panic!("view failed");
+        };
+        assert!(view
+            .core
+            .iter()
+            .any(|entry| entry.state == memory::MemoryState::Past && entry.title == "喜欢乌龙茶"));
+        assert!(view.core.iter().any(
+            |entry| entry.state == memory::MemoryState::Current && entry.body == "现在喜欢绿茶"
+        ));
+    }
+
+    #[test]
+    fn memory_organize_invalid_empty_failed_timeout_and_send_error() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut harness, "hi", "hello");
+        let (token, _preview, request_id) = begin_organize(&mut harness);
+        harness
+            .controller
+            .on_request_result(RequestId::new(request_id), &success_result("not json"));
+        let MemoryViewOutcome::View(view) = harness.controller.request_memory_view(token) else {
+            panic!("view failed");
+        };
+        assert_eq!(view.organize_failure, Some(MemoryOrganizeFailure::Invalid));
+        assert!(!view.proposal_pending);
+        assert!(!view.no_proposals_notice);
+        let detail = harness
+            .controller
+            .request_memory_extraction_detail(request_id, harness.controller.request_scope_token());
+        assert_eq!(
+            detail.record.unwrap().result,
+            Some(MemoryExtractionResult::Invalid)
+        );
+        assert!(matches!(
+            harness.memory_store().load(1),
+            MemoryLoad::Ready(snapshot) if snapshot.memory_revision == 0 && snapshot.entries.is_empty()
+        ));
+
+        let (token, _preview, request_id) = begin_organize(&mut harness);
+        harness.controller.on_request_result(
+            RequestId::new(request_id),
+            &success_result(r#"{"proposals":[]}"#),
+        );
+        let MemoryViewOutcome::View(view) = harness.controller.request_memory_view(token) else {
+            panic!("view failed");
+        };
+        assert_eq!(view.organize_failure, None);
+        assert!(view.no_proposals_notice);
+        assert!(!view.proposal_pending);
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_extraction_detail(
+                    request_id,
+                    harness.controller.request_scope_token()
+                )
+                .record
+                .unwrap()
+                .result,
+            Some(MemoryExtractionResult::ProposalGenerated)
+        );
+
+        let (token, _preview, request_id) = begin_organize(&mut harness);
+        harness
+            .controller
+            .on_request_result(RequestId::new(request_id), &error_result("network"));
+        let MemoryViewOutcome::View(view) = harness.controller.request_memory_view(token) else {
+            panic!("view failed");
+        };
+        assert_eq!(
+            view.organize_failure,
+            Some(MemoryOrganizeFailure::Error(ErrorCode::Network))
+        );
+        assert!(!view.no_proposals_notice);
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_extraction_detail(
+                    request_id,
+                    harness.controller.request_scope_token()
+                )
+                .record
+                .unwrap()
+                .result,
+            Some(MemoryExtractionResult::Failed(ErrorCode::Network))
+        );
+
+        let (token, _preview, request_id) = begin_organize(&mut harness);
+        assert!(harness
+            .controller
+            .expire_request(RequestId::new(request_id)));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.organizing_role_id, None);
+        let MemoryViewOutcome::View(view) = harness.controller.request_memory_view(token) else {
+            panic!("view failed");
+        };
+        assert_eq!(
+            view.organize_failure,
+            Some(MemoryOrganizeFailure::Error(ErrorCode::Timeout))
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_extraction_detail(
+                    request_id,
+                    harness.controller.request_scope_token()
+                )
+                .record
+                .unwrap()
+                .result,
+            Some(MemoryExtractionResult::Failed(ErrorCode::Timeout))
+        );
+
+        let mut send_error = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut send_error, "hi", "hello");
+        send_error.set_fail_jni(true);
+        let (token, _preview, request_id) = begin_organize(&mut send_error);
+        assert_eq!(send_error.controller.snapshot().organizing_role_id, None);
+        let MemoryViewOutcome::View(view) = send_error.controller.request_memory_view(token) else {
+            panic!("view failed");
+        };
+        assert_eq!(
+            view.organize_failure,
+            Some(MemoryOrganizeFailure::Error(ErrorCode::Internal))
+        );
+        let detail = send_error.controller.request_memory_extraction_detail(
+            request_id,
+            send_error.controller.request_scope_token(),
+        );
+        let record = detail.record.unwrap();
+        assert_eq!(
+            record.result,
+            Some(MemoryExtractionResult::Failed(ErrorCode::Internal))
+        );
+        assert_eq!(record.stage, SendStage::NotSent);
+    }
+
+    #[test]
+    fn memory_unknown_correction_pending_resolution_and_recheck() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        seed_memory_entry(&harness, 1, "角色1记忆", "你记得角色1", 1);
+        let token = harness.controller.memory_scope_token();
+        let MemoryRecheckOutcome::Rechecked {
+            memory_availability,
+            memory_revision,
+            native_revision,
+            resolution,
+        } = harness.controller.request_memory_recheck(token)
+        else {
+            panic!("recheck failed");
+        };
+        assert_eq!(memory_availability, MemoryAvailability::Ready);
+        assert_eq!(memory_revision, 1);
+        assert_eq!(native_revision, 1);
+        assert_eq!(resolution, None);
+        let token = harness.controller.memory_scope_token();
+        let MemoryViewOutcome::View(view) = harness.controller.request_memory_view(token) else {
+            panic!("view failed");
+        };
+        let entry_id = view.core[0].id.clone();
+
+        harness.set_memory_faults(MemoryStoreFaults {
+            fail_role_dir_sync: true,
+            fail_recheck_sync: true,
+            ..MemoryStoreFaults::default()
+        });
+        assert_eq!(
+            harness.controller.request_memory_correct(
+                token,
+                entry_id,
+                UserCorrectionAction::Mistaken,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::PendingVerification
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.memory_availability, MemoryAvailability::Unverified);
+        assert_eq!(snapshot.memory_revision, 1);
+        assert_eq!(
+            snapshot.clear_current_block_reason,
+            Some(ClearBlockReason::Storage)
+        );
+        let token_unverified = harness.controller.memory_scope_token();
+        assert_eq!(token_unverified.memory_revision, 1);
+        let MemoryViewOutcome::View(view) =
+            harness.controller.request_memory_view(token_unverified)
+        else {
+            panic!("view failed");
+        };
+        assert!(view.core.is_empty());
+        assert!(view.corrected.is_empty());
+        assert_eq!(view.memory_availability, MemoryAvailability::Unverified);
+        assert!(matches!(
+            harness.controller.request_memory_correct(
+                token_unverified,
+                "m_0".to_string(),
+                UserCorrectionAction::Mistaken,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::Unverified
+        ));
+
+        harness.clear_memory_faults();
+        let MemoryRecheckOutcome::Rechecked {
+            memory_availability,
+            memory_revision,
+            native_revision,
+            resolution,
+        } = harness.controller.request_memory_recheck(token_unverified)
+        else {
+            panic!("recheck failed");
+        };
+        assert_eq!(memory_availability, MemoryAvailability::Ready);
+        assert_eq!(memory_revision, 2);
+        assert_eq!(native_revision, 2);
+        assert_eq!(resolution, Some(MemoryResolution::Saved));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.memory_availability, MemoryAvailability::Ready);
+        assert_eq!(snapshot.memory_revision, 2);
+        assert_eq!(snapshot.clear_current_block_reason, None);
+        let MemoryViewOutcome::View(view) = harness
+            .controller
+            .request_memory_view(harness.controller.memory_scope_token())
+        else {
+            panic!("view failed");
+        };
+        assert!(view.core.is_empty());
+        assert_eq!(view.corrected.len(), 1);
+        assert_eq!(view.corrected[0].state, memory::MemoryState::Retracted);
+        assert_eq!(view.memory_revision, 2);
+    }
+
+    #[test]
+    fn memory_clear_target_clears_memory_and_preserves_other_role() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        seed_memory_entry(&harness, 1, "角色1记忆", "你记得角色1", 1);
+        seed_memory_entry(&harness, 2, "角色2记忆", "你记得角色2", 1);
+        let token = harness.controller.memory_scope_token();
+        assert!(matches!(
+            harness.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::Rechecked {
+                memory_availability: MemoryAvailability::Ready,
+                memory_revision: 1,
+                ..
+            }
+        ));
+        harness.set_memory_faults(MemoryStoreFaults {
+            fail_clear_remove: Some("current".to_string()),
+            ..MemoryStoreFaults::default()
+        });
+        let snapshot = harness.controller.snapshot();
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Start,
+            ClearScopeKind::Current,
+            snapshot.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::Incomplete);
+        assert!(harness.chat_dir.join("conversation.v1.json.clear").exists());
+        assert!(matches!(
+            harness.memory_store().load(1),
+            MemoryLoad::Ready(snapshot) if snapshot.memory_revision == 1 && snapshot.entries.len() == 1
+        ));
+        harness.clear_memory_faults();
+        let snapshot = harness.controller.snapshot();
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Retry,
+            ClearScopeKind::Current,
+            snapshot.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert!(!harness.chat_dir.join("conversation.v1.json.clear").exists());
+        let cleared = match harness.memory_store().load(1) {
+            MemoryLoad::Ready(snapshot) => snapshot,
+            other => panic!("memory load failed: {other:?}"),
+        };
+        assert_eq!(cleared.memory_revision, 2);
+        assert!(cleared.entries.is_empty());
+        let other = match harness.memory_store().load(2) {
+            MemoryLoad::Ready(snapshot) => snapshot,
+            other => panic!("memory load failed: {other:?}"),
+        };
+        assert_eq!(other.memory_revision, 1);
+        assert_eq!(other.entries.len(), 1);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.memory_availability, MemoryAvailability::Ready);
+        assert_eq!(snapshot.memory_revision, 2);
+        assert!(snapshot.messages().is_empty());
+        let MemoryViewOutcome::View(view) = harness
+            .controller
+            .request_memory_view(harness.controller.memory_scope_token())
+        else {
+            panic!("view failed");
+        };
+        assert!(view.core.is_empty());
+        assert_eq!(view.memory_revision, 2);
+
+        let snapshot = harness.controller.snapshot();
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Start,
+            ClearScopeKind::All,
+            snapshot.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        let other = match harness.memory_store().load(2) {
+            MemoryLoad::Ready(snapshot) => snapshot,
+            other => panic!("memory load failed: {other:?}"),
+        };
+        assert_eq!(other.memory_revision, 2);
+        assert!(other.entries.is_empty());
+    }
+
+    #[test]
+    fn memory_clear_target_cancels_active_organize_and_drops_late_result() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut harness, "hi", "hello");
+        let (_token, _preview, request_id) = begin_organize(&mut harness);
+        assert_eq!(harness.controller.snapshot().organizing_role_id, Some(1));
+        let snapshot = harness.controller.snapshot();
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Start,
+            ClearScopeKind::Current,
+            snapshot.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.organizing_role_id, None);
+        assert!(!snapshot.memory_proposal_pending);
+        let content = serde_json::json!({
+            "proposals": [{
+                "op": "add",
+                "entry": {
+                    "title": "迟到记忆",
+                    "body": "迟到的记忆不应写入。",
+                    "kind": "user_statement",
+                    "time": "现在",
+                    "participants": ["你"],
+                    "tags": ["测试"],
+                    "source_turns": [1]
+                }
+            }]
+        })
+        .to_string();
+        harness
+            .controller
+            .on_request_result(RequestId::new(request_id), &success_result(&content));
+        assert!(!harness.controller.snapshot().memory_proposal_pending);
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_proposal(harness.controller.memory_scope_token()),
+            MemoryProposalOutcome::None
+        );
+        let list = harness
+            .controller
+            .request_memory_extraction_list(harness.controller.request_scope_token());
+        assert!(list.list.is_empty());
+        assert!(!list.has_evicted);
+        assert!(harness
+            .controller
+            .request_memory_detail(harness.controller.memory_scope_token(), Vec::new())
+            .eq(&MemoryDetailOutcome::Detail {
+                token: harness.controller.memory_scope_token(),
+                memory_revision: 0,
+                entries: Vec::new(),
+            }));
+        assert!(matches!(
+            harness.memory_store().load(1),
+            MemoryLoad::Ready(snapshot) if snapshot.memory_revision == 0 && snapshot.entries.is_empty()
+        ));
+    }
+
+    #[test]
+    fn memory_roles_isolated_snapshot_has_no_content_and_tokens_stale() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        seed_memory_entry(&harness, 1, "角色1记忆", "你记得角色1的正文", 1);
+        let token = harness.controller.memory_scope_token();
+        assert!(matches!(
+            harness.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::Rechecked {
+                memory_availability: MemoryAvailability::Ready,
+                memory_revision: 1,
+                ..
+            }
+        ));
+        let token1 = harness.controller.memory_scope_token();
+        let MemoryViewOutcome::View(view1) = harness.controller.request_memory_view(token1) else {
+            panic!("view failed");
+        };
+        assert_eq!(view1.core.len(), 1);
+        assert_eq!(view1.core[0].title, "角色1记忆");
+        assert!(!format!("{:?}", harness.controller.snapshot()).contains("角色1记忆"));
+        assert!(!format!("{:?}", harness.controller.snapshot()).contains("你记得角色1的正文"));
+        assert_eq!(
+            switch_to(&mut harness, 2, default_state(2, 2)),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.memory_availability, MemoryAvailability::Ready);
+        assert_eq!(snapshot.memory_revision, 0);
+        assert_eq!(snapshot.native_revision, 0);
+        assert_eq!(snapshot.memory_extraction_revision, 0);
+        assert!(matches!(
+            harness.controller.request_memory_view(token1),
+            MemoryViewOutcome::Stale
+        ));
+        let token2 = harness.controller.memory_scope_token();
+        let MemoryViewOutcome::View(view2) = harness.controller.request_memory_view(token2) else {
+            panic!("view failed");
+        };
+        assert!(view2.core.is_empty());
+        assert!(!view2.can_organize);
+        assert_eq!(view2.remaining_turns, 0);
+        let list = harness
+            .controller
+            .request_memory_extraction_list(harness.controller.request_scope_token());
+        assert!(list.list.is_empty());
+        assert_eq!(list.role_id, 2);
+        let old_list = harness
+            .controller
+            .request_memory_extraction_list(harness.controller.request_scope_token());
+        assert_eq!(old_list.list.len(), 0);
+        assert_eq!(
+            switch_to(&mut harness, 1, default_state(1, 3)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.memory_revision, 1);
+        assert_eq!(snapshot.native_revision, 1);
+        assert_eq!(snapshot.memory_availability, MemoryAvailability::Ready);
+        assert!(!format!("{snapshot:?}").contains("角色1记忆"));
+        let MemoryViewOutcome::View(view) = harness
+            .controller
+            .request_memory_view(harness.controller.memory_scope_token())
+        else {
+            panic!("view failed");
+        };
+        assert_eq!(view.core.len(), 1);
+        assert_eq!(view.core[0].title, "角色1记忆");
+    }
+
+    #[test]
+    fn memory_clear_other_role_preserves_active_organize_and_proposal() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        assert_eq!(
+            switch_to(&mut harness, 2, default_state(2, 2)),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        send_complete(&mut harness, "r2q", "r2a");
+        let (_token2, _preview2, request_id) = begin_organize(&mut harness);
+        assert_eq!(harness.controller.snapshot().organizing_role_id, Some(2));
+        assert_eq!(
+            switch_to(&mut harness, 1, default_state(1, 3)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.organizing_role_id, Some(2));
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Start,
+            ClearScopeKind::Current,
+            snapshot.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert_eq!(harness.controller.snapshot().organizing_role_id, Some(2));
+        let content = serde_json::json!({
+            "proposals": [{
+                "op": "add",
+                "entry": {
+                    "title": "角色2整理",
+                    "body": "你记得角色2的整理结果。",
+                    "kind": "user_statement",
+                    "time": "现在",
+                    "participants": ["你"],
+                    "tags": ["测试"],
+                    "source_turns": [1]
+                }
+            }]
+        })
+        .to_string();
+        harness
+            .controller
+            .on_request_result(RequestId::new(request_id), &success_result(&content));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.organizing_role_id, None);
+        assert_eq!(snapshot.selected_role_id, 1);
+        assert!(!snapshot.memory_proposal_pending);
+        assert_eq!(
+            switch_to(&mut harness, 2, default_state(2, 4)),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert!(snapshot.memory_proposal_pending);
+        let MemoryViewOutcome::View(view) = harness
+            .controller
+            .request_memory_view(harness.controller.memory_scope_token())
+        else {
+            panic!("view failed");
+        };
+        assert!(view.proposal_pending);
+        assert!(view.can_organize);
+        assert_eq!(view.remaining_turns, 1);
+        assert!(view.core.is_empty());
+        let proposal = match harness
+            .controller
+            .request_memory_proposal(harness.controller.memory_scope_token())
+        {
+            MemoryProposalOutcome::Proposal(proposal) => proposal,
+            other => panic!("proposal failed: {other:?}"),
+        };
+        assert_eq!(proposal.items[0].entry.title, "角色2整理");
+        assert_eq!(proposal.service_category, ServiceCategory::Official);
+    }
+
+    #[test]
+    fn memory_command_gates_loading_request_clear_and_unavailable() {
+        let mut loading = Harness::new(default_state(1, 1));
+        let token = loading.controller.memory_scope_token();
+        assert_eq!(
+            loading.controller.request_memory_view(token),
+            MemoryViewOutcome::Busy
+        );
+        assert_eq!(
+            loading.controller.request_memory_detail(token, Vec::new()),
+            MemoryDetailOutcome::Busy
+        );
+        assert_eq!(
+            loading.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::Busy
+        );
+        assert_eq!(
+            loading.controller.request_memory_organize_preview(token),
+            MemoryOrganizePreviewOutcome::Busy
+        );
+        assert_eq!(
+            loading.controller.request_memory_proposal(token),
+            MemoryProposalOutcome::Busy
+        );
+        assert_eq!(
+            loading.controller.request_memory_proposal_discard(token),
+            MemoryProposalDiscardOutcome::Busy
+        );
+
+        let mut switching = Harness::new(default_state(1, 1)).load();
+        switching.set_select_responses(vec![Ok(default_state(2, 2))]);
+        let snapshot = switching.controller.snapshot();
+        assert_eq!(
+            switching.controller.switch_begin(
+                2,
+                snapshot.timeline_generation,
+                snapshot.clear_generation
+            ),
+            SwitchStep::Started
+        );
+        let token = switching.controller.memory_scope_token();
+        assert_eq!(
+            switching.controller.request_memory_view(token),
+            MemoryViewOutcome::Busy
+        );
+        assert_eq!(
+            switching.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::Busy
+        );
+        assert_eq!(
+            switching.controller.request_memory_organize_preview(token),
+            MemoryOrganizePreviewOutcome::Busy
+        );
+        assert!(switching
+            .controller
+            .request_memory_extraction_list(switching.controller.request_scope_token())
+            .list
+            .is_empty());
+
+        let mut waiting = Harness::new(default_state(1, 1)).load();
+        assert_eq!(
+            waiting.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let token = waiting.controller.memory_scope_token();
+        assert!(matches!(
+            waiting.controller.request_memory_view(token),
+            MemoryViewOutcome::View(_)
+        ));
+        assert_eq!(
+            waiting.controller.request_memory_organize_preview(token),
+            MemoryOrganizePreviewOutcome::Busy
+        );
+        assert_eq!(
+            waiting.controller.request_memory_organize_start(token, 1),
+            MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Busy)
+        );
+        assert_eq!(
+            waiting.controller.request_memory_correct(
+                token,
+                "m_0".to_string(),
+                UserCorrectionAction::Mistaken,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::Rejected(MemoryWriteRejection::EntryNotFound)
+        );
+        assert_eq!(
+            waiting
+                .controller
+                .request_memory_proposal_save(token, vec![0]),
+            MemoryProposalSaveOutcome::ProposalMissing
+        );
+
+        let mut clearing = Harness::new(default_state(1, 1)).load();
+        clearing.set_revoke_results(vec![false]);
+        let snapshot = clearing.controller.snapshot();
+        assert_eq!(
+            clearing
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Start,
+                    ClearScopeKind::Current,
+                    snapshot.clear_generation
+                )
+                .result,
+            ClearResult::Incomplete
+        );
+        let token = clearing.controller.memory_scope_token();
+        assert_eq!(
+            clearing.controller.request_memory_view(token),
+            MemoryViewOutcome::ClearInProgress
+        );
+        assert_eq!(
+            clearing.controller.request_memory_detail(token, Vec::new()),
+            MemoryDetailOutcome::ClearInProgress
+        );
+        assert_eq!(
+            clearing.controller.request_memory_correct(
+                token,
+                "m_0".to_string(),
+                UserCorrectionAction::Mistaken,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::ClearInProgress
+        );
+        assert_eq!(
+            clearing.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::ClearInProgress
+        );
+        assert_eq!(
+            clearing.controller.request_memory_organize_preview(token),
+            MemoryOrganizePreviewOutcome::ClearInProgress
+        );
+        assert_eq!(
+            clearing.controller.request_memory_organize_start(token, 1),
+            MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::ClearInProgress)
+        );
+        assert_eq!(
+            clearing.controller.request_memory_proposal(token),
+            MemoryProposalOutcome::ClearInProgress
+        );
+        assert_eq!(
+            clearing
+                .controller
+                .request_memory_proposal_save(token, vec![0]),
+            MemoryProposalSaveOutcome::ClearInProgress
+        );
+        assert_eq!(
+            clearing.controller.request_memory_proposal_discard(token),
+            MemoryProposalDiscardOutcome::ClearInProgress
+        );
+        assert!(clearing
+            .controller
+            .request_memory_extraction_list(clearing.controller.request_scope_token())
+            .list
+            .is_empty());
+
+        let unavailable = Harness::new(default_state(1, 1));
+        unavailable.set_memory_faults(MemoryStoreFaults {
+            fail_load_read: true,
+            fail_recheck_sync: true,
+            ..MemoryStoreFaults::default()
+        });
+        let mut unavailable = unavailable.load();
+        let snapshot = unavailable.controller.snapshot();
+        assert_eq!(
+            snapshot.memory_availability,
+            MemoryAvailability::Unavailable
+        );
+        let token = unavailable.controller.memory_scope_token();
+        let MemoryViewOutcome::View(view) = unavailable.controller.request_memory_view(token)
+        else {
+            panic!("view failed");
+        };
+        assert_eq!(view.memory_availability, MemoryAvailability::Unavailable);
+        assert_eq!(
+            view.unavailable_reason,
+            Some(MemoryUnavailableReason::Storage)
+        );
+        assert!(view.core.is_empty());
+        assert_eq!(
+            unavailable
+                .controller
+                .request_memory_organize_preview(token),
+            MemoryOrganizePreviewOutcome::Unavailable
+        );
+        assert_eq!(
+            unavailable.controller.request_memory_correct(
+                token,
+                "m_0".to_string(),
+                UserCorrectionAction::Mistaken,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::Unavailable
+        );
+        assert_eq!(
+            unavailable.controller.request_memory_proposal(token),
+            MemoryProposalOutcome::Unavailable
+        );
+        assert!(matches!(
+            unavailable.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::Rechecked {
+                memory_availability: MemoryAvailability::Unavailable,
+                ..
+            }
+        ));
+        unavailable.clear_memory_faults();
+        assert!(matches!(
+            unavailable.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::Rechecked {
+                memory_availability: MemoryAvailability::Ready,
+                memory_revision: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn memory_proposal_save_unknown_resolves_saved_or_not_saved() {
+        let proposal_content = serde_json::json!({
+            "proposals": [{
+                "op": "add",
+                "entry": {
+                    "title": "提案记忆",
+                    "body": "你记得提案里的内容。",
+                    "kind": "user_statement",
+                    "time": "现在",
+                    "participants": ["你"],
+                    "tags": ["测试"],
+                    "source_turns": [1]
+                }
+            }]
+        })
+        .to_string();
+
+        let mut saved = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut saved, "hi", "hello");
+        let (_token, _preview, _id) = begin_organize(&mut saved);
+        saved.controller.on_request_result(
+            RequestId::new(saved.last_send().request_id),
+            &success_result(&proposal_content),
+        );
+        let token = saved.controller.memory_scope_token();
+        saved.set_memory_faults(MemoryStoreFaults {
+            fail_role_dir_sync: true,
+            fail_recheck_sync: true,
+            ..MemoryStoreFaults::default()
+        });
+        assert_eq!(
+            saved
+                .controller
+                .request_memory_proposal_save(token, vec![0]),
+            MemoryProposalSaveOutcome::PendingVerification
+        );
+        let snapshot = saved.controller.snapshot();
+        assert_eq!(snapshot.memory_availability, MemoryAvailability::Unverified);
+        saved.clear_memory_faults();
+        assert!(matches!(
+            saved.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::Rechecked {
+                memory_availability: MemoryAvailability::Ready,
+                memory_revision: 1,
+                resolution: Some(MemoryResolution::Saved),
+                ..
+            }
+        ));
+        let snapshot = saved.controller.snapshot();
+        assert!(!snapshot.memory_proposal_pending);
+        assert_eq!(snapshot.memory_revision, 1);
+        let MemoryViewOutcome::View(view) = saved
+            .controller
+            .request_memory_view(saved.controller.memory_scope_token())
+        else {
+            panic!("view failed");
+        };
+        assert_eq!(view.core.len(), 1);
+        assert_eq!(view.core[0].title, "提案记忆");
+        assert_eq!(
+            saved
+                .controller
+                .request_memory_proposal(saved.controller.memory_scope_token()),
+            MemoryProposalOutcome::None
+        );
+
+        let mut not_saved = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut not_saved, "hi", "hello");
+        let (_token, _preview, id) = begin_organize(&mut not_saved);
+        not_saved
+            .controller
+            .on_request_result(RequestId::new(id), &success_result(&proposal_content));
+        let token = not_saved.controller.memory_scope_token();
+        not_saved.set_memory_faults(MemoryStoreFaults {
+            fail_role_dir_sync: true,
+            fail_recheck_sync: true,
+            ..MemoryStoreFaults::default()
+        });
+        assert_eq!(
+            not_saved
+                .controller
+                .request_memory_proposal_save(token, vec![0]),
+            MemoryProposalSaveOutcome::PendingVerification
+        );
+        let role_dir = not_saved.memory_role_dir(1);
+        fs::remove_file(role_dir.join("current")).unwrap();
+        fs::remove_dir_all(role_dir.join("gen-1")).unwrap();
+        not_saved.clear_memory_faults();
+        assert!(matches!(
+            not_saved.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::Rechecked {
+                memory_availability: MemoryAvailability::Ready,
+                memory_revision: 0,
+                resolution: Some(MemoryResolution::NotSaved),
+                ..
+            }
+        ));
+        let snapshot = not_saved.controller.snapshot();
+        assert!(snapshot.memory_proposal_pending);
+        let token = not_saved.controller.memory_scope_token();
+        assert!(matches!(
+            not_saved.controller.request_memory_proposal(token),
+            MemoryProposalOutcome::Proposal(_)
+        ));
+        assert_eq!(
+            not_saved
+                .controller
+                .request_memory_proposal_save(token, vec![0]),
+            MemoryProposalSaveOutcome::Saved { memory_revision: 1 }
+        );
+        assert!(!not_saved.controller.snapshot().memory_proposal_pending);
+    }
+
+    #[test]
+    fn memory_preview_is_invalidated_by_settings_change() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut harness, "hi", "hello");
+        let token = harness.controller.memory_scope_token();
+        let preview = match harness.controller.request_memory_organize_preview(token) {
+            MemoryOrganizePreviewOutcome::Preview(preview) => preview,
+            other => panic!("preview failed: {other:?}"),
+        };
+        let mut summary = default_summary(1, 2);
+        summary.selected_role_prompt = "新设定".to_string();
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(summary))]);
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(edit_draft(1, 1, "阿禾")),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_organize_start(token, preview.preview_id),
+            MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Stale)
+        );
+    }
+
+    #[test]
+    fn memory_extraction_log_keeps_ten_independent_of_dialogue_requests() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut harness, "hi", "hello");
+        assert_eq!(harness.controller.request_list().entries.len(), 1);
+        for _ in 0..11 {
+            let (_token, _preview, request_id) = begin_organize(&mut harness);
+            harness.controller.on_request_result(
+                RequestId::new(request_id),
+                &success_result(r#"{"proposals":[]}"#),
+            );
+        }
+        let list = harness
+            .controller
+            .request_memory_extraction_list(harness.controller.request_scope_token());
+        assert_eq!(list.list.len(), 10);
+        assert!(list.has_evicted);
+        assert_eq!(list.list.first().unwrap().accepted_order, 11);
+        assert_eq!(list.list.last().unwrap().accepted_order, 2);
+        assert_eq!(harness.controller.request_list().entries.len(), 1);
+        let request_revision = harness.controller.request_revision();
+        let snapshot = harness.controller.snapshot();
+        assert!(snapshot.memory_extraction_revision > 0);
+        assert_eq!(snapshot.request_revision, request_revision);
+        assert_eq!(snapshot.memory_revision, 0);
+        assert_eq!(snapshot.memory_availability, MemoryAvailability::Ready);
+    }
+
+    #[test]
+    fn memory_late_stage_evidence_after_terminal_and_after_clear() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut harness, "hi", "hello");
+        let (_token, _preview, request_id) = begin_organize(&mut harness);
+        harness
+            .controller
+            .on_request_result(RequestId::new(request_id), &error_result("network"));
+        let revision = harness.controller.snapshot().memory_extraction_revision;
+        assert!(harness
+            .controller
+            .on_request_stage(RequestId::new(request_id), "written"));
+        assert_eq!(
+            harness.controller.snapshot().memory_extraction_revision,
+            revision + 1
+        );
+        let record = harness
+            .controller
+            .request_memory_extraction_detail(request_id, harness.controller.request_scope_token())
+            .record
+            .unwrap();
+        assert_eq!(record.stage, SendStage::Written);
+        assert!(record.written);
+        assert_eq!(
+            record.result,
+            Some(MemoryExtractionResult::Failed(ErrorCode::Network))
+        );
+        let revision = harness.controller.snapshot().memory_extraction_revision;
+        assert!(harness
+            .controller
+            .on_request_stage(RequestId::new(request_id), "response"));
+        assert_eq!(
+            harness.controller.snapshot().memory_extraction_revision,
+            revision + 1
+        );
+        let record = harness
+            .controller
+            .request_memory_extraction_detail(request_id, harness.controller.request_scope_token())
+            .record
+            .unwrap();
+        assert_eq!(record.stage, SendStage::ResponseReceived);
+        assert!(record.written);
+        assert!(record.response_received);
+        let revision = harness.controller.snapshot().memory_extraction_revision;
+        assert!(!harness
+            .controller
+            .on_request_stage(RequestId::new(request_id), "response"));
+        assert_eq!(
+            harness.controller.snapshot().memory_extraction_revision,
+            revision
+        );
+
+        let mut expired = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut expired, "hi", "hello");
+        let (_token, _preview, request_id) = begin_organize(&mut expired);
+        assert!(expired
+            .controller
+            .expire_request(RequestId::new(request_id)));
+        let record = expired
+            .controller
+            .request_memory_extraction_detail(request_id, expired.controller.request_scope_token())
+            .record
+            .unwrap();
+        assert_eq!(record.stage, SendStage::Unknown);
+        assert_eq!(
+            record.result,
+            Some(MemoryExtractionResult::Failed(ErrorCode::Timeout))
+        );
+        assert!(expired
+            .controller
+            .on_request_stage(RequestId::new(request_id), "written"));
+        let record = expired
+            .controller
+            .request_memory_extraction_detail(request_id, expired.controller.request_scope_token())
+            .record
+            .unwrap();
+        assert_eq!(record.stage, SendStage::Written);
+        assert_eq!(
+            record.result,
+            Some(MemoryExtractionResult::Failed(ErrorCode::Timeout))
+        );
+
+        let mut cleared = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut cleared, "hi", "hello");
+        let (_token, _preview, request_id) = begin_organize(&mut cleared);
+        let snapshot = cleared.controller.snapshot();
+        assert_eq!(
+            cleared
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Start,
+                    ClearScopeKind::Current,
+                    snapshot.clear_generation
+                )
+                .result,
+            ClearResult::Cleared
+        );
+        let revision = cleared.controller.snapshot().memory_extraction_revision;
+        assert!(!cleared
+            .controller
+            .on_request_stage(RequestId::new(request_id), "written"));
+        assert!(!cleared
+            .controller
+            .on_request_stage(RequestId::new(request_id), "response"));
+        assert!(!cleared
+            .controller
+            .on_request_stage(RequestId::new(request_id), "pre_write"));
+        assert_eq!(
+            cleared.controller.snapshot().memory_extraction_revision,
+            revision
+        );
+        assert!(cleared
+            .controller
+            .request_memory_extraction_detail(request_id, cleared.controller.request_scope_token(),)
+            .record
+            .is_none());
     }
 }

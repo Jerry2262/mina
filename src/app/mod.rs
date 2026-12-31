@@ -14,8 +14,9 @@ use crate::chat::clear_ui::{
 use crate::chat::{
     request_clear, request_recheck_clear, request_recheck_roles, request_retry_clear,
     request_switch_role, Avatar, ChatPage, ChatSnapshot, ClearBlockReason, ClearOutcome,
-    ClearResult, ClearScope, ClearScopeKind, ClearState, ProfilePage, RecentRequestsPage,
-    RecheckRolesOutcome, RoleSummary, SettingsPage, SettingsState, SwitchOutcome, SwitchRejection,
+    ClearResult, ClearScope, ClearScopeKind, ClearState, MemoryPage, ProfilePage,
+    RecentRequestsPage, RecheckRolesOutcome, RoleSummary, SettingsPage, SettingsState,
+    SwitchOutcome, SwitchRejection,
 };
 use crate::platform;
 
@@ -33,6 +34,7 @@ enum Page {
     Chat,
     Settings,
     Profile,
+    Memory,
     RecentRequests,
 }
 
@@ -109,6 +111,7 @@ fn return_to_chat(
     mut focus_more_pending: Signal<bool>,
     mut focus_role_pending: Signal<bool>,
     mut recent_layer_open: Signal<bool>,
+    mut recent_memory_detail_open: Signal<bool>,
     mut settings_creating: Signal<bool>,
     mut settings_saving: Signal<bool>,
     mut profile_saving: Signal<bool>,
@@ -121,6 +124,7 @@ fn return_to_chat(
     settings_saving.set(false);
     profile_saving.set(false);
     recent_layer_open.set(false);
+    recent_memory_detail_open.set(false);
     settings_creating.set(false);
     role_notice.set(None);
     focus_more_pending.set(false);
@@ -187,6 +191,40 @@ fn open_profile_page(
     SETTINGS_SAVING.store(false, Ordering::SeqCst);
     page.set(Page::Profile);
     BACK_CONSUMED.store(true, Ordering::SeqCst);
+}
+
+fn open_memory_page(
+    mut page: Signal<Page>,
+    mut menu_open: Signal<bool>,
+    mut role_list_open: Signal<bool>,
+    mut clear_unstarted_notice: Signal<bool>,
+    mut clear_success_notice: Signal<bool>,
+    mut clear_success_scope: Signal<Option<ClearScope>>,
+    mut role_notice: Signal<Option<String>>,
+    mut focus_more_pending: Signal<bool>,
+    mut focus_role_pending: Signal<bool>,
+) {
+    menu_open.set(false);
+    role_list_open.set(false);
+    clear_unstarted_notice.set(false);
+    clear_success_notice.set(false);
+    clear_success_scope.set(None);
+    role_notice.set(None);
+    focus_more_pending.set(false);
+    focus_role_pending.set(false);
+    page.set(Page::Memory);
+    BACK_CONSUMED.store(true, Ordering::SeqCst);
+}
+
+fn organizing_prompt(snapshot: &ChatSnapshot) -> Option<String> {
+    snapshot.organizing_role_id.map(|id| {
+        let name = snapshot
+            .settings
+            .role(id)
+            .map(|role| role.name.clone())
+            .unwrap_or_else(|| "其他角色".to_string());
+        format!("正在整理{name}的记忆，结束后可发送")
+    })
 }
 
 fn role_button_enabled(snapshot: &ChatSnapshot) -> bool {
@@ -917,6 +955,7 @@ pub fn app() -> Element {
     let mut role_list_open = use_signal(|| false);
     let mut clear_dialog_open = use_signal(|| false);
     let mut recent_layer_open = use_signal(|| false);
+    let mut recent_memory_detail_open = use_signal(|| false);
     let mut settings_saving = use_signal(|| false);
     let mut profile_saving = use_signal(|| false);
     let mut settings_creating = use_signal(|| false);
@@ -994,8 +1033,13 @@ pub fn app() -> Element {
                 } else if page() == Page::Profile && !profile_saving() {
                     // 个人档案保存中忽略返回；其余交给页面按无未保存确认/读取中可离开规则处理。
                     back_request.set(back_request() + 1);
+                } else if page() == Page::Memory {
+                    // 记忆页内部步骤/保存/整理/返回由页面处理（app 不做保存静态锁）。
+                    back_request.set(back_request() + 1);
                 } else if page() == Page::RecentRequests {
-                    if recent_layer_open() {
+                    if recent_memory_detail_open() {
+                        recent_memory_detail_open.set(false);
+                    } else if recent_layer_open() {
                         recent_layer_open.set(false);
                     } else {
                         return_to_chat(
@@ -1003,6 +1047,7 @@ pub fn app() -> Element {
                             focus_more_pending,
                             focus_role_pending,
                             recent_layer_open,
+                            recent_memory_detail_open,
                             settings_creating,
                             settings_saving,
                             profile_saving,
@@ -1086,7 +1131,7 @@ pub fn app() -> Element {
         }
     });
 
-    // 设置异常时关闭角色列表并退出设置/个人档案/最近请求页，由异常页接管；不中止在途请求。
+    // 设置异常时关闭角色列表并退出设置/个人档案/角色记忆/最近请求页，由异常页接管；不中止在途请求。
     let previous_settings_exception = use_hook(|| Rc::new(Cell::new(false)));
     use_effect(move || {
         let snap = chat_snapshot();
@@ -1106,10 +1151,14 @@ pub fn app() -> Element {
                 role_list_open.set(false);
             }
             role_notice.set(None);
-            if page() == Page::Settings || page() == Page::Profile || page() == Page::RecentRequests
+            if page() == Page::Settings
+                || page() == Page::Profile
+                || page() == Page::Memory
+                || page() == Page::RecentRequests
             {
                 page.set(Page::Chat);
                 recent_layer_open.set(false);
+                recent_memory_detail_open.set(false);
                 settings_creating.set(false);
                 settings_saving.set(false);
                 profile_saving.set(false);
@@ -1123,6 +1172,16 @@ pub fn app() -> Element {
         {
             recheck_error.set(None);
             focus_role_pending.set(true);
+        }
+    });
+
+    // 角色记忆页遇到清除锁定（正常入口不可达，防外部状态变化）时退出到对话以显示清除面板。
+    use_effect(move || {
+        let snap = chat_snapshot();
+        if page() == Page::Memory && (snap.clear_locks_chat() || clear_pending()) {
+            page.set(Page::Chat);
+            focus_more_pending.set(false);
+            focus_role_pending.set(false);
         }
     });
 
@@ -1142,12 +1201,18 @@ pub fn app() -> Element {
     let settings_exception = snap.settings.requires_recheck() || snap.settings.is_newer();
     let settings_unreadable = snap.settings.requires_recheck();
     let settings_exception_text = settings_exception_reason(&snap);
+    let organizing_prompt_text = organizing_prompt(&snap);
     let clear_locks_chat = snap.clear_locks_chat();
     let clear_in_progress = clear_locks_chat || clear_pending();
     let dialog_open = clear_dialog_open();
     let clear_view = clear_panel_view(&snap, clear_pending());
     let clear_panel_active = clear_view.is_some();
-    let settings_enabled = snap.settings_enabled() && !sending() && !clear_in_progress;
+    let settings_enabled = snap.settings_enabled()
+        && snap.organizing_role_id.is_none()
+        && !sending()
+        && !clear_in_progress;
+    let memory_enabled =
+        !snap.loading && !snap.role_loading && !clear_in_progress && !settings_exception;
     let recent_enabled = !clear_in_progress && !settings_exception;
     let (clear_enabled, clear_reason) = clear_menu_state(&snap, clear_pending());
     let clear_lock_reason = if clear_locks_chat {
@@ -1157,7 +1222,24 @@ pub fn app() -> Element {
     } else {
         ""
     };
-    let settings_disabled_reason = if settings_exception {
+    let settings_disabled_reason: String = if settings_exception {
+        settings_exception_text.to_string()
+    } else if clear_in_progress {
+        clear_lock_reason.to_string()
+    } else if snap.loading {
+        "正在读取本机对话与配置".to_string()
+    } else if snap.role_loading {
+        "正在读取对话…".to_string()
+    } else if let Some(prompt) = organizing_prompt_text.as_deref() {
+        prompt.to_string()
+    } else if snap.in_flight_role_id.is_some() {
+        "等待回复结束后可设置".to_string()
+    } else if sending() {
+        "正在发送，请稍后".to_string()
+    } else {
+        String::new()
+    };
+    let memory_disabled_reason = if settings_exception {
         settings_exception_text
     } else if clear_in_progress {
         clear_lock_reason
@@ -1165,10 +1247,6 @@ pub fn app() -> Element {
         "正在读取本机对话与配置"
     } else if snap.role_loading {
         "正在读取对话…"
-    } else if snap.in_flight_role_id.is_some() {
-        "等待回复结束后可设置"
-    } else if sending() {
-        "正在发送，请稍后"
     } else {
         ""
     };
@@ -1183,8 +1261,9 @@ pub fn app() -> Element {
     let role_list_is_open = role_list_open();
     let is_settings = page() == Page::Settings;
     let is_profile = page() == Page::Profile;
+    let is_memory = page() == Page::Memory;
     let is_recent = page() == Page::RecentRequests;
-    let shell_hidden = is_settings || is_profile || is_recent;
+    let shell_hidden = is_settings || is_profile || is_memory || is_recent;
     let shell_class = if shell_hidden {
         "app-shell app-shell-hidden"
     } else {
@@ -1199,6 +1278,7 @@ pub fn app() -> Element {
     let more_expanded = if menu_is_open { "true" } else { "false" };
     let role_list_expanded = if role_list_is_open { "true" } else { "false" };
     let settings_disabled = if settings_enabled { "false" } else { "true" };
+    let memory_disabled = if memory_enabled { "false" } else { "true" };
     let recent_disabled = if recent_enabled { "false" } else { "true" };
     let clear_disabled = if clear_enabled { "false" } else { "true" };
     let clear_describedby = if !clear_reason.is_empty() {
@@ -1268,6 +1348,7 @@ pub fn app() -> Element {
         && !clear_pending()
         && !settings_exception
         && in_flight_role_id.is_none()
+        && snap.organizing_role_id.is_none()
         && !sending()
         && matches!(
             snap.settings,
@@ -1670,6 +1751,7 @@ pub fn app() -> Element {
                                     || snap.clear_locks_chat()
                                     || clear_pending()
                                     || snap.in_flight_role_id.is_some()
+                                    || snap.organizing_role_id.is_some()
                                     || snap.settings.requires_recheck()
                                     || snap.settings.is_newer()
                                     || sending()
@@ -1792,10 +1874,53 @@ pub fn app() -> Element {
                         button {
                             class: "menu-item",
                             role: "menuitem",
+                            disabled: !memory_enabled,
+                            aria_disabled: "{memory_disabled}",
+                            onmounted: move |event| {
+                                if !settings_enabled && memory_enabled {
+                                    focus_element(event.data());
+                                }
+                            },
+                            onclick: move |_| {
+                                if !memory_enabled {
+                                    return;
+                                }
+                                {
+                                    let snap = chat_snapshot.peek();
+                                    if snap.loading
+                                        || snap.role_loading
+                                        || snap.clear_locks_chat()
+                                        || clear_pending()
+                                        || snap.settings.requires_recheck()
+                                        || snap.settings.is_newer()
+                                    {
+                                        return;
+                                    }
+                                }
+                                open_memory_page(
+                                    page,
+                                    menu_open,
+                                    role_list_open,
+                                    clear_unstarted_notice,
+                                    clear_success_notice,
+                                    clear_success_scope,
+                                    role_notice,
+                                    focus_more_pending,
+                                    focus_role_pending,
+                                );
+                            },
+                            "角色记忆"
+                            if !memory_disabled_reason.is_empty() {
+                                span { class: "sr-only", "，{memory_disabled_reason}" }
+                            }
+                        }
+                        button {
+                            class: "menu-item",
+                            role: "menuitem",
                             disabled: !recent_enabled,
                             aria_disabled: "{recent_disabled}",
                             onmounted: move |event| {
-                                if !settings_enabled && recent_enabled {
+                                if !settings_enabled && !memory_enabled && recent_enabled {
                                     focus_element(event.data());
                                 }
                             },
@@ -1821,6 +1946,7 @@ pub fn app() -> Element {
                                 }
                                 role_notice.set(None);
                                 recent_layer_open.set(false);
+                                recent_memory_detail_open.set(false);
                                 page.set(Page::RecentRequests);
                                 BACK_CONSUMED.store(true, Ordering::SeqCst);
                             },
@@ -1833,7 +1959,7 @@ pub fn app() -> Element {
                             class: "menu-item",
                             role: "menuitem",
                             onmounted: move |event| {
-                                if !settings_enabled && !recent_enabled {
+                                if !settings_enabled && !memory_enabled && !recent_enabled {
                                     focus_element(event.data());
                                 }
                             },
@@ -1952,6 +2078,7 @@ pub fn app() -> Element {
                             focus_more_pending,
                             focus_role_pending,
                             recent_layer_open,
+                            recent_memory_detail_open,
                             settings_creating,
                             settings_saving,
                             profile_saving,
@@ -1967,6 +2094,7 @@ pub fn app() -> Element {
                         focus_more_pending,
                         focus_role_pending,
                         recent_layer_open,
+                        recent_memory_detail_open,
                         settings_creating,
                         settings_saving,
                         profile_saving,
@@ -1990,6 +2118,7 @@ pub fn app() -> Element {
                             focus_more_pending,
                             focus_role_pending,
                             recent_layer_open,
+                            recent_memory_detail_open,
                             settings_creating,
                             settings_saving,
                             profile_saving,
@@ -2004,6 +2133,7 @@ pub fn app() -> Element {
                         focus_more_pending,
                         focus_role_pending,
                         recent_layer_open,
+                        recent_memory_detail_open,
                         settings_creating,
                         settings_saving,
                         profile_saving,
@@ -2017,16 +2147,38 @@ pub fn app() -> Element {
                 },
             }
         }
-        if is_recent && !settings_exception {
-            RecentRequestsPage {
+        if is_memory && !settings_exception && !clear_panel_active {
+            MemoryPage {
                 snapshot: chat_snapshot,
-                layer_open: recent_layer_open,
+                back_request: back_request,
                 on_close: move |_| {
                     return_to_chat(
                         page,
                         focus_more_pending,
                         focus_role_pending,
                         recent_layer_open,
+                        recent_memory_detail_open,
+                        settings_creating,
+                        settings_saving,
+                        profile_saving,
+                        role_notice,
+                        FocusOnReturn::More,
+                    );
+                },
+            }
+        }
+        if is_recent && !settings_exception {
+            RecentRequestsPage {
+                snapshot: chat_snapshot,
+                layer_open: recent_layer_open,
+                memory_detail_open: recent_memory_detail_open,
+                on_close: move |_| {
+                    return_to_chat(
+                        page,
+                        focus_more_pending,
+                        focus_role_pending,
+                        recent_layer_open,
+                        recent_memory_detail_open,
                         settings_creating,
                         settings_saving,
                         profile_saving,
