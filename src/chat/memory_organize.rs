@@ -263,6 +263,10 @@ fn memory_sections(snapshot: &MemorySnapshot) -> MemorySections {
     let mut past_parts = Vec::new();
     let mut removed_turns = BTreeSet::new();
     for entry in &snapshot.entries {
+        // 原生整理只读写原生核心/明细；转交区副本不属于整理输入或约束。
+        if entry.scope == MemoryScope::Transfer {
+            continue;
+        }
         match entry.state {
             MemoryState::Current | MemoryState::Past => {
                 if entry.scope == MemoryScope::Core {
@@ -1092,6 +1096,35 @@ mod tests {
             plan_organize("model", "阿禾", &snapshot, &conversation, NOW),
             Err(OrganizeError::NoTurns)
         );
+    }
+
+    #[test]
+    fn plan_ignores_transfer_entries_and_their_source_anchors() {
+        let conversation = complete_conversation(&[("一", "答一")]);
+        let mut transfer = base_entry("t_1", "迁移标题", "迁移正文");
+        transfer.scope = MemoryScope::Transfer;
+        transfer.state = MemoryState::Removed;
+        transfer.title.clear();
+        transfer.body.clear();
+        transfer.participants.clear();
+        transfer.time = "已移除（2026-12-31T00:00:00Z）".to_string();
+        transfer.source = MemorySource {
+            label: "来自角色『小满』的记忆（迁移）".to_string(),
+            kind: MemorySourceKind::Transfer,
+            refs: vec![SourceRef {
+                turn_number: 1,
+                message_id: 1,
+                fingerprint: turn_fingerprint("一", "答一"),
+            }],
+            verified: true,
+        };
+        let snapshot = memory_snapshot(vec![transfer], vec![]);
+        let plan = plan_organize("model", "阿禾", &snapshot, &conversation, NOW).unwrap();
+        assert_eq!(plan.turns.len(), 1);
+        assert_eq!(plan.turns[0].turn_number, 1);
+        assert!(!plan.body.contains("迁移"));
+        assert!(!plan.body.contains("来自角色"));
+        assert_eq!(plan.composition.removed_anchor_turns, 0);
     }
 
     #[test]

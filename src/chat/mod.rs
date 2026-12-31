@@ -9,12 +9,14 @@ pub mod memory;
 pub mod memory_extract;
 pub mod memory_organize;
 pub mod memory_store;
+pub mod memory_transfer;
 pub mod memory_ui;
 pub mod profile_ui;
 pub mod protocol;
 pub mod requests;
 pub mod settings_ui;
 pub mod store;
+pub mod transfer_store;
 
 pub use self::clear::{
     ClearAction, ClearBlockReason, ClearOutcome, ClearResult, ClearScope, ClearScopeKind,

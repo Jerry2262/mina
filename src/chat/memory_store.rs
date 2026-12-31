@@ -1095,7 +1095,7 @@ fn remove_temp_files_in(dir: &Path) {
     }
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ()> {
+pub(super) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ()> {
     let parent = path.parent().ok_or(())?;
     match fs::symlink_metadata(parent) {
         Ok(metadata) if metadata.file_type().is_dir() => {}
@@ -1140,7 +1140,7 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ()> {
     Ok(())
 }
 
-fn dir_sync(path: &Path) -> bool {
+pub(super) fn dir_sync(path: &Path) -> bool {
     File::open(path).and_then(|file| file.sync_all()).is_ok()
 }
 

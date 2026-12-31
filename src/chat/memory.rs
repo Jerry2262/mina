@@ -94,6 +94,8 @@ pub fn state_label(state: MemoryState) -> &'static str {
 pub enum MemoryScope {
     Core,
     Detail,
+    /// #33 目标角色转交区副本；不进入原生核心、索引、整理或原生视图。
+    Transfer,
 }
 
 impl MemoryScope {
@@ -101,6 +103,7 @@ impl MemoryScope {
         match self {
             MemoryScope::Core => "核心",
             MemoryScope::Detail => "明细",
+            MemoryScope::Transfer => "转交",
         }
     }
 }
@@ -115,6 +118,20 @@ pub fn scope_label(scope: MemoryScope) -> &'static str {
 pub enum MemorySourceKind {
     Organize,
     UserCorrection,
+    /// #33 迁移来源；label、verified 与链由转交区条目校验。
+    Transfer,
+}
+
+/// 组合有效记忆修订号：高 32 位为原生 `memory_revision`，低 32 位为转交 revision。
+/// 任一部分超过 `u32::MAX` 返回 `None`（fail-closed，不回绕、不复用）。
+/// 原生 proposal/preview/correction 仍只绑定原生快照 revision 与条目 version；
+/// 转交预览/确认、#32 选取/请求记录、同时展示转交区的页面/令牌使用本组合值或同时核对转交 revision。
+pub fn combined_memory_revision(
+    native_memory_revision: u64,
+    transfer_revision: u64,
+) -> Option<u64> {
+    (native_memory_revision <= u32::MAX as u64 && transfer_revision <= u32::MAX as u64)
+        .then(|| (native_memory_revision << 32) | transfer_revision)
 }
 
 /// 内部来源锚点；指向同角色对话时间线的轮次与消息。
@@ -304,7 +321,10 @@ impl MemorySnapshot {
     pub fn corrected_view(&self) -> Vec<MemoryEntryView> {
         self.entries
             .iter()
-            .filter(|entry| matches!(entry.state, MemoryState::Retracted | MemoryState::Removed))
+            .filter(|entry| {
+                entry.scope != MemoryScope::Transfer
+                    && matches!(entry.state, MemoryState::Retracted | MemoryState::Removed)
+            })
             .map(MemoryEntry::view)
             .collect()
     }
@@ -326,7 +346,9 @@ impl MemorySnapshot {
     pub fn removed_refs(&self) -> Vec<SourceRef> {
         self.entries
             .iter()
-            .filter(|entry| entry.state == MemoryState::Removed)
+            .filter(|entry| {
+                entry.scope != MemoryScope::Transfer && entry.state == MemoryState::Removed
+            })
             .flat_map(|entry| entry.source.refs.iter().copied())
             .collect()
     }
@@ -335,7 +357,7 @@ impl MemorySnapshot {
     pub fn fact_entries(&self) -> Vec<MemoryEntry> {
         self.entries
             .iter()
-            .filter(|entry| entry.is_fact())
+            .filter(|entry| entry.scope != MemoryScope::Transfer && entry.is_fact())
             .cloned()
             .collect()
     }
@@ -514,11 +536,17 @@ fn validate_source(source: &MemorySource) -> Result<(), MemoryError> {
                 }
             }
         }
+        MemorySourceKind::Transfer => {
+            // 迁移来源的 label 由转交链生成，verified 保留原始值；这里只约束不携带源锚点。
+            if !source.refs.is_empty() {
+                return Err(MemoryError::InvalidSnapshot);
+            }
+        }
     }
     Ok(())
 }
 
-fn validate_entry_fields(entry: &MemoryEntry) -> Result<(), MemoryError> {
+pub(super) fn validate_entry_fields(entry: &MemoryEntry) -> Result<(), MemoryError> {
     if entry.version == 0 {
         return Err(MemoryError::InvalidSnapshot);
     }
@@ -711,6 +739,10 @@ pub fn validate_snapshot(snapshot: &MemorySnapshot) -> Result<(), MemoryError> {
     }
     let mut index: HashMap<&str, usize> = HashMap::with_capacity(snapshot.entries.len());
     for (position, entry) in snapshot.entries.iter().enumerate() {
+        // 原生快照只保存核心/明细；转交区副本由 #33 独立存储与校验。
+        if entry.scope == MemoryScope::Transfer || entry.source.kind == MemorySourceKind::Transfer {
+            return Err(MemoryError::InvalidSnapshot);
+        }
         if !is_valid_entry_id(&entry.id) {
             return Err(MemoryError::InvalidSnapshot);
         }
@@ -1963,6 +1995,10 @@ mod tests {
             "\"user_correction\""
         );
         assert_eq!(
+            serde_json::to_string(&MemorySourceKind::Transfer).unwrap(),
+            "\"transfer\""
+        );
+        assert_eq!(
             serde_json::to_string(&MemoryScope::Core).unwrap(),
             "\"core\""
         );
@@ -1970,8 +2006,40 @@ mod tests {
             serde_json::to_string(&MemoryScope::Detail).unwrap(),
             "\"detail\""
         );
+        assert_eq!(
+            serde_json::to_string(&MemoryScope::Transfer).unwrap(),
+            "\"transfer\""
+        );
+        assert_eq!(MemoryScope::Transfer.label(), "转交");
         assert_eq!(USER_PARTICIPANT, "你");
         assert_eq!(SOURCE_LABEL_USER_CORRECTION, "你的更正");
+    }
+
+    #[test]
+    fn combined_memory_revision_packs_native_high_and_transfer_low_without_wrap() {
+        assert_eq!(combined_memory_revision(0, 0), Some(0));
+        assert_eq!(combined_memory_revision(1, 2), Some((1 << 32) | 2));
+        assert_eq!(
+            combined_memory_revision(u32::MAX as u64, u32::MAX as u64),
+            Some(u64::MAX)
+        );
+        assert_eq!(combined_memory_revision(u32::MAX as u64 + 1, 0), None);
+        assert_eq!(combined_memory_revision(0, u32::MAX as u64 + 1), None);
+        assert_eq!(combined_memory_revision(u64::MAX, 0), None);
+        assert_eq!(combined_memory_revision(0, u64::MAX), None);
+        // 任一部分推进都会改变组合值，且不与其他组合碰撞。
+        assert_ne!(
+            combined_memory_revision(1, 2),
+            combined_memory_revision(2, 2)
+        );
+        assert_ne!(
+            combined_memory_revision(1, 2),
+            combined_memory_revision(1, 3)
+        );
+        assert_ne!(
+            combined_memory_revision(1, 2),
+            combined_memory_revision(2, 1)
+        );
     }
 
     #[test]
@@ -2025,6 +2093,52 @@ mod tests {
         let removed = removed_entry("m_3");
         let snapshot = snapshot_with(vec![core, past, retracted, removed]);
         validate_snapshot(&snapshot).unwrap();
+    }
+
+    #[test]
+    fn transfer_entries_validate_as_entries_but_never_enter_native_snapshots_or_views() {
+        let mut transfer = entry("t_1", MemoryState::Current, MemoryScope::Transfer);
+        transfer.source = MemorySource {
+            label: "来自角色『小满』的记忆（迁移）".to_string(),
+            kind: MemorySourceKind::Transfer,
+            refs: Vec::new(),
+            verified: false,
+        };
+        validate_entry_fields(&transfer).unwrap();
+        assert!(validate_snapshot(&snapshot_with(vec![transfer.clone()])).is_err());
+
+        let mut native_with_transfer_source = entry("m_0", MemoryState::Current, MemoryScope::Core);
+        native_with_transfer_source.source = transfer.source.clone();
+        validate_entry_fields(&native_with_transfer_source).unwrap();
+        assert!(validate_snapshot(&snapshot_with(vec![native_with_transfer_source])).is_err());
+
+        let mut with_ref = transfer.clone();
+        with_ref.source.refs.push(SourceRef {
+            turn_number: 1,
+            message_id: 1,
+            fingerprint: 1,
+        });
+        assert!(validate_entry_fields(&with_ref).is_err());
+
+        let mut retracted = transfer.clone();
+        retracted.state = MemoryState::Retracted;
+        let mut removed = transfer.clone();
+        removed.state = MemoryState::Removed;
+        removed.title.clear();
+        removed.body.clear();
+        removed.tags.clear();
+        removed.participants.clear();
+        removed.source.refs.push(SourceRef {
+            turn_number: 1,
+            message_id: 1,
+            fingerprint: 1,
+        });
+        let snapshot = snapshot_with(vec![transfer, retracted, removed]);
+        assert!(snapshot.core_view().is_empty());
+        assert!(snapshot.detail_topics().is_empty());
+        assert!(snapshot.corrected_view().is_empty());
+        assert!(snapshot.fact_entries().is_empty());
+        assert!(snapshot.removed_refs().is_empty());
     }
 
     #[test]
