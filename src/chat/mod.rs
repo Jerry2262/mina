@@ -1,6 +1,7 @@
 //! 单对话模块装配：规则、协议、存储、控制器常驻；界面与 JNI 只在 Android 目标编译。
 
 pub mod clear;
+pub mod clear_ui;
 pub mod controller;
 pub mod conversation;
 pub mod protocol;

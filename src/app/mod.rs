@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use dioxus::prelude::*;
 
+use crate::chat::clear_ui::{
+    clear_notices_on_send_start, reset_chat_view_for_outcome, should_reset_incomplete_state,
+};
 use crate::chat::{
     ChatPage, ChatSnapshot, ClearBlockReason, ClearOutcome, ClearResult, ClearState,
     RecentRequestsPage, SettingsPage,
@@ -94,14 +97,6 @@ fn clear_panel_view(snapshot: &ChatSnapshot, pending: bool) -> Option<ClearPanel
     }
 }
 
-fn clear_view_key(view: ClearPanelView) -> &'static str {
-    match view {
-        ClearPanelView::Clearing => "clearing",
-        ClearPanelView::Incomplete => "incomplete",
-        ClearPanelView::PendingVerification => "pending",
-    }
-}
-
 fn clear_lock_reason_text(snapshot: &ChatSnapshot) -> &'static str {
     match &snapshot.clear_state {
         ClearState::Clearing => "正在清除本机历史…",
@@ -131,6 +126,11 @@ fn apply_clear_outcome(outcome: ClearOutcome, is_start: bool, mut ui: ClearUiSig
         return;
     }
 
+    if reset_chat_view_for_outcome(outcome.result) {
+        ui.sending.set(false);
+        ui.chat_epoch.set((ui.chat_epoch)() + 1);
+    }
+
     match outcome.result {
         ClearResult::Cleared => {
             ui.clear_unstarted_notice.set(false);
@@ -139,8 +139,6 @@ fn apply_clear_outcome(outcome: ClearOutcome, is_start: bool, mut ui: ClearUiSig
             if (ui.menu_open)() {
                 ui.menu_open.set(false);
             }
-            ui.sending.set(false);
-            ui.chat_epoch.set((ui.chat_epoch)() + 1);
             ui.clear_pending_generation.set(Some(generation));
         }
         ClearResult::NotStarted => {
@@ -165,9 +163,7 @@ fn apply_clear_outcome(outcome: ClearOutcome, is_start: bool, mut ui: ClearUiSig
             ui.clear_success_notice.set(false);
             ui.clear_unstarted_notice.set(false);
             ui.focus_more_pending.set(false);
-            ui.sending.set(false);
             ui.last_incomplete_generation.set(Some(generation));
-            ui.chat_epoch.set((ui.chat_epoch)() + 1);
             ui.clear_pending_generation.set(Some(generation));
         }
         ClearResult::PendingVerification => {
@@ -424,6 +420,18 @@ pub fn app() -> Element {
         }
     });
 
+    // 清除后首次发送/重试开始时收起成功或未开始提示，避免遮住新消息。
+    let previous_sending = use_hook(|| Rc::new(RefCell::new(*sending.peek())));
+    use_effect(move || {
+        let current = sending();
+        let previous = *previous_sending.borrow();
+        *previous_sending.borrow_mut() = current;
+        if clear_notices_on_send_start(previous, current) {
+            clear_unstarted_notice.set(false);
+            clear_success_notice.set(false);
+        }
+    });
+
     // 确认后本地立即遮蔽；待快照代次/清除状态追上结果后结束 pending。
     use_effect(move || {
         let snap = chat_snapshot();
@@ -440,9 +448,11 @@ pub fn app() -> Element {
     // 已提交的未完成清除不再恢复旧草稿/页面状态。
     use_effect(move || {
         let snap = chat_snapshot();
-        if matches!(&snap.clear_state, ClearState::Incomplete)
-            && last_incomplete_generation() != Some(snap.clear_generation)
-        {
+        if should_reset_incomplete_state(
+            snap.clear_state,
+            snap.clear_generation,
+            last_incomplete_generation(),
+        ) {
             last_incomplete_generation.set(Some(snap.clear_generation));
             sending.set(false);
             chat_epoch.set(chat_epoch() + 1);
@@ -517,7 +527,6 @@ pub fn app() -> Element {
         None
     };
     let clear_panel_node = clear_view.map(|view| {
-        let key = clear_view_key(view);
         let (card_class, message_class, message, role, live) = match view {
             ClearPanelView::Clearing => (
                 "clear-state-card",
@@ -566,7 +575,6 @@ pub fn app() -> Element {
             div { class: "clear-state-panel",
                 div { class: "clear-state-inner",
                     div {
-                        key: "{key}",
                         class: "{card_class}",
                         "tabindex": "-1",
                         role: "{role}",
@@ -794,7 +802,6 @@ pub fn app() -> Element {
             }
             div { class: "app-content",
                 div {
-                    key: "{chat_epoch()}",
                     class: "app-chat",
                     aria_hidden: "{chat_aria_hidden}",
                     inert: chat_inert,
@@ -802,6 +809,7 @@ pub fn app() -> Element {
                         visible: page() == Page::Chat && !clear_panel_active,
                         snapshot: chat_snapshot,
                         sending: sending,
+                        clear_reset_epoch: chat_epoch,
                         on_open_settings: move |_| {
                             if chat_snapshot.peek().clear_locks_chat() {
                                 return;

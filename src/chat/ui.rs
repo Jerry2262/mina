@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 
+use super::clear_ui::{retry_allowed, send_allowed};
 use super::controller::{
     ChatPhase, ChatSnapshot, ConversationView, RetryOutcome, RetryRejection, SaveSettingsOutcome,
     SendOutcome, SendRejection, StreamProjectionState,
@@ -110,6 +111,14 @@ const AUTO_GROW_ROLE_JS: &str = r#"requestAnimationFrame(function () {
 /// 进入最近请求页时收起软键盘；只让输入控件失焦，不影响页面控件的焦点。
 const BLUR_INPUT_JS: &str = r#"var el = document.activeElement;
 if (el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) { el.blur(); }"#;
+/// 已提交清除（Cleared/Incomplete）后丢弃旧页面状态：输入失焦、滚动回到空态顶部并恢复跟随。
+const RESET_CHAT_VIEW_JS: &str = r#"var input = document.querySelector('.chat-input');
+if (input && document.activeElement === input) { input.blur(); }
+var body = document.querySelector('.chat-body');
+if (body) {
+  body.scrollTop = 0;
+  body.dataset.minaFollowBottom = '1';
+}"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoticeKind {
@@ -374,12 +383,14 @@ pub fn ChatPage(
     visible: bool,
     snapshot: Signal<ChatSnapshot>,
     sending: Signal<bool>,
+    clear_reset_epoch: Signal<u64>,
     on_open_settings: EventHandler<()>,
 ) -> Element {
     let mut draft = use_signal(String::new);
     let mut notice = use_signal(|| Option::<Notice>::None);
     let mut sending = sending;
     let mut last_scroll_key = use_signal(|| Option::<ScrollKey>::None);
+    let last_clear_reset = use_hook(|| Rc::new(Cell::new(*clear_reset_epoch.peek())));
 
     // 使用当前 Dioxus 移动后端的 WebView 句柄执行静态滚动/输入框自适应脚本；
     // 不依赖新 Cargo feature，也不读取或发送任何对话内容。
@@ -411,6 +422,19 @@ pub fn ChatPage(
     use_effect(move || {
         let _ = draft();
         let _ = grow_window.webview.evaluate_script(AUTO_GROW_INPUT_JS);
+    });
+
+    // 父层只在已提交清除（Cleared/Incomplete）递增重置代次；未开始/恢复不清，保留草稿与旧提示。
+    let reset_window = window.clone();
+    use_effect(move || {
+        let epoch = clear_reset_epoch();
+        if last_clear_reset.get() != epoch {
+            last_clear_reset.set(epoch);
+            draft.set(String::new());
+            notice.set(None);
+            last_scroll_key.set(None);
+            let _ = reset_window.webview.evaluate_script(RESET_CHAT_VIEW_JS);
+        }
     });
 
     // 挂载时注册快照订阅（页面重建会重新订阅并立即取得当前快照）；页面隐藏期间仍持续更新。
@@ -509,7 +533,12 @@ pub fn ChatPage(
             | ChatPhase::Streaming
     );
     let aria_hidden = if visible { "false" } else { "true" };
-    let send_disabled = busy || draft_value.trim().is_empty() || snap.clear_locks_chat();
+    let send_disabled = !send_allowed(
+        snap.clear_state,
+        !draft_value.trim().is_empty(),
+        sending(),
+        pending,
+    );
     let open_settings = move |_| {
         if settings_enabled {
             on_open_settings.call(());
@@ -626,19 +655,23 @@ pub fn ChatPage(
                 }
                 if phase == ChatPhase::Failed {
                     div { class: "chat-failure", role: "alert", "{failure_text}" }
-                    if !busy && !snap.clear_locks_chat() {
+                    if retry_allowed(snap.clear_state, sending(), pending) {
                         button {
                             class: "chat-retry primary-button",
                             disabled: sending(),
                             onclick: move |_| {
-                                if sending() {
-                                    return;
-                                }
-                                let (generation, locked) = {
+                                let (generation, allowed) = {
                                     let snap = snapshot.peek();
-                                    (snap.clear_generation, snap.clear_locks_chat())
+                                    (
+                                        snap.clear_generation,
+                                        retry_allowed(
+                                            snap.clear_state,
+                                            sending(),
+                                            snap.is_pending(),
+                                        ),
+                                    )
                                 };
-                                if locked {
+                                if !allowed {
                                     return;
                                 }
                                 sending.set(true);
@@ -688,15 +721,23 @@ pub fn ChatPage(
                             class: "chat-send primary-button",
                             disabled: send_disabled,
                             onclick: move |_| {
-                                let (generation, blocked) = {
-                                    let snap = snapshot.peek();
-                                    (snap.clear_generation, snap.is_pending() || snap.clear_locks_chat())
-                                };
-                                if sending() || blocked {
-                                    return;
-                                }
                                 let text = draft();
                                 if text.trim().is_empty() {
+                                    return;
+                                }
+                                let (generation, allowed) = {
+                                    let snap = snapshot.peek();
+                                    (
+                                        snap.clear_generation,
+                                        send_allowed(
+                                            snap.clear_state,
+                                            true,
+                                            sending(),
+                                            snap.is_pending(),
+                                        ),
+                                    )
+                                };
+                                if !allowed {
                                     return;
                                 }
                                 sending.set(true);
