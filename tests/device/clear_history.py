@@ -116,7 +116,7 @@ class ClearRun(chat.ChatRun):
                                   + (selector.get('content-desc') or '')),
                     '最近请求未显示清除后的首轮')
             firsts = [node for node in ui.all_nodes(self.device)
-                      if (node.get('class') or '') == 'android.widget.Button'
+                      if (node.get('class') or '').endswith('Button')
                       and (node.get('text') or '').strip() == '首次']
             require(len(firsts) == 1, '最近请求应只剩清除后的一次首次尝试')
             require(not ui.has_text(self.device, ('重试',), exact=False),
