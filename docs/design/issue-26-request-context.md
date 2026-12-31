@@ -1,7 +1,7 @@
 ---
 issue: 26
 status: changed
-design_pr: ""
+design_pr: "#50"
 approved_by: []
 approved_at: ""
 ---
@@ -201,4 +201,4 @@ flowchart TD
 
 2026-12-31 · 批准记录：用户已确认默认角色承接旧单线、等待中切换与原角色归属、单次发送及分级清除方向，日常交互与工程细节授权主负责人决策；独立 Agent memory-review 复核无阻断（非 GitHub 审批）；[主负责人批准 983dbfd 设计](https://github.com/Jerry2262/mina/pull/43#issuecomment-8242142928)。设计 PR #43 记录批准结论，front matter 恢复为 `approved`、`design_pr: "#43"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T10:44:06+08:00"`；待 #27 实现完成集成后合并生效。
 
-2026-12-31 · [#32](issue-32-context-selection.md) 拟扩展 §2、§4–7：按来源展示角色设定/共享档案/角色记忆/相关历史/近期对话/本次输入，补充未选入原因、预算标记与上下文已满反馈；来源、预算与更正抑制按 #32。设计 PR 评审中，合并前沿用 #43；本变更未批准。
+2026-12-31 · [#32](issue-32-context-selection.md) 拟扩展 §2、§4–7：按来源展示角色设定/共享档案/角色记忆/相关历史/近期对话/本次输入，补充未选入原因、预算标记与上下文已满反馈；来源、预算与更正抑制按 #32。设计 PR #50 评审中，合并前沿用 #43；本变更未批准。
