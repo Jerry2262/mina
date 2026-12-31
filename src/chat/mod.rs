@@ -2,6 +2,7 @@
 
 pub mod clear;
 pub mod clear_ui;
+pub mod context_selection;
 pub mod controller;
 pub mod conversation;
 pub mod memory;
@@ -51,7 +52,9 @@ pub use self::protocol::{
     SaveProfileError, SaveSettingsError, ServiceChoice, ServiceSummary, SettingsError,
     SettingsState, SettingsSummary,
 };
-pub use self::requests::RequestScopeToken;
+pub use self::requests::{
+    ContextBudget, RelatedHistory, RequestContent, RequestScopeToken, UnselectedItem,
+};
 
 /// 最近请求列表查询结果，带当前角色/时间线/清除代次令牌供界面丢弃旧查询。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,11 +74,13 @@ pub struct RequestDetailView {
 /// 最近请求页的纯展示逻辑：轮次/尝试分组、参数与阶段文案。
 /// 不依赖界面，可在主机直接测试；数据只来自 `requests` 的只读查询结果。
 pub mod recent {
+    use super::context_selection::{Omitted, Reason, Status};
     use super::conversation::{ErrorCode, PlannedMessage, Role, UnselectedReason, UnselectedTurns};
     use super::protocol::ReasoningEffort;
     use super::requests::{
         AttemptSequence, HandoverState, RequestContent, RequestList, RequestParams, RequestRecord,
-        RequestResult, RequestSummary, SendStage, ServiceCategory, MAX_REQUESTS_PER_TIMELINE,
+        RequestResult, RequestSummary, SendStage, ServiceCategory, UnselectedItem,
+        MAX_REQUESTS_PER_TIMELINE,
     };
 
     /// 当前选中的尝试；保留轮次与受理时固定的尝试序号，供记录不可用时继续显示。
@@ -102,6 +107,7 @@ pub mod recent {
         pub sequence: AttemptSequence,
         pub selected: bool,
         pub available: bool,
+        pub over_budget: bool,
     }
 
     /// 概览行与适用性说明；不包含基础地址或主机。
@@ -146,12 +152,14 @@ pub mod recent {
         }
     }
 
-    /// #26 共享档案来源的三态；不读取当前设置，只依据请求记录的实发内容。
+    /// #26 共享档案来源的显示三态（未设置/已选入/未选入）；排除原因区分
+    /// 预算不足与来源无法确认，不读取当前设置，只依据请求记录的实发内容。
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ProfileSourceKind {
         NotSet,
         Included,
         ExcludedBudget,
+        ExcludedUnverified,
     }
 
     pub fn profile_source(content: &RequestContent) -> ProfileSourceKind {
@@ -159,6 +167,11 @@ pub mod recent {
             ProfileSourceKind::Included
         } else if content.profile_excluded {
             ProfileSourceKind::ExcludedBudget
+        } else if content.unselected.iter().any(|item| {
+            matches!(item.source, Omitted::Profile)
+                && !matches!(item.reason, Reason::Budget | Reason::BudgetStop)
+        }) {
+            ProfileSourceKind::ExcludedUnverified
         } else {
             ProfileSourceKind::NotSet
         }
@@ -244,6 +257,7 @@ pub mod recent {
                     sequence: summary.sequence,
                     selected,
                     available: true,
+                    over_budget: summary.over_budget,
                 });
             }
         }
@@ -256,6 +270,7 @@ pub mod recent {
                     sequence: selection.sequence,
                     selected: true,
                     available: false,
+                    over_budget: false,
                 },
             );
         }
@@ -341,6 +356,96 @@ pub mod recent {
 
     pub fn history_status(history: &[PlannedMessage]) -> String {
         history_range(history).unwrap_or_else(|| "无历史".to_string())
+    }
+
+    pub fn memory_source_status(content: &RequestContent) -> String {
+        match content.memory_status {
+            Status::Included => format!("已选入 {} 条", content.memory.len()),
+            Status::Empty => "无记忆".to_string(),
+            Status::NoMatch => "无匹配".to_string(),
+            Status::Excluded => "未选入".to_string(),
+            Status::MemoryUnavailable => "记忆不可用，更正关系无法核对".to_string(),
+        }
+    }
+
+    pub fn history_source_status(content: &RequestContent) -> String {
+        match content.history_status {
+            Status::Included => ranges_label(
+                content
+                    .related_history
+                    .iter()
+                    .map(|entry| (entry.turn_number, entry.turn_number))
+                    .collect(),
+            )
+            .unwrap_or_else(|| "无较早历史".to_string()),
+            Status::Empty => "无较早历史".to_string(),
+            Status::NoMatch => "无匹配".to_string(),
+            Status::Excluded => "未选入".to_string(),
+            Status::MemoryUnavailable => "记忆不可用，更正关系无法核对".to_string(),
+        }
+    }
+
+    pub fn recent_source_status(content: &RequestContent) -> String {
+        if !content.recent.is_empty() {
+            return ranges_label(
+                content
+                    .recent
+                    .iter()
+                    .map(|message| (message.turn_number, message.turn_number))
+                    .collect(),
+            )
+            .unwrap_or_else(|| "无".to_string());
+        }
+        if content
+            .unselected
+            .iter()
+            .any(|item| matches!(item.source, Omitted::Recent { .. }))
+        {
+            "未选入".to_string()
+        } else {
+            "无".to_string()
+        }
+    }
+
+    pub fn unselected_item_label(item: &UnselectedItem) -> String {
+        match item.source {
+            Omitted::Profile => "共享档案".to_string(),
+            Omitted::Memory { count } => format!("角色记忆 {count} 条"),
+            Omitted::History { turn } => format!("相关历史 第 {turn} 轮"),
+            Omitted::Recent { first, last } => format!("近期对话 {}", range_label(first, last)),
+        }
+    }
+
+    pub fn unselected_reason(source: Omitted, reason: Reason) -> &'static str {
+        match (source, reason) {
+            (_, Reason::Budget) => "预算不足",
+            (_, Reason::BudgetStop) => "超出预算，停止选取",
+            (_, Reason::Unverified) => "来源无法确认",
+            (_, Reason::Corrected) => "已更正/被取代",
+            (_, Reason::Removed) => "已移除（不再记住）",
+            (_, Reason::Conflict) => "含已更正/不再记住内容未带入",
+            (_, Reason::IncompleteReply) => "未获完整回复，失败残文不收录",
+            (_, Reason::NotChecked) => "未再检查",
+        }
+    }
+
+    pub fn has_budget_omission(content: &RequestContent) -> bool {
+        content.over_budget
+            || content
+                .unselected
+                .iter()
+                .any(|item| matches!(item.reason, Reason::Budget | Reason::BudgetStop))
+    }
+
+    pub fn budget_summary(content: &RequestContent) -> String {
+        format!(
+            "上限 {} 字 · 已用 {} 字 · 剩余 {} 字 · 角色设定另计",
+            content.budget.limit, content.budget.used, content.budget.remaining
+        )
+    }
+
+    pub fn budget_omission_marker() -> &'static str {
+        "有内容未带入"
     }
 
     pub fn unselected_reason_text(reason: UnselectedReason) -> &'static str {
@@ -458,11 +563,13 @@ pub mod recent {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::chat::context_selection::{Omitted, Reason, Status};
         use crate::chat::conversation::{ErrorCode, PlannedMessage, Role, UnselectedReason};
         use crate::chat::protocol::ReasoningEffort;
         use crate::chat::requests::{
-            AttemptSequence, HandoverState, RequestContent, RequestId, RequestParams,
-            RequestRecord, RequestResult, RequestSummary, SendStage, ServiceCategory,
+            AttemptSequence, ContextBudget, HandoverState, RelatedHistory, RequestContent,
+            RequestId, RequestParams, RequestRecord, RequestResult, RequestSummary, SendStage,
+            ServiceCategory, UnselectedItem,
         };
 
         fn params(
@@ -493,6 +600,7 @@ pub mod recent {
                 snippet: snippet.map(str::to_string),
                 stage: SendStage::ResponseReceived,
                 result: None,
+                over_budget: false,
             }
         }
 
@@ -501,13 +609,23 @@ pub mod recent {
                 system: Some("先问我一句。".to_string()),
                 profile: None,
                 profile_excluded: false,
-                history: Vec::new(),
+                memory: Vec::new(),
+                memory_status: Status::Empty,
+                related_history: Vec::new(),
+                history_status: Status::Empty,
+                recent: Vec::new(),
                 current_input: PlannedMessage {
                     role: Role::User,
                     content: "那明天呢？".to_string(),
                     turn_number: 6,
                 },
                 unselected: Vec::new(),
+                budget: ContextBudget {
+                    limit: 6000,
+                    used: 0,
+                    remaining: 6000,
+                },
+                over_budget: false,
             }
         }
 
@@ -973,7 +1091,200 @@ pub mod recent {
             assert_eq!(profile_source(&excluded), ProfileSourceKind::ExcludedBudget);
             assert_eq!(profile_source_label(), "共享档案（system）");
             assert_eq!(profile_excluded_reason(), "预算不足");
+            assert_eq!(
+                unselected_reason(Omitted::Profile, Reason::Unverified),
+                "来源无法确认"
+            );
             assert!(!format!("{excluded:?}").contains("档案正文"));
+
+            // invalid/超限档案：profile=None 且 profile_excluded=false，
+            // 但 omitted 中有 (Profile, Unverified)，不得误判为 NotSet。
+            let mut invalid = content();
+            invalid.profile = None;
+            invalid.profile_excluded = false;
+            invalid.unselected = vec![UnselectedItem {
+                source: Omitted::Profile,
+                reason: Reason::Unverified,
+            }];
+            assert_eq!(
+                profile_source(&invalid),
+                ProfileSourceKind::ExcludedUnverified
+            );
+            assert_ne!(profile_source(&invalid), ProfileSourceKind::NotSet);
+            assert!(!format!("{invalid:?}").contains("档案正文"));
+        }
+
+        #[test]
+        fn memory_history_and_recent_source_statuses() {
+            let mut c = content();
+            c.memory = vec!["记忆一".to_string(), "记忆二".to_string()];
+            c.memory_status = Status::Included;
+            assert_eq!(memory_source_status(&c), "已选入 2 条");
+            for (status, expected) in [
+                (Status::Empty, "无记忆"),
+                (Status::NoMatch, "无匹配"),
+                (Status::Excluded, "未选入"),
+                (Status::MemoryUnavailable, "记忆不可用，更正关系无法核对"),
+            ] {
+                c.memory_status = status;
+                assert_eq!(memory_source_status(&c), expected);
+            }
+
+            c.related_history = vec![
+                RelatedHistory {
+                    turn_number: 1,
+                    quote: "旧原文一".to_string(),
+                },
+                RelatedHistory {
+                    turn_number: 3,
+                    quote: "旧原文三".to_string(),
+                },
+            ];
+            c.history_status = Status::Included;
+            assert_eq!(history_source_status(&c), "第 1 轮、第 3 轮");
+            for (status, expected) in [
+                (Status::Empty, "无较早历史"),
+                (Status::NoMatch, "无匹配"),
+                (Status::Excluded, "未选入"),
+                (Status::MemoryUnavailable, "记忆不可用，更正关系无法核对"),
+            ] {
+                c.history_status = status;
+                assert_eq!(history_source_status(&c), expected);
+            }
+
+            c.recent = vec![
+                message(Role::User, "u4", 4),
+                message(Role::Assistant, "a4", 4),
+                message(Role::User, "u5", 5),
+            ];
+            assert_eq!(recent_source_status(&c), "第 4–5 轮");
+            c.recent.clear();
+            assert_eq!(recent_source_status(&c), "无");
+            c.unselected = vec![UnselectedItem {
+                source: Omitted::Recent { first: 2, last: 3 },
+                reason: Reason::BudgetStop,
+            }];
+            assert_eq!(recent_source_status(&c), "未选入");
+        }
+
+        #[test]
+        fn unselected_labels_reasons_budget_helpers_and_attempt_marker() {
+            let items = [
+                (
+                    UnselectedItem {
+                        source: Omitted::Profile,
+                        reason: Reason::Budget,
+                    },
+                    "共享档案",
+                ),
+                (
+                    UnselectedItem {
+                        source: Omitted::Memory { count: 2 },
+                        reason: Reason::Budget,
+                    },
+                    "角色记忆 2 条",
+                ),
+                (
+                    UnselectedItem {
+                        source: Omitted::History { turn: 3 },
+                        reason: Reason::Budget,
+                    },
+                    "相关历史 第 3 轮",
+                ),
+                (
+                    UnselectedItem {
+                        source: Omitted::Recent { first: 1, last: 2 },
+                        reason: Reason::Budget,
+                    },
+                    "近期对话 第 1–2 轮",
+                ),
+            ];
+            for (item, label) in &items {
+                assert_eq!(unselected_item_label(item), *label);
+            }
+            assert_eq!(
+                unselected_reason(Omitted::Profile, Reason::Budget),
+                "预算不足"
+            );
+            assert_eq!(
+                unselected_reason(Omitted::Recent { first: 1, last: 1 }, Reason::BudgetStop),
+                "超出预算，停止选取"
+            );
+            assert_eq!(
+                unselected_reason(Omitted::Memory { count: 1 }, Reason::Unverified),
+                "来源无法确认"
+            );
+            assert_eq!(
+                unselected_reason(Omitted::History { turn: 1 }, Reason::Corrected),
+                "已更正/被取代"
+            );
+            assert_eq!(
+                unselected_reason(Omitted::Memory { count: 1 }, Reason::Removed),
+                "已移除（不再记住）"
+            );
+            assert_eq!(
+                unselected_reason(Omitted::Recent { first: 1, last: 1 }, Reason::Conflict),
+                "含已更正/不再记住内容未带入"
+            );
+            assert_eq!(
+                unselected_reason(
+                    Omitted::Recent { first: 1, last: 1 },
+                    Reason::IncompleteReply
+                ),
+                "未获完整回复，失败残文不收录"
+            );
+            assert_eq!(
+                unselected_reason(Omitted::Recent { first: 1, last: 1 }, Reason::NotChecked),
+                "未再检查"
+            );
+
+            let mut c = content();
+            c.budget = ContextBudget {
+                limit: 6000,
+                used: 1234,
+                remaining: 4766,
+            };
+            assert_eq!(
+                budget_summary(&c),
+                "上限 6000 字 · 已用 1234 字 · 剩余 4766 字 · 角色设定另计"
+            );
+            assert_eq!(budget_omission_marker(), "有内容未带入");
+            assert!(!has_budget_omission(&c));
+            c.unselected = vec![UnselectedItem {
+                source: Omitted::Memory { count: 1 },
+                reason: Reason::Corrected,
+            }];
+            assert!(!has_budget_omission(&c));
+            c.unselected.push(UnselectedItem {
+                source: Omitted::Recent { first: 1, last: 1 },
+                reason: Reason::Budget,
+            });
+            assert!(has_budget_omission(&c));
+            c.over_budget = true;
+            assert!(has_budget_omission(&c));
+
+            let mut first = summary(10, 2, AttemptSequence::First, Some("q1"));
+            first.over_budget = true;
+            let second = summary(11, 2, AttemptSequence::Retry(1), Some("q1"));
+            let list = RequestList {
+                has_evicted: false,
+                entries: vec![second, first],
+            };
+            let groups = group_turns(&list);
+            let selection = default_selection(&list).unwrap();
+            let options = attempt_options(&groups, Some(selection));
+            assert_eq!(options.len(), 2);
+            assert!(options[0].over_budget);
+            assert!(!options[1].over_budget);
+            let missing = Selection {
+                turn_number: 2,
+                request_id: 99,
+                sequence: AttemptSequence::Retry(2),
+            };
+            let options = attempt_options(&groups, Some(missing));
+            assert_eq!(options.len(), 3);
+            assert!(!options[0].available);
+            assert!(!options[0].over_budget);
         }
     }
 }
