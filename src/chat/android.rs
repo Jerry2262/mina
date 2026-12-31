@@ -9,10 +9,12 @@
 //! - `ChatBridge.saveSettings(requestJson: String): String`：请求
 //!   `{baseUrl, model, apiKey?, streamEnabled?}`，响应 `{ok:true, summary}` 或
 //!   `{ok:false, error:"invalid"|"key_required"|"storage"}`。
-//! - `ChatBridge.send(requestId: Long, attemptId: Long, endpointUrl: String, requestBody: String): Unit`：
+//! - `ChatBridge.send(requestId: Long, attemptId: Long, clearGeneration: Long, endpointUrl: String, requestBody: String): Unit`：
 //!   异步发起，之后恰好一次终态回调；完整 JSON 为 `{ok:true, body}`，SSE 为 `{ok:true}`，
 //!   失败为 `{ok:false, error}`。SSE 的每个 data 负载（含 `[DONE]`）先经
 //!   `nativeOnStreamData(requestId, data)` 转发；终态后不再转发数据。
+//! - `ChatBridge.revokeWrites(upToGeneration: Long, timeoutMs: Long): Boolean`：撤销旧代次写出许可并释放旧槽，
+//!   返回是否确认完成；JNI 失败/异常映射 false。
 //! - Rust 导出 `ChatBridge.nativeOnStreamData(requestId: Long, data: String)` 与
 //!   `ChatBridge.nativeOnResult(requestId: Long, resultJson: String)`：只快速入队。
 //! - 阶段证据经 `nativeOnStage(requestId, stage)` 转发，阶段为 `pre_write`/`written`/`response`。
@@ -175,6 +177,7 @@ impl TransportGateway for AndroidTransportGateway {
         &mut self,
         request_id: u64,
         attempt_id: u64,
+        clear_generation: u64,
         endpoint_url: &str,
         request_body: &str,
     ) -> Result<(), ()> {
@@ -189,10 +192,11 @@ impl TransportGateway for AndroidTransportGateway {
                 env.call_method(
                     bridge,
                     "send",
-                    "(JJLjava/lang/String;Ljava/lang/String;)V",
+                    "(JJJLjava/lang/String;Ljava/lang/String;)V",
                     &[
                         JValue::Long(request_id as jlong),
                         JValue::Long(attempt_id as jlong),
+                        JValue::Long(clear_generation as jlong),
                         JValue::Object(&endpoint),
                         JValue::Object(&body),
                     ],
@@ -207,6 +211,36 @@ impl TransportGateway for AndroidTransportGateway {
             .flatten()
         })
         .ok_or(())
+    }
+
+    fn revoke_writes(&mut self, up_to_generation: u64, timeout_ms: u64) -> bool {
+        with_bridge_call(|env, bridge| {
+            env.with_local_frame(16, |env| -> jni::errors::Result<Option<bool>> {
+                let value = env.call_method(
+                    bridge,
+                    "revokeWrites",
+                    "(JJ)Z",
+                    &[
+                        JValue::Long(up_to_generation as jlong),
+                        JValue::Long(timeout_ms as jlong),
+                    ],
+                )?;
+                if env.exception_check()? {
+                    let _ = env.exception_clear();
+                    return Ok(None);
+                }
+                match value.z() {
+                    Ok(result) => Ok(Some(result)),
+                    Err(_) => {
+                        let _ = env.exception_clear();
+                        Ok(None)
+                    }
+                }
+            })
+            .ok()
+            .flatten()
+        })
+        .unwrap_or(false)
     }
 }
 

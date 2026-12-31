@@ -10,8 +10,91 @@ use serde_json::Value;
 
 use super::conversation::{Conversation, CONVERSATION_VERSION};
 
+#[cfg(test)]
+use std::cell::RefCell;
+
 pub const CONVERSATION_FILE_NAME: &str = "conversation.v1.json";
 const TMP_FILE_NAME: &str = "conversation.v1.json.tmp";
+pub const CLEAR_MARKER_FILE_NAME: &str = "conversation.v1.json.clear";
+const CORRUPT_PREFIX: &str = "conversation.v1.json.corrupt-";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearMarkerState {
+    /// 对话目录不存在，或标记确认不存在且目录同步成功。
+    Absent,
+    /// 标记存在，已确认可读且文件与所在目录同步成功。
+    Present,
+    /// 读取或同步失败，无法确认标记状态。
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerWriteOutcome {
+    /// 空标记已写入、同步并同步所在目录。
+    Written,
+    /// 已确认标记不存在；清除未开始。
+    NotWritten,
+    /// 无法确定标记是否落盘或持久。
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearFilesOutcome {
+    /// 已知对话存档文件均不存在，且目录同步成功。
+    Cleared,
+    /// 删除或目录同步失败；需保留标记并重试。
+    Incomplete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerRemovalOutcome {
+    /// 标记已移除且所在目录同步成功。
+    RemovedSynced,
+    /// 标记已不可见但目录同步失败，需待核实。
+    RemovedUnsynced,
+    /// 标记仍存在（移除失败）。
+    StillPresent,
+    /// 无法确认标记是否仍存在。
+    Unknown,
+}
+
+/// 目录同步点；仅用于区分测试失败注入，不影响生产行为。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncPoint {
+    MarkerAbsent,
+    MarkerPresent,
+    MarkerWrite,
+    MarkerRemove,
+    ClearFiles,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StoreFaults {
+    pub fail_marker_create: bool,
+    pub fail_marker_file_sync: bool,
+    pub fail_marker_present_dir_sync: bool,
+    pub fail_marker_absent_dir_sync: bool,
+    pub fail_marker_write_dir_sync: bool,
+    pub fail_marker_remove: bool,
+    pub fail_marker_remove_dir_sync: bool,
+    pub fail_clear_remove: Option<String>,
+    pub fail_clear_dir_sync: bool,
+    pub fail_list_files: bool,
+}
+
+#[cfg(test)]
+impl StoreFaults {
+    fn fails_sync(&self, point: SyncPoint) -> bool {
+        match point {
+            SyncPoint::MarkerAbsent => self.fail_marker_absent_dir_sync,
+            SyncPoint::MarkerPresent => self.fail_marker_present_dir_sync,
+            SyncPoint::MarkerWrite => self.fail_marker_write_dir_sync,
+            SyncPoint::MarkerRemove => self.fail_marker_remove_dir_sync,
+            SyncPoint::ClearFiles => self.fail_clear_dir_sync,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadOutcome {
@@ -38,11 +121,267 @@ pub struct StoreError;
 
 pub struct Store {
     dir: PathBuf,
+    #[cfg(test)]
+    faults: RefCell<StoreFaults>,
 }
 
 impl Store {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            #[cfg(test)]
+            faults: RefCell::new(StoreFaults::default()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_faults(&self, faults: StoreFaults) {
+        *self.faults.borrow_mut() = faults;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_faults(&self) {
+        *self.faults.borrow_mut() = StoreFaults::default();
+    }
+
+    #[cfg(test)]
+    fn faults<T>(&self, read: impl FnOnce(&StoreFaults) -> T) -> T {
+        read(&self.faults.borrow())
+    }
+
+    /// 读取、隔离、恢复或写入对话前检查清除标记及其持久性。
+    pub fn check_clear_marker(&self) -> ClearMarkerState {
+        match fs::metadata(&self.dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return ClearMarkerState::Absent;
+            }
+            Err(_) => return ClearMarkerState::Unknown,
+            Ok(metadata) if !metadata.is_dir() => return ClearMarkerState::Unknown,
+            Ok(_) => {}
+        }
+        let marker = self.dir.join(CLEAR_MARKER_FILE_NAME);
+        match fs::metadata(&marker) {
+            Ok(metadata) if metadata.is_file() => {
+                #[cfg(test)]
+                if self.faults(|faults| faults.fail_marker_file_sync) {
+                    return ClearMarkerState::Unknown;
+                }
+                if File::open(&marker)
+                    .and_then(|file| file.sync_all())
+                    .is_err()
+                {
+                    return ClearMarkerState::Unknown;
+                }
+                if self.sync_dir(SyncPoint::MarkerPresent) {
+                    ClearMarkerState::Present
+                } else {
+                    ClearMarkerState::Unknown
+                }
+            }
+            Ok(_) => ClearMarkerState::Unknown,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if self.sync_dir(SyncPoint::MarkerAbsent) {
+                    ClearMarkerState::Absent
+                } else {
+                    ClearMarkerState::Unknown
+                }
+            }
+            Err(_) => ClearMarkerState::Unknown,
+        }
+    }
+
+    /// 写入空清除标记并确认文件与目录持久；无法确知时返回 `Unknown`。
+    pub fn write_clear_marker(&self) -> MarkerWriteOutcome {
+        #[cfg(test)]
+        if self.faults(|faults| faults.fail_marker_create) {
+            return if self.confirm_marker_absent() {
+                MarkerWriteOutcome::NotWritten
+            } else {
+                MarkerWriteOutcome::Unknown
+            };
+        }
+        if fs::create_dir_all(&self.dir).is_err() {
+            return if self.confirm_marker_absent() {
+                MarkerWriteOutcome::NotWritten
+            } else {
+                MarkerWriteOutcome::Unknown
+            };
+        }
+        let marker = self.dir.join(CLEAR_MARKER_FILE_NAME);
+        let file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return MarkerWriteOutcome::Unknown;
+            }
+            Err(_) => {
+                return if self.confirm_marker_absent() {
+                    MarkerWriteOutcome::NotWritten
+                } else {
+                    MarkerWriteOutcome::Unknown
+                };
+            }
+        };
+        if file.sync_all().is_err() {
+            drop(file);
+            let _ = fs::remove_file(&marker);
+            return if self.confirm_marker_absent() {
+                MarkerWriteOutcome::NotWritten
+            } else {
+                MarkerWriteOutcome::Unknown
+            };
+        }
+        drop(file);
+        if self.sync_dir(SyncPoint::MarkerWrite) {
+            MarkerWriteOutcome::Written
+        } else {
+            MarkerWriteOutcome::Unknown
+        }
+    }
+
+    /// 删除已知对话存档（主文件、写入临时文件、历次隔离副本）并确认删除持久。
+    /// 只处理已知名称；设置、标记和其他文件不在此处删除。
+    pub fn clear_conversation_files(&self) -> ClearFilesOutcome {
+        if !self.chat_dir_exists() {
+            return ClearFilesOutcome::Cleared;
+        }
+        let paths = match self.known_conversation_paths() {
+            Ok(paths) => paths,
+            Err(()) => return ClearFilesOutcome::Incomplete,
+        };
+        for path in paths {
+            #[cfg(test)]
+            {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string);
+                if self.faults(|faults| faults.fail_clear_remove.as_deref() == name.as_deref()) {
+                    return ClearFilesOutcome::Incomplete;
+                }
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return ClearFilesOutcome::Incomplete,
+            }
+        }
+        match self.known_conversation_paths() {
+            Ok(paths) if paths.is_empty() => {}
+            _ => return ClearFilesOutcome::Incomplete,
+        }
+        if self.sync_dir(SyncPoint::ClearFiles) {
+            ClearFilesOutcome::Cleared
+        } else {
+            ClearFilesOutcome::Incomplete
+        }
+    }
+
+    /// 最后移除标记并同步所在目录；标记缺失时也同步目录确认缺失持久。
+    pub fn remove_clear_marker(&self) -> MarkerRemovalOutcome {
+        let marker = self.dir.join(CLEAR_MARKER_FILE_NAME);
+        #[cfg(test)]
+        if self.faults(|faults| faults.fail_marker_remove) {
+            return match fs::metadata(&marker) {
+                Ok(_) => MarkerRemovalOutcome::StillPresent,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.confirm_marker_absent_outcome()
+                }
+                Err(_) => MarkerRemovalOutcome::Unknown,
+            };
+        }
+        match fs::remove_file(&marker) {
+            Ok(()) => self.confirm_marker_absent_outcome(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.confirm_marker_absent_outcome()
+            }
+            Err(_) => match fs::metadata(&marker) {
+                Ok(_) => MarkerRemovalOutcome::StillPresent,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.confirm_marker_absent_outcome()
+                }
+                Err(_) => MarkerRemovalOutcome::Unknown,
+            },
+        }
+    }
+
+    /// 已知对话存档是否存在；用于标记缺失时判断是否按现状加载，绝不据此删除。
+    pub fn has_conversation_files(&self) -> Option<bool> {
+        #[cfg(test)]
+        if self.faults(|faults| faults.fail_list_files) {
+            return None;
+        }
+        if !self.chat_dir_exists() {
+            return Some(false);
+        }
+        self.known_conversation_paths()
+            .ok()
+            .map(|paths| !paths.is_empty())
+    }
+
+    fn confirm_marker_absent_outcome(&self) -> MarkerRemovalOutcome {
+        if !self.chat_dir_exists() || self.sync_dir_if_exists(SyncPoint::MarkerRemove) {
+            MarkerRemovalOutcome::RemovedSynced
+        } else {
+            MarkerRemovalOutcome::RemovedUnsynced
+        }
+    }
+
+    fn confirm_marker_absent(&self) -> bool {
+        let marker = self.dir.join(CLEAR_MARKER_FILE_NAME);
+        match fs::metadata(&marker) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.sync_dir_if_exists(SyncPoint::MarkerAbsent)
+            }
+            _ => false,
+        }
+    }
+
+    fn chat_dir_exists(&self) -> bool {
+        match fs::metadata(&self.dir) {
+            Ok(metadata) => metadata.is_dir(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
+    }
+
+    fn known_conversation_paths(&self) -> Result<Vec<PathBuf>, ()> {
+        let entries = fs::read_dir(&self.dir).map_err(|_| ())?;
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|_| ())?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name == CONVERSATION_FILE_NAME
+                || name == TMP_FILE_NAME
+                || name.starts_with(CORRUPT_PREFIX)
+            {
+                paths.push(entry.path());
+            }
+        }
+        Ok(paths)
+    }
+
+    fn sync_dir(&self, point: SyncPoint) -> bool {
+        #[cfg(test)]
+        if self.faults(|faults| faults.fails_sync(point)) {
+            return false;
+        }
+        let _ = point;
+        dir_sync(&self.dir)
+    }
+
+    fn sync_dir_if_exists(&self, point: SyncPoint) -> bool {
+        match fs::metadata(&self.dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Ok(metadata) if metadata.is_dir() => self.sync_dir(point),
+            _ => false,
+        }
     }
 
     /// 读取对话：缺失视为空；待处理轮次转为失败 + interrupted 并尽量写回。
@@ -97,9 +436,7 @@ impl Store {
     }
 
     fn quarantine(&self, path: &Path, stamp: u128) -> LoadOutcome {
-        let preserved = self
-            .dir
-            .join(format!("{CONVERSATION_FILE_NAME}.corrupt-{stamp}"));
+        let preserved = self.dir.join(format!("{CORRUPT_PREFIX}{stamp}"));
         // 不覆盖已有保留文件；重命名失败则禁用对话，不能继续写入。
         if preserved.exists() {
             return LoadOutcome::Unavailable(UnavailableReason::CorruptNotPreserved);
@@ -132,6 +469,10 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn dir_sync(dir: &Path) -> bool {
+    File::open(dir).and_then(|file| file.sync_all()).is_ok()
 }
 
 #[cfg(test)]
@@ -477,5 +818,143 @@ mod tests {
         assert_eq!(loaded.messages[0].role, Role::User);
         assert_eq!(loaded.messages[1].role, Role::Assistant);
         assert_eq!(loaded.turn, None);
+    }
+
+    #[test]
+    fn clear_marker_roundtrip_and_known_files_only() {
+        let dir = TempDir::new();
+        let chat = dir.0.join("chat");
+        fs::create_dir_all(&chat).unwrap();
+        fs::write(chat.join(CONVERSATION_FILE_NAME), b"main").unwrap();
+        fs::write(chat.join(TMP_FILE_NAME), b"tmp").unwrap();
+        fs::write(chat.join("conversation.v1.json.corrupt-1"), b"c1").unwrap();
+        fs::write(chat.join("conversation.v1.json.corrupt-2"), b"c2").unwrap();
+        fs::write(chat.join("settings.bin"), b"settings").unwrap();
+        fs::write(chat.join("notes.txt"), b"private").unwrap();
+        let store = Store::new(chat.clone());
+
+        assert_eq!(store.check_clear_marker(), ClearMarkerState::Absent);
+        assert_eq!(store.write_clear_marker(), MarkerWriteOutcome::Written);
+        assert_eq!(store.check_clear_marker(), ClearMarkerState::Present);
+        assert!(chat.join(CLEAR_MARKER_FILE_NAME).is_file());
+        assert_eq!(store.clear_conversation_files(), ClearFilesOutcome::Cleared);
+        assert!(!chat.join(CONVERSATION_FILE_NAME).exists());
+        assert!(!chat.join(TMP_FILE_NAME).exists());
+        assert!(!chat.join("conversation.v1.json.corrupt-1").exists());
+        assert!(!chat.join("conversation.v1.json.corrupt-2").exists());
+        assert!(chat.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert_eq!(fs::read(chat.join("settings.bin")).unwrap(), b"settings");
+        assert_eq!(fs::read(chat.join("notes.txt")).unwrap(), b"private");
+        assert_eq!(
+            store.remove_clear_marker(),
+            MarkerRemovalOutcome::RemovedSynced
+        );
+        assert_eq!(store.check_clear_marker(), ClearMarkerState::Absent);
+    }
+
+    #[test]
+    fn marker_faults_classify_not_written_unknown_and_removal() {
+        let dir = TempDir::new();
+        let chat = dir.0.join("chat");
+        fs::create_dir_all(&chat).unwrap();
+        let store = Store::new(chat.clone());
+
+        store.set_faults(StoreFaults {
+            fail_marker_create: true,
+            ..StoreFaults::default()
+        });
+        assert_eq!(store.write_clear_marker(), MarkerWriteOutcome::NotWritten);
+        assert!(!chat.join(CLEAR_MARKER_FILE_NAME).exists());
+        store.clear_faults();
+
+        store.set_faults(StoreFaults {
+            fail_marker_write_dir_sync: true,
+            ..StoreFaults::default()
+        });
+        assert_eq!(store.write_clear_marker(), MarkerWriteOutcome::Unknown);
+        assert!(chat.join(CLEAR_MARKER_FILE_NAME).exists());
+        store.clear_faults();
+        assert_eq!(store.check_clear_marker(), ClearMarkerState::Present);
+
+        store.set_faults(StoreFaults {
+            fail_marker_file_sync: true,
+            ..StoreFaults::default()
+        });
+        assert_eq!(store.check_clear_marker(), ClearMarkerState::Unknown);
+        store.clear_faults();
+
+        store.set_faults(StoreFaults {
+            fail_marker_remove: true,
+            ..StoreFaults::default()
+        });
+        assert_eq!(
+            store.remove_clear_marker(),
+            MarkerRemovalOutcome::StillPresent
+        );
+        store.clear_faults();
+        assert!(chat.join(CLEAR_MARKER_FILE_NAME).exists());
+
+        store.set_faults(StoreFaults {
+            fail_marker_remove_dir_sync: true,
+            ..StoreFaults::default()
+        });
+        assert_eq!(
+            store.remove_clear_marker(),
+            MarkerRemovalOutcome::RemovedUnsynced
+        );
+        assert!(!chat.join(CLEAR_MARKER_FILE_NAME).exists());
+        store.clear_faults();
+    }
+
+    #[test]
+    fn marker_absence_requires_directory_sync_and_clear_files_retry() {
+        let dir = TempDir::new();
+        let chat = dir.0.join("chat");
+        fs::create_dir_all(&chat).unwrap();
+        fs::write(chat.join(CONVERSATION_FILE_NAME), b"main").unwrap();
+        fs::write(chat.join("conversation.v1.json.corrupt-1"), b"c1").unwrap();
+        let store = Store::new(chat.clone());
+
+        store.set_faults(StoreFaults {
+            fail_marker_absent_dir_sync: true,
+            ..StoreFaults::default()
+        });
+        assert_eq!(store.check_clear_marker(), ClearMarkerState::Unknown);
+        store.clear_faults();
+        assert_eq!(store.check_clear_marker(), ClearMarkerState::Absent);
+        assert_eq!(store.has_conversation_files(), Some(true));
+
+        store.set_faults(StoreFaults {
+            fail_clear_remove: Some("conversation.v1.json.corrupt-1".to_string()),
+            ..StoreFaults::default()
+        });
+        assert_eq!(
+            store.clear_conversation_files(),
+            ClearFilesOutcome::Incomplete
+        );
+        assert!(chat.join("conversation.v1.json.corrupt-1").exists());
+        store.clear_faults();
+        assert_eq!(store.clear_conversation_files(), ClearFilesOutcome::Cleared);
+        assert_eq!(store.has_conversation_files(), Some(false));
+
+        store.set_faults(StoreFaults {
+            fail_list_files: true,
+            ..StoreFaults::default()
+        });
+        assert_eq!(store.has_conversation_files(), None);
+        store.clear_faults();
+
+        let missing = Store::new(dir.0.join("missing"));
+        assert_eq!(missing.check_clear_marker(), ClearMarkerState::Absent);
+        assert_eq!(missing.has_conversation_files(), Some(false));
+        assert_eq!(missing.write_clear_marker(), MarkerWriteOutcome::Written);
+        assert_eq!(
+            missing.clear_conversation_files(),
+            ClearFilesOutcome::Cleared
+        );
+        assert_eq!(
+            missing.remove_clear_marker(),
+            MarkerRemovalOutcome::RemovedSynced
+        );
     }
 }

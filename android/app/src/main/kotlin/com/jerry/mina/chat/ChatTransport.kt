@@ -21,7 +21,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 import javax.net.ssl.HttpsURLConnection
+import kotlin.concurrent.withLock
 
 internal const val CHAT_CONNECT_TIMEOUT_MS = 10_000
 internal const val CHAT_TOTAL_TIMEOUT_MS = 90_000L
@@ -32,6 +34,7 @@ internal const val CHAT_MAX_RESPONSE_BYTES = 256 * 1024
 internal const val CHAT_MAX_SSE_FRAME_BYTES = 64 * 1024
 internal const val CHAT_MAX_SSE_EVENTS = 65_600
 internal const val CHAT_MAX_SSE_BYTES = 20 * 1024 * 1024
+internal const val CHAT_DEFAULT_CLEAR_GENERATION = 1L
 
 /** HTTP 状态到固定错误码的映射；200 由调用方读取响应体。 */
 internal fun chatErrorForStatus(code: Int): String? = when (code) {
@@ -65,15 +68,31 @@ internal class ChatTransport(
     private val maxSseFrameBytes: Int = CHAT_MAX_SSE_FRAME_BYTES,
     private val maxSseEvents: Int = CHAT_MAX_SSE_EVENTS,
     private val maxSseBytes: Int = CHAT_MAX_SSE_BYTES,
+    /** 测试注入：取得输出流后、申请写许可前调用；默认空操作。 */
+    private val beforeWriteAuthorization: (Long) -> Unit = {},
 ) {
     private val worker = Executors.newCachedThreadPool(daemonFactory("mina-chat-worker"))
     private val timer: ScheduledExecutorService =
         Executors.newSingleThreadScheduledExecutor(daemonFactory("mina-chat-timer"))
     private val active = AtomicReference<Attempt?>(null)
+    private val stateLock = ReentrantLock()
+    private val stateChanged = stateLock.newCondition()
+    @Volatile
+    private var revokedFloor = 0L
+    private val inFlightWriters = mutableSetOf<Attempt>()
 
     /** 兼容旧调用：requestId 取 attemptId，不接收阶段证据。 */
     fun send(attemptId: Long, endpointUrl: String, requestBody: String, callback: (Long, String) -> Unit) {
-        send(attemptId, attemptId, endpointUrl, requestBody, { _, _ -> }, { _, _ -> }, callback)
+        send(
+            attemptId,
+            attemptId,
+            CHAT_DEFAULT_CLEAR_GENERATION,
+            endpointUrl,
+            requestBody,
+            { _, _ -> },
+            { _, _ -> },
+            callback,
+        )
     }
 
     /** 兼容旧调用：requestId 取 attemptId，不接收阶段证据。 */
@@ -84,16 +103,19 @@ internal class ChatTransport(
         onStreamData: (Long, String) -> Unit,
         callback: (Long, String) -> Unit,
     ) {
-        send(attemptId, attemptId, endpointUrl, requestBody, { _, _ -> }, onStreamData, callback)
+        send(
+            attemptId,
+            attemptId,
+            CHAT_DEFAULT_CLEAR_GENERATION,
+            endpointUrl,
+            requestBody,
+            { _, _ -> },
+            onStreamData,
+            callback,
+        )
     }
 
-    /**
-     * 异步发起请求，立即返回。回调可能在后台线程或稍后发生，但绝不会在返回前同步调用；
-     * 同一时刻只有一个活动请求，重复调用会异步回调 `busy`。
-     *
-     * `requestId` 是流式数据、终态结果与阶段证据的唯一匹配键；`attemptId` 只随桥保留用于同轮关联，
-     * 不参与回调匹配。阶段证据只上报 `pre_write`/`written`/`response`，不含正文或密钥。
-     */
+    /** 兼容旧调用：默认清除代次 1。 */
     fun send(
         requestId: Long,
         attemptId: Long,
@@ -103,12 +125,64 @@ internal class ChatTransport(
         onStreamData: (Long, String) -> Unit,
         callback: (Long, String) -> Unit,
     ) {
+        send(
+            requestId,
+            attemptId,
+            CHAT_DEFAULT_CLEAR_GENERATION,
+            endpointUrl,
+            requestBody,
+            onStage,
+            onStreamData,
+            callback,
+        )
+    }
+
+    /**
+     * 异步发起请求，立即返回。回调可能在后台线程或稍后发生，但绝不会在返回前同步调用；
+     * 同一时刻只有一个活动请求，重复调用会异步回调 `busy`。
+     *
+     * `requestId` 是流式数据、终态结果与阶段证据的唯一匹配键；`attemptId` 只随桥保留用于同轮关联，
+     * 不参与回调匹配。`clearGeneration` 在接收时绑定；取得输出流后、写正文前才可获准写出。
+     * 阶段证据只上报 `pre_write`/`written`/`response`，不含正文或密钥。
+     */
+    fun send(
+        requestId: Long,
+        attemptId: Long,
+        clearGeneration: Long,
+        endpointUrl: String,
+        requestBody: String,
+        onStage: (Long, String) -> Unit,
+        onStreamData: (Long, String) -> Unit,
+        callback: (Long, String) -> Unit,
+    ) {
         val gate = CountDownLatch(1)
-        val attempt = Attempt(requestId, onStage, onStreamData, callback, gate, System.nanoTime())
+        val attempt = Attempt(
+            requestId,
+            clearGeneration,
+            onStage,
+            onStreamData,
+            callback,
+            gate,
+            System.nanoTime(),
+        )
         try {
-            if (!active.compareAndSet(null, attempt)) {
-                deliverAsync(attempt, errorJson("busy"), preWrite = true)
-                return
+            val admission = stateLock.withLock {
+                when {
+                    attempt.clearGeneration <= revokedFloor -> Admission.REVOKED
+                    active.compareAndSet(null, attempt) -> Admission.ACCEPTED
+                    else -> Admission.BUSY
+                }
+            }
+            when (admission) {
+                Admission.REVOKED -> {
+                    deliverAsync(attempt, errorJson("interrupted"), preWrite = true)
+                    return
+                }
+                Admission.BUSY -> {
+                    deliverAsync(attempt, errorJson("busy"), preWrite = true)
+                    return
+                }
+                Admission.ACCEPTED -> {}
             }
             try {
                 val streaming = isStreamingRequest(requestBody)
@@ -120,6 +194,7 @@ internal class ChatTransport(
                 if (attempt.finish()) {
                     attempt.watchdog?.cancel(false)
                     active.compareAndSet(attempt, null)
+                    notifyStateChanged()
                     deliverAsync(attempt, errorJson("internal"), preWrite = true)
                 }
             }
@@ -134,11 +209,76 @@ internal class ChatTransport(
         timer.shutdownNow()
     }
 
+    /**
+     * 撤销所有 `attemptGeneration <= upToGeneration` 的写出许可，释放旧代次活动槽并等待已授权旧写结束或放弃。
+     * 返回 true 表示旧代次已无写许可、无旧写在途且旧槽已按尝试身份释放；超时或不可确认返回 false，可幂等重试。
+     */
+    fun revokeWrites(upToGeneration: Long, timeoutMs: Long): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+        while (true) {
+            val toDisconnect = ArrayList<Attempt>()
+            val toInterrupt = ArrayList<Attempt>()
+            var done = false
+            stateLock.withLock {
+                if (upToGeneration > revokedFloor) revokedFloor = upToGeneration
+                val activeOld = active.get()?.takeIf { it.clearGeneration <= upToGeneration }
+                val oldWriters = inFlightWriters.filter { it.clearGeneration <= upToGeneration }
+                if (activeOld != null) {
+                    if (activeOld.isFinished()) {
+                        active.compareAndSet(activeOld, null)
+                    } else if (oldWriters.contains(activeOld)) {
+                        toDisconnect += activeOld
+                    } else {
+                        toInterrupt += activeOld
+                    }
+                }
+                for (writer in oldWriters) {
+                    if (!toDisconnect.contains(writer)) toDisconnect += writer
+                }
+                val remainingActiveOld = active.get()
+                    ?.takeIf { it.clearGeneration <= upToGeneration && !it.isFinished() }
+                val remainingOldWriters = inFlightWriters.any { it.clearGeneration <= upToGeneration }
+                done = remainingActiveOld == null && !remainingOldWriters && toInterrupt.isEmpty()
+                stateChanged.signalAll()
+            }
+            if (done) return true
+            toDisconnect.forEach { disconnect(it) }
+            toInterrupt.forEach { finishInterruptedFromRevoke(it) }
+            if (revokeComplete(upToGeneration)) return true
+            val remainingNanos = deadline - System.nanoTime()
+            if (remainingNanos <= 0) return false
+            stateLock.withLock {
+                if (revokeCompleteLocked(upToGeneration)) return true
+                try {
+                    stateChanged.awaitNanos(remainingNanos)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+        }
+    }
+
+    private fun revokeComplete(upToGeneration: Long): Boolean = stateLock.withLock {
+        revokeCompleteLocked(upToGeneration)
+    }
+
+    private fun revokeCompleteLocked(upToGeneration: Long): Boolean {
+        val activeOld = active.get()?.takeIf { it.clearGeneration <= upToGeneration }
+        if (activeOld != null && activeOld.isFinished()) {
+            active.compareAndSet(activeOld, null)
+        }
+        val remainingActiveOld = active.get()
+            ?.takeIf { it.clearGeneration <= upToGeneration && !it.isFinished() }
+        val remainingOldWriters = inFlightWriters.any { it.clearGeneration <= upToGeneration }
+        return remainingActiveOld == null && !remainingOldWriters
+    }
+
     private fun runAttempt(attempt: Attempt, endpointUrl: String, requestBody: String, streamingRequest: Boolean) {
-        var writeStarted = false
         try {
             awaitGate(attempt.gate)
             if (attempt.isFinished()) return
+            if (isRevoked(attempt)) return finish(attempt, errorJson("interrupted"), preWrite = true)
             val settings = settingsSnapshot() ?: return failPreWrite(attempt, "config")
             if (!ChatRules.matchesEndpoint(endpointUrl, settings.baseUrl)) return failPreWrite(attempt, "config")
             val expectedEndpoint = ChatRules.endpointFor(settings.baseUrl) ?: return failPreWrite(attempt, "config")
@@ -166,13 +306,33 @@ internal class ChatTransport(
             )
             connection.setRequestProperty("Authorization", "Bearer ${settings.apiKey}")
             connection.setFixedLengthStreamingMode(body.size)
-            connection.outputStream.use { stream ->
-                writeStarted = true
-                stream.write(body)
+            var denied = false
+            var writeAuthorized = false
+            try {
+                connection.outputStream.use { stream ->
+                    beforeWriteAuthorization(attempt.requestId)
+                    if (!authorizeWrite(attempt)) {
+                        denied = true
+                    } else {
+                        writeAuthorized = true
+                        attempt.writeStarted = true
+                        stream.write(body)
+                    }
+                }
+                if (!denied) {
+                    if (!attempt.isFinished()) attempt.deliverStage(STAGE_WRITTEN)
+                    completeWrite(attempt)
+                    writeAuthorized = false
+                }
+            } finally {
+                if (writeAuthorized) completeWrite(attempt)
+            }
+            if (denied) {
+                if (attempt.isFinished()) return
+                return finish(attempt, errorJson("interrupted"), preWrite = true)
             }
             if (attempt.isFinished()) return
-            attempt.deliverStage(STAGE_WRITTEN)
-            if (attempt.isFinished()) return
+            if (isRevoked(attempt)) return finish(attempt, errorJson("interrupted"))
 
             val code = connection.responseCode
             if (code !in 100..599) return fail(attempt, "network")
@@ -226,11 +386,11 @@ internal class ChatTransport(
                 }
             }
         } catch (_: SocketTimeoutException) {
-            if (writeStarted) fail(attempt, "timeout") else failPreWrite(attempt, "timeout")
+            failOrInterrupt(attempt, "timeout")
         } catch (_: IOException) {
-            if (writeStarted) fail(attempt, "network") else failPreWrite(attempt, "network")
+            failOrInterrupt(attempt, "network")
         } catch (_: Throwable) {
-            if (writeStarted) fail(attempt, "internal") else failPreWrite(attempt, "internal")
+            failOrInterrupt(attempt, "internal")
         } finally {
             disconnect(attempt)
         }
@@ -479,18 +639,21 @@ internal class ChatTransport(
         attempt.watchdog?.cancel(false)
         disconnect(attempt)
         active.compareAndSet(attempt, null)
+        notifyStateChanged()
         awaitGate(attempt.gate)
         attempt.deliverResult(errorJson("timeout"))
     }
 
     private fun finish(attempt: Attempt, resultJson: String, preWrite: Boolean = false) {
         if (!attempt.finish()) return
+        val revoked = isRevoked(attempt)
         attempt.watchdog?.cancel(false)
         disconnect(attempt)
         active.compareAndSet(attempt, null)
+        notifyStateChanged()
         awaitGate(attempt.gate)
         if (preWrite) attempt.deliverStage(STAGE_PRE_WRITE)
-        attempt.deliverResult(resultJson)
+        attempt.deliverResult(if (revoked) errorJson("interrupted") else resultJson)
     }
 
     private fun fail(attempt: Attempt, code: String) {
@@ -499,6 +662,56 @@ internal class ChatTransport(
 
     private fun failPreWrite(attempt: Attempt, code: String) {
         finish(attempt, errorJson(code), preWrite = true)
+    }
+
+    private fun failOrInterrupt(attempt: Attempt, code: String) {
+        if (isRevoked(attempt)) {
+            finish(attempt, errorJson("interrupted"), preWrite = !attempt.writeAuthorized)
+        } else if (attempt.writeStarted) {
+            fail(attempt, code)
+        } else {
+            failPreWrite(attempt, code)
+        }
+    }
+
+    private fun authorizeWrite(attempt: Attempt): Boolean = stateLock.withLock {
+        if (attempt.clearGeneration <= revokedFloor || attempt.isFinished()) {
+            false
+        } else {
+            attempt.writeAuthorized = true
+            inFlightWriters.add(attempt)
+            true
+        }
+    }
+
+    private fun completeWrite(attempt: Attempt) {
+        stateLock.withLock {
+            inFlightWriters.remove(attempt)
+            stateChanged.signalAll()
+        }
+    }
+
+    private fun isRevoked(attempt: Attempt): Boolean = stateLock.withLock {
+        attempt.clearGeneration <= revokedFloor
+    }
+
+    private fun finishInterruptedFromRevoke(attempt: Attempt) {
+        if (!attempt.finish()) {
+            active.compareAndSet(attempt, null)
+            notifyStateChanged()
+            return
+        }
+        attempt.watchdog?.cancel(false)
+        disconnect(attempt)
+        active.compareAndSet(attempt, null)
+        notifyStateChanged()
+        deliverAsync(attempt, errorJson("interrupted"), preWrite = !attempt.writeAuthorized)
+    }
+
+    private fun notifyStateChanged() {
+        stateLock.withLock {
+            stateChanged.signalAll()
+        }
     }
 
     private fun disconnect(attempt: Attempt) {
@@ -565,8 +778,11 @@ internal class ChatTransport(
 
     private enum class ResponseKind { JSON, SSE }
 
+    private enum class Admission { ACCEPTED, BUSY, REVOKED }
+
     private class Attempt(
         val requestId: Long,
+        val clearGeneration: Long,
         private val onStage: (Long, String) -> Unit,
         private val onStreamData: (Long, String) -> Unit,
         private val callback: (Long, String) -> Unit,
@@ -580,6 +796,12 @@ internal class ChatTransport(
 
         @Volatile
         var watchdog: ScheduledFuture<*>? = null
+
+        @Volatile
+        var writeAuthorized = false
+
+        @Volatile
+        var writeStarted = false
 
         fun finish(): Boolean = finished.compareAndSet(false, true)
 

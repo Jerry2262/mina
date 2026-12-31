@@ -1,12 +1,30 @@
 //! 单对话模块装配：规则、协议、存储、控制器常驻；界面与 JNI 只在 Android 目标编译。
 
+pub mod clear;
+pub mod clear_ui;
 pub mod controller;
 pub mod conversation;
 pub mod protocol;
 pub mod requests;
 pub mod store;
 
+pub use self::clear::{ClearBlockReason, ClearOutcome, ClearResult, ClearState};
 pub use self::controller::ChatSnapshot;
+
+/// 最近请求列表查询结果，带清除代次供界面丢弃旧查询。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestListView {
+    pub clear_generation: u64,
+    pub list: requests::RequestList,
+}
+
+/// 最近请求详情查询结果，带清除代次与请求标识供界面匹配。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestDetailView {
+    pub clear_generation: u64,
+    pub id: u64,
+    pub record: Option<requests::RequestRecord>,
+}
 
 /// 最近请求页的纯展示逻辑：轮次/尝试分组、参数与阶段文案。
 /// 不依赖界面，可在主机直接测试；数据只来自 `requests` 的只读查询结果。
@@ -896,13 +914,15 @@ use std::time::{Duration, Instant};
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
 #[cfg(target_os = "android")]
+use self::clear::{ClearAction, ClearStep};
+#[cfg(target_os = "android")]
 use self::controller::{
     ChatController, RetryOutcome, RetryRejection, SaveSettingsOutcome, SendOutcome, SendRejection,
 };
 #[cfg(target_os = "android")]
 use self::protocol::{ReasoningEffortUpdate, RolePromptUpdate};
 #[cfg(target_os = "android")]
-use self::requests::{RequestId, RequestList, RequestRecord};
+use self::requests::RequestId;
 #[cfg(target_os = "android")]
 use self::store::Store;
 
@@ -910,10 +930,17 @@ use self::store::Store;
 enum Command {
     Send {
         text: String,
+        clear_generation: u64,
         reply: oneshot::Sender<SendOutcome>,
     },
     Retry {
+        clear_generation: u64,
         reply: oneshot::Sender<RetryOutcome>,
+    },
+    Clear {
+        action: ClearAction,
+        clear_generation: u64,
+        reply: oneshot::Sender<ClearOutcome>,
     },
     SaveSettings {
         base_url: String,
@@ -943,11 +970,11 @@ enum Command {
         request_id: u64,
     },
     RequestList {
-        reply: oneshot::Sender<RequestList>,
+        reply: oneshot::Sender<RequestListView>,
     },
     RequestDetail {
         id: u64,
-        reply: oneshot::Sender<Option<RequestRecord>>,
+        reply: oneshot::Sender<RequestDetailView>,
     },
 }
 
@@ -1031,8 +1058,12 @@ fn worker_loop(
     let mut flush_pending: Option<u64> = None;
     while let Some(command) = cmd_rx.blocking_recv() {
         match command {
-            Command::Send { text, reply } => {
-                let outcome = controller.send_message(&text);
+            Command::Send {
+                text,
+                clear_generation,
+                reply,
+            } => {
+                let outcome = controller.send_message_with_generation(&text, clear_generation);
                 if let SendOutcome::Accepted { .. } = outcome {
                     last_stream_emit = None;
                     flush_pending = None;
@@ -1047,8 +1078,11 @@ fn worker_loop(
                 publish_snapshot(&hub, &mut last_sent, &controller);
                 let _ = reply.send(outcome);
             }
-            Command::Retry { reply } => {
-                let outcome = controller.retry();
+            Command::Retry {
+                clear_generation,
+                reply,
+            } => {
+                let outcome = controller.retry_with_generation(clear_generation);
                 if let RetryOutcome::Accepted { .. } = outcome {
                     last_stream_emit = None;
                     flush_pending = None;
@@ -1062,6 +1096,27 @@ fn worker_loop(
                 }
                 publish_snapshot(&hub, &mut last_sent, &controller);
                 let _ = reply.send(outcome);
+            }
+            Command::Clear {
+                action,
+                clear_generation,
+                reply,
+            } => {
+                match controller.clear_begin(action, clear_generation) {
+                    ClearStep::Finished(outcome) => {
+                        publish_snapshot(&hub, &mut last_sent, &controller);
+                        let _ = reply.send(outcome);
+                    }
+                    ClearStep::Started => {
+                        // 阻塞工作前先发布 Clearing，让页面立即遮蔽旧内容。
+                        publish_snapshot(&hub, &mut last_sent, &controller);
+                        last_stream_emit = None;
+                        flush_pending = None;
+                        let outcome = controller.clear_continue();
+                        publish_snapshot(&hub, &mut last_sent, &controller);
+                        let _ = reply.send(outcome);
+                    }
+                }
             }
             Command::SaveSettings {
                 base_url,
@@ -1140,10 +1195,17 @@ fn worker_loop(
                 }
             }
             Command::RequestList { reply } => {
-                let _ = reply.send(controller.request_list());
+                let _ = reply.send(RequestListView {
+                    clear_generation: controller.clear_generation(),
+                    list: controller.request_list(),
+                });
             }
             Command::RequestDetail { id, reply } => {
-                let _ = reply.send(controller.request_detail(id).cloned());
+                let _ = reply.send(RequestDetailView {
+                    clear_generation: controller.clear_generation(),
+                    id,
+                    record: controller.request_detail(id).cloned(),
+                });
             }
         }
     }
@@ -1192,7 +1254,7 @@ fn publish_snapshot(
 
 #[cfg(target_os = "android")]
 /// 只读查询当前角色时间线的最近请求摘要；不触发模型请求、不改变选择。
-pub fn request_list() -> oneshot::Receiver<RequestList> {
+pub fn request_list() -> oneshot::Receiver<RequestListView> {
     let (reply, rx) = oneshot::channel();
     let runtime = runtime();
     let _ = runtime.cmd_tx.send(Command::RequestList { reply });
@@ -1201,7 +1263,7 @@ pub fn request_list() -> oneshot::Receiver<RequestList> {
 
 #[cfg(target_os = "android")]
 /// 只读查询当前角色时间线某条请求的详情；记录不可用时返回 None。
-pub fn request_detail(id: u64) -> oneshot::Receiver<Option<RequestRecord>> {
+pub fn request_detail(id: u64) -> oneshot::Receiver<RequestDetailView> {
     let (reply, rx) = oneshot::channel();
     let runtime = runtime();
     let _ = runtime.cmd_tx.send(Command::RequestDetail { id, reply });
@@ -1209,11 +1271,15 @@ pub fn request_detail(id: u64) -> oneshot::Receiver<Option<RequestRecord>> {
 }
 
 #[cfg(target_os = "android")]
-pub fn request_send(text: String) -> oneshot::Receiver<SendOutcome> {
+pub fn request_send(text: String, clear_generation: u64) -> oneshot::Receiver<SendOutcome> {
     let (reply, rx) = oneshot::channel();
     match RUNTIME.get() {
         Some(runtime) => {
-            let _ = runtime.cmd_tx.send(Command::Send { text, reply });
+            let _ = runtime.cmd_tx.send(Command::Send {
+                text,
+                clear_generation,
+                reply,
+            });
         }
         None => {
             let _ = reply.send(SendOutcome::Rejected(SendRejection::Unavailable));
@@ -1223,17 +1289,62 @@ pub fn request_send(text: String) -> oneshot::Receiver<SendOutcome> {
 }
 
 #[cfg(target_os = "android")]
-pub fn request_retry() -> oneshot::Receiver<RetryOutcome> {
+pub fn request_retry(clear_generation: u64) -> oneshot::Receiver<RetryOutcome> {
     let (reply, rx) = oneshot::channel();
     match RUNTIME.get() {
         Some(runtime) => {
-            let _ = runtime.cmd_tx.send(Command::Retry { reply });
+            let _ = runtime.cmd_tx.send(Command::Retry {
+                clear_generation,
+                reply,
+            });
         }
         None => {
             let _ = reply.send(RetryOutcome::Rejected(RetryRejection::Unavailable));
         }
     }
     rx
+}
+
+#[cfg(target_os = "android")]
+fn request_clear_action(
+    action: ClearAction,
+    clear_generation: u64,
+) -> oneshot::Receiver<ClearOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::Clear {
+                action,
+                clear_generation,
+                reply,
+            });
+        }
+        None => {
+            let _ = reply.send(ClearOutcome {
+                clear_generation,
+                result: ClearResult::Blocked,
+            });
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+/// 开始新的清除；`clear_generation` 必须等于当前快照代次。
+pub fn request_clear(clear_generation: u64) -> oneshot::Receiver<ClearOutcome> {
+    request_clear_action(ClearAction::Start, clear_generation)
+}
+
+#[cfg(target_os = "android")]
+/// 继续未完成的清除；仅未完成状态可用。
+pub fn request_retry_clear(clear_generation: u64) -> oneshot::Receiver<ClearOutcome> {
+    request_clear_action(ClearAction::Retry, clear_generation)
+}
+
+#[cfg(target_os = "android")]
+/// 重新检查待核实状态；仅待核实状态可用。
+pub fn request_recheck_clear(clear_generation: u64) -> oneshot::Receiver<ClearOutcome> {
+    request_clear_action(ClearAction::Recheck, clear_generation)
 }
 
 #[cfg(target_os = "android")]
