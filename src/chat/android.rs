@@ -3,18 +3,15 @@
 //!
 //! 与 Kotlin 侧一致的契约（包 `com.jerry.mina.chat`）：
 //! - `MainActivity.nativeRegisterChatBridge(bridge: ChatBridge)`：Rust 保存全局引用。
-//! - `ChatBridge.settingsSummary(): String`：摘要 JSON
-//!   `{state, baseUrl, model, hasKey, streamEnabled}`（`state` 为 `ok`/`missing`/`unreadable`，
-//!   后两者只含 `state`；`streamEnabled` 缺省按开启处理）。
-//! - `ChatBridge.saveSettings(requestJson: String): String`：请求
-//!   `{baseUrl, model, apiKey?, streamEnabled?}`，响应 `{ok:true, summary}` 或
-//!   `{ok:false, error:"invalid"|"key_required"|"storage"}`。
-//! - `ChatBridge.send(requestId: Long, attemptId: Long, clearGeneration: Long, endpointUrl: String, requestBody: String): Unit`：
-//!   异步发起，之后恰好一次终态回调；完整 JSON 为 `{ok:true, body}`，SSE 为 `{ok:true}`，
-//!   失败为 `{ok:false, error}`。SSE 的每个 data 负载（含 `[DONE]`）先经
-//!   `nativeOnStreamData(requestId, data)` 转发；终态后不再转发数据。
-//! - `ChatBridge.revokeWrites(upToGeneration: Long, timeoutMs: Long): Boolean`：撤销旧代次写出许可并释放旧槽，
-//!   返回是否确认完成；JNI 失败/异常映射 false。
+//! - `ChatBridge.settingsSummary(): String`：设置 v2 摘要 JSON（§3.1）。
+//! - `ChatBridge.saveSettings(requestJson: String): String`：原子保存 §3.2；响应
+//!   `{ok:true, summary}` 或 `{ok:false, error}`；JNI 调用失败按 Unknown 处理（触发核实）。
+//! - `ChatBridge.selectRole(roleId: Long, settingsVersion: Long): String`：只提交选中角色；
+//!   响应同 save；JNI 调用失败按 Unknown 处理。
+//! - `ChatBridge.recheckSettings(): String`：同步核实后返回摘要；JNI 失败按 unreadable。
+//! - `ChatBridge.send(requestId, attemptId, clearGeneration, roleId, serviceId, credentialVersion,
+//!   endpointUrl, requestBody): Unit`：异步发起并锁定角色/服务/凭据版本；之后恰好一次终态回调。
+//! - `ChatBridge.revokeWrites(upToGeneration, roleIdsCsv, timeoutMs): Boolean`：只撤销/释放所列角色。
 //! - Rust 导出 `ChatBridge.nativeOnStreamData(requestId: Long, data: String)` 与
 //!   `ChatBridge.nativeOnResult(requestId: Long, resultJson: String)`：只快速入队。
 //! - 阶段证据经 `nativeOnStage(requestId, stage)` 转发，阶段为 `pre_write`/`written`/`response`。
@@ -166,9 +163,35 @@ impl SettingsGateway for AndroidSettingsGateway {
 
     fn save(&mut self, request_json: &str) -> Result<SettingsState, SaveSettingsError> {
         let Some(json) = save_settings_string(request_json) else {
-            return Err(SaveSettingsError::Storage);
+            // 发送/执行不确定：写入可能已替换，必须重新核实。
+            return Err(SaveSettingsError::Unknown);
         };
         protocol::parse_save_settings_response(&json)
+    }
+
+    fn select_role(
+        &mut self,
+        role_id: u64,
+        settings_version: u64,
+    ) -> Result<SettingsState, SaveSettingsError> {
+        let Some(json) = call_string_method(
+            "selectRole",
+            "(JJ)Ljava/lang/String;",
+            &[
+                JValue::Long(role_id as jlong),
+                JValue::Long(settings_version as jlong),
+            ],
+        ) else {
+            return Err(SaveSettingsError::Unknown);
+        };
+        protocol::parse_save_settings_response(&json)
+    }
+
+    fn recheck(&mut self) -> SettingsState {
+        match call_string_method("recheckSettings", "()Ljava/lang/String;", &[]) {
+            Some(json) => protocol::parse_settings_summary(&json),
+            None => SettingsState::Unreadable,
+        }
     }
 }
 
@@ -178,6 +201,9 @@ impl TransportGateway for AndroidTransportGateway {
         request_id: u64,
         attempt_id: u64,
         clear_generation: u64,
+        role_id: u64,
+        service_id: u64,
+        credential_version: u64,
         endpoint_url: &str,
         request_body: &str,
     ) -> Result<(), ()> {
@@ -192,11 +218,14 @@ impl TransportGateway for AndroidTransportGateway {
                 env.call_method(
                     bridge,
                     "send",
-                    "(JJJLjava/lang/String;Ljava/lang/String;)V",
+                    "(JJJJJJLjava/lang/String;Ljava/lang/String;)V",
                     &[
                         JValue::Long(request_id as jlong),
                         JValue::Long(attempt_id as jlong),
                         JValue::Long(clear_generation as jlong),
+                        JValue::Long(role_id as jlong),
+                        JValue::Long(service_id as jlong),
+                        JValue::Long(credential_version as jlong),
                         JValue::Object(&endpoint),
                         JValue::Object(&body),
                     ],
@@ -213,15 +242,26 @@ impl TransportGateway for AndroidTransportGateway {
         .ok_or(())
     }
 
-    fn revoke_writes(&mut self, up_to_generation: u64, timeout_ms: u64) -> bool {
+    fn revoke_writes(&mut self, up_to_generation: u64, targets: &[u64], timeout_ms: u64) -> bool {
+        let csv = targets
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         with_bridge_call(|env, bridge| {
             env.with_local_frame(16, |env| -> jni::errors::Result<Option<bool>> {
+                let role_ids = env.new_string(&csv)?;
+                if env.exception_check()? {
+                    let _ = env.exception_clear();
+                    return Ok(None);
+                }
                 let value = env.call_method(
                     bridge,
                     "revokeWrites",
-                    "(JJ)Z",
+                    "(JLjava/lang/String;J)Z",
                     &[
                         JValue::Long(up_to_generation as jlong),
+                        JValue::Object(&role_ids),
                         JValue::Long(timeout_ms as jlong),
                     ],
                 )?;

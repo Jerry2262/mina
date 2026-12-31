@@ -218,6 +218,18 @@
   color: var(--warning);
 }
 
+.chat-busy-prompt {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--radius-m);
+  background-color: var(--warning-container);
+  color: var(--warning);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+
 .chat-input-row {
   display: flex;
   align-items: flex-end;

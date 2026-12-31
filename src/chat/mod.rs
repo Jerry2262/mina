@@ -6,22 +6,34 @@ pub mod controller;
 pub mod conversation;
 pub mod protocol;
 pub mod requests;
+pub mod settings_ui;
 pub mod store;
 
-pub use self::clear::{ClearBlockReason, ClearOutcome, ClearResult, ClearState};
-pub use self::controller::ChatSnapshot;
+pub use self::clear::{
+    ClearAction, ClearBlockReason, ClearOutcome, ClearResult, ClearScope, ClearScopeKind,
+    ClearState,
+};
+pub use self::controller::{
+    ChatSnapshot, RecheckRolesOutcome, RetryOutcome, RetryRejection, RoleSaveOutcome,
+    RoleSaveRejection, SendOutcome, SendRejection, SwitchOutcome, SwitchRejection,
+};
+pub use self::protocol::{
+    Avatar, ReasoningEffort, RoleSaveDraft, RoleSummary, SaveSettingsError, ServiceChoice,
+    ServiceSummary, SettingsError, SettingsState, SettingsSummary,
+};
+pub use self::requests::RequestScopeToken;
 
-/// 最近请求列表查询结果，带清除代次供界面丢弃旧查询。
+/// 最近请求列表查询结果，带当前角色/时间线/清除代次令牌供界面丢弃旧查询。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestListView {
-    pub clear_generation: u64,
+    pub token: RequestScopeToken,
     pub list: requests::RequestList,
 }
 
-/// 最近请求详情查询结果，带清除代次与请求标识供界面匹配。
+/// 最近请求详情查询结果，带令牌与请求标识供界面匹配。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestDetailView {
-    pub clear_generation: u64,
+    pub token: RequestScopeToken,
     pub id: u64,
     pub record: Option<requests::RequestRecord>,
 }
@@ -914,13 +926,9 @@ use std::time::{Duration, Instant};
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
 #[cfg(target_os = "android")]
-use self::clear::{ClearAction, ClearStep};
+use self::clear::ClearStep;
 #[cfg(target_os = "android")]
-use self::controller::{
-    ChatController, RetryOutcome, RetryRejection, SaveSettingsOutcome, SendOutcome, SendRejection,
-};
-#[cfg(target_os = "android")]
-use self::protocol::{ReasoningEffortUpdate, RolePromptUpdate};
+use self::controller::{ChatController, SwitchStep};
 #[cfg(target_os = "android")]
 use self::requests::RequestId;
 #[cfg(target_os = "android")]
@@ -930,26 +938,37 @@ use self::store::Store;
 enum Command {
     Send {
         text: String,
+        role_id: u64,
+        timeline_generation: u64,
         clear_generation: u64,
         reply: oneshot::Sender<SendOutcome>,
     },
     Retry {
+        role_id: u64,
+        timeline_generation: u64,
         clear_generation: u64,
         reply: oneshot::Sender<RetryOutcome>,
     },
+    SwitchRole {
+        target: u64,
+        timeline_generation: u64,
+        clear_generation: u64,
+        reply: oneshot::Sender<SwitchOutcome>,
+    },
+    RecheckRoles {
+        reply: oneshot::Sender<RecheckRolesOutcome>,
+    },
+    SaveRole {
+        draft: RoleSaveDraft,
+        reply: oneshot::Sender<RoleSaveOutcome>,
+    },
     Clear {
         action: ClearAction,
+        scope_kind: ClearScopeKind,
+        role_id: u64,
+        timeline_generation: u64,
         clear_generation: u64,
         reply: oneshot::Sender<ClearOutcome>,
-    },
-    SaveSettings {
-        base_url: String,
-        model: String,
-        api_key: String,
-        stream_enabled: Option<bool>,
-        reasoning_effort: ReasoningEffortUpdate,
-        role_prompt: RolePromptUpdate,
-        reply: oneshot::Sender<SaveSettingsOutcome>,
     },
     StreamData {
         request_id: u64,
@@ -970,10 +989,12 @@ enum Command {
         request_id: u64,
     },
     RequestList {
+        token: RequestScopeToken,
         reply: oneshot::Sender<RequestListView>,
     },
     RequestDetail {
         id: u64,
+        token: RequestScopeToken,
         reply: oneshot::Sender<RequestDetailView>,
     },
 }
@@ -1060,10 +1081,17 @@ fn worker_loop(
         match command {
             Command::Send {
                 text,
+                role_id,
+                timeline_generation,
                 clear_generation,
                 reply,
             } => {
-                let outcome = controller.send_message_with_generation(&text, clear_generation);
+                let outcome = controller.send_message_with_token(
+                    &text,
+                    role_id,
+                    timeline_generation,
+                    clear_generation,
+                );
                 if let SendOutcome::Accepted { .. } = outcome {
                     last_stream_emit = None;
                     flush_pending = None;
@@ -1079,10 +1107,13 @@ fn worker_loop(
                 let _ = reply.send(outcome);
             }
             Command::Retry {
+                role_id,
+                timeline_generation,
                 clear_generation,
                 reply,
             } => {
-                let outcome = controller.retry_with_generation(clear_generation);
+                let outcome =
+                    controller.retry_with_token(role_id, timeline_generation, clear_generation);
                 if let RetryOutcome::Accepted { .. } = outcome {
                     last_stream_emit = None;
                     flush_pending = None;
@@ -1097,12 +1128,49 @@ fn worker_loop(
                 publish_snapshot(&hub, &mut last_sent, &controller);
                 let _ = reply.send(outcome);
             }
+            Command::SwitchRole {
+                target,
+                timeline_generation,
+                clear_generation,
+                reply,
+            } => match controller.switch_begin(target, timeline_generation, clear_generation) {
+                SwitchStep::Finished(outcome) => {
+                    publish_snapshot(&hub, &mut last_sent, &controller);
+                    let _ = reply.send(outcome);
+                }
+                SwitchStep::Started => {
+                    // 两阶段：先发布 role_loading=true，再提交选中并读取目标角色。
+                    publish_snapshot(&hub, &mut last_sent, &controller);
+                    let outcome = controller.switch_continue();
+                    publish_snapshot(&hub, &mut last_sent, &controller);
+                    let _ = reply.send(outcome);
+                }
+            },
+            Command::RecheckRoles { reply } => {
+                let outcome = controller.request_recheck_roles();
+                publish_snapshot(&hub, &mut last_sent, &controller);
+                let _ = reply.send(outcome);
+            }
+            Command::SaveRole { draft, reply } => {
+                let outcome = controller.request_save_role(draft);
+                publish_snapshot(&hub, &mut last_sent, &controller);
+                let _ = reply.send(outcome);
+            }
             Command::Clear {
                 action,
+                scope_kind,
+                role_id,
+                timeline_generation,
                 clear_generation,
                 reply,
             } => {
-                match controller.clear_begin(action, clear_generation) {
+                match controller.begin_clear(
+                    action,
+                    scope_kind,
+                    role_id,
+                    timeline_generation,
+                    clear_generation,
+                ) {
                     ClearStep::Finished(outcome) => {
                         publish_snapshot(&hub, &mut last_sent, &controller);
                         let _ = reply.send(outcome);
@@ -1110,33 +1178,11 @@ fn worker_loop(
                     ClearStep::Started => {
                         // 阻塞工作前先发布 Clearing，让页面立即遮蔽旧内容。
                         publish_snapshot(&hub, &mut last_sent, &controller);
-                        last_stream_emit = None;
-                        flush_pending = None;
                         let outcome = controller.clear_continue();
                         publish_snapshot(&hub, &mut last_sent, &controller);
                         let _ = reply.send(outcome);
                     }
                 }
-            }
-            Command::SaveSettings {
-                base_url,
-                model,
-                api_key,
-                stream_enabled,
-                reasoning_effort,
-                role_prompt,
-                reply,
-            } => {
-                let outcome = controller.save_settings_with_stream_and_effort_and_role(
-                    &base_url,
-                    &model,
-                    &api_key,
-                    stream_enabled,
-                    reasoning_effort,
-                    role_prompt,
-                );
-                publish_snapshot(&hub, &mut last_sent, &controller);
-                let _ = reply.send(outcome);
             }
             Command::StreamData { request_id, data } => {
                 controller.on_request_stream_data(RequestId::new(request_id), &data);
@@ -1194,18 +1240,11 @@ fn worker_loop(
                     publish_snapshot(&hub, &mut last_sent, &controller);
                 }
             }
-            Command::RequestList { reply } => {
-                let _ = reply.send(RequestListView {
-                    clear_generation: controller.clear_generation(),
-                    list: controller.request_list(),
-                });
+            Command::RequestList { token, reply } => {
+                let _ = reply.send(controller.request_list_view(token));
             }
-            Command::RequestDetail { id, reply } => {
-                let _ = reply.send(RequestDetailView {
-                    clear_generation: controller.clear_generation(),
-                    id,
-                    record: controller.request_detail(id).cloned(),
-                });
+            Command::RequestDetail { id, token, reply } => {
+                let _ = reply.send(controller.request_detail_view(id, token));
             }
         }
     }
@@ -1253,30 +1292,39 @@ fn publish_snapshot(
 }
 
 #[cfg(target_os = "android")]
-/// 只读查询当前角色时间线的最近请求摘要；不触发模型请求、不改变选择。
-pub fn request_list() -> oneshot::Receiver<RequestListView> {
+/// 只读查询当前角色时间线的最近请求摘要；token 不匹配时返回空列表与当前 token。
+pub fn request_list(token: RequestScopeToken) -> oneshot::Receiver<RequestListView> {
     let (reply, rx) = oneshot::channel();
     let runtime = runtime();
-    let _ = runtime.cmd_tx.send(Command::RequestList { reply });
+    let _ = runtime.cmd_tx.send(Command::RequestList { token, reply });
     rx
 }
 
 #[cfg(target_os = "android")]
-/// 只读查询当前角色时间线某条请求的详情；记录不可用时返回 None。
-pub fn request_detail(id: u64) -> oneshot::Receiver<RequestDetailView> {
+/// 只读查询当前角色时间线某条请求的详情；不可用或 token 过期返回 None。
+pub fn request_detail(id: u64, token: RequestScopeToken) -> oneshot::Receiver<RequestDetailView> {
     let (reply, rx) = oneshot::channel();
     let runtime = runtime();
-    let _ = runtime.cmd_tx.send(Command::RequestDetail { id, reply });
+    let _ = runtime
+        .cmd_tx
+        .send(Command::RequestDetail { id, token, reply });
     rx
 }
 
 #[cfg(target_os = "android")]
-pub fn request_send(text: String, clear_generation: u64) -> oneshot::Receiver<SendOutcome> {
+pub fn request_send(
+    text: String,
+    role_id: u64,
+    timeline_generation: u64,
+    clear_generation: u64,
+) -> oneshot::Receiver<SendOutcome> {
     let (reply, rx) = oneshot::channel();
     match RUNTIME.get() {
         Some(runtime) => {
             let _ = runtime.cmd_tx.send(Command::Send {
                 text,
+                role_id,
+                timeline_generation,
                 clear_generation,
                 reply,
             });
@@ -1289,11 +1337,17 @@ pub fn request_send(text: String, clear_generation: u64) -> oneshot::Receiver<Se
 }
 
 #[cfg(target_os = "android")]
-pub fn request_retry(clear_generation: u64) -> oneshot::Receiver<RetryOutcome> {
+pub fn request_retry(
+    role_id: u64,
+    timeline_generation: u64,
+    clear_generation: u64,
+) -> oneshot::Receiver<RetryOutcome> {
     let (reply, rx) = oneshot::channel();
     match RUNTIME.get() {
         Some(runtime) => {
             let _ = runtime.cmd_tx.send(Command::Retry {
+                role_id,
+                timeline_generation,
                 clear_generation,
                 reply,
             });
@@ -1306,8 +1360,62 @@ pub fn request_retry(clear_generation: u64) -> oneshot::Receiver<RetryOutcome> {
 }
 
 #[cfg(target_os = "android")]
+pub fn request_switch_role(
+    target: u64,
+    timeline_generation: u64,
+    clear_generation: u64,
+) -> oneshot::Receiver<SwitchOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::SwitchRole {
+                target,
+                timeline_generation,
+                clear_generation,
+                reply,
+            });
+        }
+        None => {
+            let _ = reply.send(SwitchOutcome::Rejected(SwitchRejection::Busy));
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_recheck_roles() -> oneshot::Receiver<RecheckRolesOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::RecheckRoles { reply });
+        }
+        None => {
+            let _ = reply.send(RecheckRolesOutcome::Unreadable);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_save_role(draft: RoleSaveDraft) -> oneshot::Receiver<RoleSaveOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::SaveRole { draft, reply });
+        }
+        None => {
+            let _ = reply.send(RoleSaveOutcome::Rejected(RoleSaveRejection::Busy));
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
 fn request_clear_action(
     action: ClearAction,
+    scope_kind: ClearScopeKind,
+    role_id: u64,
+    timeline_generation: u64,
     clear_generation: u64,
 ) -> oneshot::Receiver<ClearOutcome> {
     let (reply, rx) = oneshot::channel();
@@ -1315,6 +1423,9 @@ fn request_clear_action(
         Some(runtime) => {
             let _ = runtime.cmd_tx.send(Command::Clear {
                 action,
+                scope_kind,
+                role_id,
+                timeline_generation,
                 clear_generation,
                 reply,
             });
@@ -1323,6 +1434,7 @@ fn request_clear_action(
             let _ = reply.send(ClearOutcome {
                 clear_generation,
                 result: ClearResult::Blocked,
+                scope: None,
             });
         }
     }
@@ -1330,141 +1442,52 @@ fn request_clear_action(
 }
 
 #[cfg(target_os = "android")]
-/// 开始新的清除；`clear_generation` 必须等于当前快照代次。
-pub fn request_clear(clear_generation: u64) -> oneshot::Receiver<ClearOutcome> {
-    request_clear_action(ClearAction::Start, clear_generation)
-}
-
-#[cfg(target_os = "android")]
-/// 继续未完成的清除；仅未完成状态可用。
-pub fn request_retry_clear(clear_generation: u64) -> oneshot::Receiver<ClearOutcome> {
-    request_clear_action(ClearAction::Retry, clear_generation)
-}
-
-#[cfg(target_os = "android")]
-/// 重新检查待核实状态；仅待核实状态可用。
-pub fn request_recheck_clear(clear_generation: u64) -> oneshot::Receiver<ClearOutcome> {
-    request_clear_action(ClearAction::Recheck, clear_generation)
-}
-
-#[cfg(target_os = "android")]
-/// 旧界面保存入口：省略 reasoningEffort 与 rolePrompt。
-pub fn request_save_settings(
-    base_url: String,
-    model: String,
-    api_key: String,
-) -> oneshot::Receiver<SaveSettingsOutcome> {
-    request_save_settings_with_stream_and_effort_and_role(
-        base_url,
-        model,
-        api_key,
-        None,
-        ReasoningEffortUpdate::Omitted,
-        RolePromptUpdate::Omitted,
+/// 开始新的清除；token 与当前快照一致才能开始。
+pub fn request_clear(
+    scope_kind: ClearScopeKind,
+    role_id: u64,
+    timeline_generation: u64,
+    clear_generation: u64,
+) -> oneshot::Receiver<ClearOutcome> {
+    request_clear_action(
+        ClearAction::Start,
+        scope_kind,
+        role_id,
+        timeline_generation,
+        clear_generation,
     )
 }
 
 #[cfg(target_os = "android")]
-/// 界面显式提交流式开关；`None` 时请求省略 `streamEnabled`。
-pub fn request_save_settings_with_stream(
-    base_url: String,
-    model: String,
-    api_key: String,
-    stream_enabled: Option<bool>,
-) -> oneshot::Receiver<SaveSettingsOutcome> {
-    request_save_settings_with_stream_and_effort_and_role(
-        base_url,
-        model,
-        api_key,
-        stream_enabled,
-        ReasoningEffortUpdate::Omitted,
-        RolePromptUpdate::Omitted,
+/// 继续未完成的清除；仅未完成状态可用，范围由标记冻结。
+pub fn request_retry_clear(
+    role_id: u64,
+    timeline_generation: u64,
+    clear_generation: u64,
+) -> oneshot::Receiver<ClearOutcome> {
+    request_clear_action(
+        ClearAction::Retry,
+        ClearScopeKind::Current,
+        role_id,
+        timeline_generation,
+        clear_generation,
     )
 }
 
 #[cfg(target_os = "android")]
-/// 界面显式提交思考强度更新（值或 Clear）；旧调用保持缺省语义。
-pub fn request_save_settings_with_effort(
-    base_url: String,
-    model: String,
-    api_key: String,
-    reasoning_effort: ReasoningEffortUpdate,
-) -> oneshot::Receiver<SaveSettingsOutcome> {
-    request_save_settings_with_stream_and_effort_and_role(
-        base_url,
-        model,
-        api_key,
-        None,
-        reasoning_effort,
-        RolePromptUpdate::Omitted,
+/// 重新检查待核实状态；仅待核实状态可用，范围由标记冻结。
+pub fn request_recheck_clear(
+    role_id: u64,
+    timeline_generation: u64,
+    clear_generation: u64,
+) -> oneshot::Receiver<ClearOutcome> {
+    request_clear_action(
+        ClearAction::Recheck,
+        ClearScopeKind::Current,
+        role_id,
+        timeline_generation,
+        clear_generation,
     )
-}
-
-#[cfg(target_os = "android")]
-/// 界面显式提交角色文本（空/全空白由保存校验转为清空）；旧调用保持缺省语义。
-pub fn request_save_settings_with_role(
-    base_url: String,
-    model: String,
-    api_key: String,
-    role_prompt: RolePromptUpdate,
-) -> oneshot::Receiver<SaveSettingsOutcome> {
-    request_save_settings_with_stream_and_effort_and_role(
-        base_url,
-        model,
-        api_key,
-        None,
-        ReasoningEffortUpdate::Omitted,
-        role_prompt,
-    )
-}
-
-#[cfg(target_os = "android")]
-/// 组合保存：流式开关与思考强度一次提交，保留旧角色。
-pub fn request_save_settings_with_stream_and_effort(
-    base_url: String,
-    model: String,
-    api_key: String,
-    stream_enabled: Option<bool>,
-    reasoning_effort: ReasoningEffortUpdate,
-) -> oneshot::Receiver<SaveSettingsOutcome> {
-    request_save_settings_with_stream_and_effort_and_role(
-        base_url,
-        model,
-        api_key,
-        stream_enabled,
-        reasoning_effort,
-        RolePromptUpdate::Omitted,
-    )
-}
-
-#[cfg(target_os = "android")]
-/// 组合保存：流式开关、思考强度与角色一次提交，供设置页使用。
-pub fn request_save_settings_with_stream_and_effort_and_role(
-    base_url: String,
-    model: String,
-    api_key: String,
-    stream_enabled: Option<bool>,
-    reasoning_effort: ReasoningEffortUpdate,
-    role_prompt: RolePromptUpdate,
-) -> oneshot::Receiver<SaveSettingsOutcome> {
-    let (reply, rx) = oneshot::channel();
-    match RUNTIME.get() {
-        Some(runtime) => {
-            let _ = runtime.cmd_tx.send(Command::SaveSettings {
-                base_url,
-                model,
-                api_key,
-                stream_enabled,
-                reasoning_effort,
-                role_prompt,
-                reply,
-            });
-        }
-        None => {
-            let _ = reply.send(SaveSettingsOutcome::Storage);
-        }
-    }
-    rx
 }
 
 /// Kotlin 流式数据回调只快速入队；工作线程按顺序合并刷新。

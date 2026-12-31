@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -27,13 +28,14 @@ import javax.net.ssl.SSLException
 
 class ChatTransportTest {
     private var transport: ChatTransport? = null
-    private val settings = ChatSettings(
+    private val settings = ChatServiceSnapshot(
+        id = TEST_SERVICE_ID,
         baseUrl = "https://api.example.com/v1",
-        model = "model-a",
-        apiKey = "sk-test-secret-123",
         source = "https://api.example.com",
+        apiKey = "sk-test-secret-123",
+        credentialVersion = TEST_CREDENTIAL_VERSION,
     )
-    private val endpoint = "https://api.example.com/v1/chat/completions"
+    private val endpoint = TEST_ENDPOINT
 
     @After
     fun tearDown() {
@@ -41,7 +43,7 @@ class ChatTransportTest {
     }
 
     private fun newTransport(
-        snapshot: () -> ChatSettings? = { settings },
+        snapshot: (Long) -> ChatServiceSnapshot? = { _ -> settings },
         opener: (URL) -> HttpsURLConnection = { error("connection must not be opened") },
         connectTimeoutMs: Int = CHAT_CONNECT_TIMEOUT_MS,
         totalTimeoutMs: Long = CHAT_TOTAL_TIMEOUT_MS,
@@ -53,6 +55,7 @@ class ChatTransportTest {
         maxSseEvents: Int = CHAT_MAX_SSE_EVENTS,
         maxSseBytes: Int = CHAT_MAX_SSE_BYTES,
         beforeWriteAuthorization: (Long) -> Unit = {},
+        afterWriteAuthorization: (Long) -> Unit = {},
     ): ChatTransport = ChatTransport(
         settingsSnapshot = snapshot,
         connectionOpener = opener,
@@ -66,6 +69,7 @@ class ChatTransportTest {
         maxSseEvents = maxSseEvents,
         maxSseBytes = maxSseBytes,
         beforeWriteAuthorization = beforeWriteAuthorization,
+        afterWriteAuthorization = afterWriteAuthorization,
     ).also { transport = it }
 
     private fun okBody(json: String): String {
@@ -890,11 +894,12 @@ class ChatTransportTest {
 
     @Test
     fun streamTrueWithTargetEffortCombinationForwardsBodiesUnchanged() {
-        val targetSettings = ChatSettings(
+        val targetSettings = ChatServiceSnapshot(
+            id = TEST_SERVICE_ID,
             baseUrl = "https://api.deepseek.com",
-            model = "deepseek-flash",
-            apiKey = "sk-test-secret-123",
             source = "https://api.deepseek.com",
+            apiKey = "sk-test-secret-123",
+            credentialVersion = TEST_CREDENTIAL_VERSION,
         )
         val targetEndpoint = "https://api.deepseek.com/chat/completions"
         val baseBody = "{\"model\":\"deepseek-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true"
@@ -929,11 +934,12 @@ class ChatTransportTest {
 
     @Test
     fun rejectedStreamingEffortRequestsAreNotRetriedOrStrippedAndManualRetryUsesCurrentBody() {
-        val targetSettings = ChatSettings(
+        val targetSettings = ChatServiceSnapshot(
+            id = TEST_SERVICE_ID,
             baseUrl = "https://api.deepseek.com",
-            model = "deepseek-flash",
-            apiKey = "sk-test-secret-123",
             source = "https://api.deepseek.com",
+            apiKey = "sk-test-secret-123",
+            credentialVersion = TEST_CREDENTIAL_VERSION,
         )
         val targetEndpoint = "https://api.deepseek.com/chat/completions"
         val baseBody = "{\"model\":\"deepseek-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true"
@@ -999,11 +1005,12 @@ class ChatTransportTest {
 
     @Test
     fun streamTrueWithEffortAndRoleBodyIsForwardedUnchanged() {
-        val targetSettings = ChatSettings(
+        val targetSettings = ChatServiceSnapshot(
+            id = TEST_SERVICE_ID,
             baseUrl = "https://api.deepseek.com",
-            model = "deepseek-flash",
-            apiKey = "sk-test-secret-123",
             source = "https://api.deepseek.com",
+            apiKey = "sk-test-secret-123",
+            credentialVersion = TEST_CREDENTIAL_VERSION,
         )
         val targetEndpoint = "https://api.deepseek.com/chat/completions"
         val body = "{\"model\":\"deepseek-flash\"," +
@@ -1730,7 +1737,945 @@ class ChatTransportTest {
         assertEquals(listOf("written", "response"), newRecorder.stageAll().map { it.stage })
         assertTrue(oldConnection.outputBytes.isEmpty())
     }
+
+    @Test
+    fun roleScopedRevokeDoesNotInterruptOtherRoleInFlight() {
+        val responseGate = CountDownLatch(1)
+        val inputEntered = CountDownLatch(1)
+        val activeConnection = FakeConnection(
+            URL(endpoint),
+            body = "data: [DONE]\n\n".toByteArray(),
+            contentType = "text/event-stream",
+            responseGate = responseGate,
+            inputEntered = inputEntered,
+        )
+        val opens = AtomicInteger()
+        val t = newTransport(
+            opener = { url ->
+                if (opens.incrementAndGet() == 1) activeConnection else FakeConnection(url)
+            },
+            streamTotalTimeoutMs = 5_000,
+        )
+        val activeRecorder = Recorder()
+        t.sendLocked(
+            301,
+            roleId = 10,
+            clearGeneration = 4,
+            requestBody = "{\"stream\":true}",
+            onStage = activeRecorder::onStage,
+            onStreamData = activeRecorder::onStreamData,
+            callback = activeRecorder::callback,
+        )
+        assertTrue(inputEntered.await(5, TimeUnit.SECONDS))
+        assertEquals(listOf("written", "response"), activeRecorder.stageAll().map { it.stage })
+
+        val started = System.nanoTime()
+        assertTrue(t.revokeWrites(4, setOf(20L), 1_000))
+        val revokeElapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("revoke for another role waited: $revokeElapsedMs ms", revokeElapsedMs < 500)
+        assertEquals(0, activeRecorder.count())
+
+        responseGate.countDown()
+        val activeResult = activeRecorder.awaitOne(3_000)
+        assertEquals(301L, activeResult.id)
+        assertOkWithoutBody(activeResult.json)
+        assertEquals(listOf("[DONE]"), activeRecorder.dataAll().map { it.data })
+
+        val sameRole = Recorder()
+        t.sendLocked(302, roleId = 10, clearGeneration = 4, callback = sameRole::callback)
+        assertEquals("{\"choices\":[]}", okBody(sameRole.awaitOne().json))
+
+        val oldOther = Recorder()
+        t.sendLocked(
+            303,
+            roleId = 20,
+            clearGeneration = 4,
+            onStage = oldOther::onStage,
+            onStreamData = oldOther::onStreamData,
+            callback = oldOther::callback,
+        )
+        val rejected = oldOther.awaitOne()
+        assertEquals(303L, rejected.id)
+        assertError(rejected.json, "interrupted")
+        assertEquals(listOf("pre_write"), oldOther.stageAll().map { it.stage })
+
+        val newerOther = Recorder()
+        t.sendLocked(304, roleId = 20, clearGeneration = 5, callback = newerOther::callback)
+        assertEquals("{\"choices\":[]}", okBody(newerOther.awaitOne().json))
+        assertEquals(3, opens.get())
+    }
+
+    @Test
+    fun revokeOnlyInterruptsListedRoleAtPreWritePermission() {
+        val permissionEntered = CountDownLatch(1)
+        val permissionGate = CountDownLatch(1)
+        val oldCloseEntered = CountDownLatch(1)
+        val oldConnection = FakeConnection(URL(endpoint), closeEntered = oldCloseEntered)
+        val t = newTransport(
+            opener = { oldConnection },
+            beforeWriteAuthorization = { id ->
+                if (id == 311L) {
+                    permissionEntered.countDown()
+                    permissionGate.await()
+                }
+            },
+        )
+        val oldRecorder = Recorder()
+        t.sendLocked(
+            311,
+            roleId = 10,
+            clearGeneration = 1,
+            requestBody = "{\"model\":\"old-secret\"}",
+            onStage = oldRecorder::onStage,
+            onStreamData = oldRecorder::onStreamData,
+            callback = oldRecorder::callback,
+        )
+        assertTrue(permissionEntered.await(5, TimeUnit.SECONDS))
+
+        assertTrue(t.revokeWrites(1, setOf(20L), 1_000))
+        assertEquals(0, oldRecorder.count())
+        assertTrue(oldRecorder.stageAll().isEmpty())
+        assertTrue(oldConnection.outputBytes.isEmpty())
+
+        assertTrue(t.revokeWrites(1, setOf(10L), 1_000))
+        val oldResult = oldRecorder.awaitOne(3_000)
+        assertEquals(311L, oldResult.id)
+        assertError(oldResult.json, "interrupted")
+        assertFalse(oldResult.json.contains("old-secret"))
+        assertEquals(listOf("pre_write"), oldRecorder.stageAll().map { it.stage })
+        assertTrue(oldConnection.outputBytes.isEmpty())
+
+        permissionGate.countDown()
+        assertTrue(oldCloseEntered.await(5, TimeUnit.SECONDS))
+        Thread.sleep(50)
+        assertTrue(oldConnection.outputBytes.isEmpty())
+        assertEquals(listOf("pre_write"), oldRecorder.stageAll().map { it.stage })
+        assertEquals(1, oldRecorder.count())
+        assertEquals(1, oldConnection.outputClosed.get())
+    }
+
+    @Test
+    fun revokeTimeoutForRoleRetriesIdempotentlyWithoutTouchingOtherRoles() {
+        val writeGate = CountDownLatch(1)
+        val writeEntered = CountDownLatch(1)
+        val closeEntered = CountDownLatch(1)
+        val blocked = FakeConnection(
+            URL(endpoint),
+            body = "{\"ok\":true}".toByteArray(),
+            writeGate = writeGate,
+            writeEntered = writeEntered,
+            closeEntered = closeEntered,
+        )
+        val opens = AtomicInteger()
+        val t = newTransport(
+            opener = { url ->
+                if (opens.incrementAndGet() == 1) blocked else FakeConnection(url)
+            },
+            totalTimeoutMs = 5_000,
+        )
+        val recorder = Recorder()
+        t.sendLocked(
+            321,
+            roleId = 10,
+            clearGeneration = 1,
+            requestBody = "{\"model\":\"old-write\"}",
+            onStage = recorder::onStage,
+            onStreamData = recorder::onStreamData,
+            callback = recorder::callback,
+        )
+        assertTrue(writeEntered.await(5, TimeUnit.SECONDS))
+
+        val started = System.nanoTime()
+        assertFalse(t.revokeWrites(1, setOf(10L), 200))
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("revoke returned too early: $elapsedMs ms", elapsedMs >= 100)
+
+        val otherStarted = System.nanoTime()
+        assertTrue(t.revokeWrites(1, setOf(20L), 1_000))
+        val otherElapsedMs = (System.nanoTime() - otherStarted) / 1_000_000
+        assertTrue("revoke for another role waited: $otherElapsedMs ms", otherElapsedMs < 500)
+        assertEquals(0, recorder.count())
+        assertFalse(t.revokeWrites(1, setOf(10L), 0))
+
+        writeGate.countDown()
+        assertTrue(closeEntered.await(5, TimeUnit.SECONDS))
+        val result = recorder.awaitOne(3_000)
+        assertEquals(321L, result.id)
+        assertError(result.json, "interrupted")
+        assertFalse(result.json.contains("old-write"))
+        assertEquals(listOf("written"), recorder.stageAll().map { it.stage })
+        assertEquals("{\"model\":\"old-write\"}", blocked.outputBytes.toString(Charsets.UTF_8))
+        assertTrue(t.revokeWrites(1, setOf(10L), 1_000))
+        assertTrue(t.revokeWrites(1, setOf(10L), 1_000))
+        assertEquals(1, recorder.count())
+
+        val revokedOther = Recorder()
+        t.sendLocked(
+            322,
+            roleId = 20,
+            clearGeneration = 1,
+            onStage = revokedOther::onStage,
+            onStreamData = revokedOther::onStreamData,
+            callback = revokedOther::callback,
+        )
+        val rejected = revokedOther.awaitOne()
+        assertEquals(322L, rejected.id)
+        assertError(rejected.json, "interrupted")
+        assertEquals(listOf("pre_write"), revokedOther.stageAll().map { it.stage })
+
+        val freshSameRole = Recorder()
+        t.sendLocked(323, roleId = 10, clearGeneration = 2, callback = freshSameRole::callback)
+        assertEquals("{\"choices\":[]}", okBody(freshSameRole.awaitOne().json))
+        val freshOther = Recorder()
+        t.sendLocked(324, roleId = 20, clearGeneration = 2, callback = freshOther::callback)
+        assertEquals("{\"choices\":[]}", okBody(freshOther.awaitOne().json))
+        assertEquals(3, opens.get())
+    }
+
+    @Test
+    fun revokedGenerationIsScopedToListedRolesAndGeneration() {
+        val opens = AtomicInteger()
+        val t = newTransport(opener = { url ->
+            opens.incrementAndGet()
+            FakeConnection(url)
+        })
+        assertTrue(t.revokeWrites(3, setOf(10L, 30L), 100))
+
+        for ((id, role, generation) in listOf(
+            Triple(401L, 10L, 3L),
+            Triple(402L, 30L, 3L),
+            Triple(403L, 10L, 2L),
+        )) {
+            val recorder = Recorder()
+            t.sendLocked(
+                id,
+                roleId = role,
+                clearGeneration = generation,
+                onStage = recorder::onStage,
+                onStreamData = recorder::onStreamData,
+                callback = recorder::callback,
+            )
+            val result = recorder.awaitOne()
+            assertEquals(id, result.id)
+            assertError(result.json, "interrupted")
+            assertEquals(listOf("pre_write"), recorder.stageAll().map { it.stage })
+        }
+        assertEquals(0, opens.get())
+
+        for ((id, role, generation) in listOf(
+            Triple(404L, 20L, 3L),
+            Triple(405L, 10L, 4L),
+            Triple(406L, 30L, 4L),
+            Triple(407L, 20L, 1L),
+        )) {
+            val recorder = Recorder()
+            t.sendLocked(id, roleId = role, clearGeneration = generation, callback = recorder::callback)
+            assertEquals("{\"choices\":[]}", okBody(recorder.awaitOne().json))
+        }
+        assertEquals(4, opens.get())
+    }
+
+    @Test
+    fun serviceReferenceMismatchFailsPreWriteWithConfig() {
+        val locked = ChatServiceSnapshot(
+            id = 7,
+            baseUrl = TEST_BASE_URL,
+            source = TEST_SOURCE,
+            apiKey = TEST_API_KEY,
+            credentialVersion = 3,
+        )
+        val cases: List<Pair<String, ChatServiceSnapshot?>> = listOf(
+            "missing service" to null,
+            "credential version" to locked.copy(credentialVersion = 4),
+            "address" to locked.copy(baseUrl = "https://api.example.com/v2"),
+            "source" to locked.copy(source = "https://other.example.com"),
+            "invalid base url" to locked.copy(
+                baseUrl = "http://api.example.com/v1",
+                source = "http://api.example.com",
+            ),
+            "service id" to locked.copy(id = 8),
+            "blank key" to locked.copy(apiKey = ""),
+        )
+        for ((name, snapshot) in cases) {
+            var opened = 0
+            val t = newTransport(
+                snapshot = { serviceId ->
+                    if (serviceId != 7L) error("unexpected service lookup: $serviceId")
+                    snapshot
+                },
+                opener = {
+                    opened++
+                    error("must not open")
+                },
+            )
+            try {
+                val recorder = Recorder()
+                t.sendLocked(
+                    411,
+                    roleId = 10,
+                    serviceId = 7,
+                    credentialVersion = 3,
+                    requestBody = "{\"model\":\"SECRET-CONFIG-BODY\"}",
+                    onStage = recorder::onStage,
+                    onStreamData = recorder::onStreamData,
+                    callback = recorder::callback,
+                )
+                val result = recorder.awaitOne()
+                assertEquals(name, 411L, result.id)
+                assertError(result.json, "config")
+                assertFalse(name, result.json.contains("SECRET-CONFIG-BODY"))
+                assertFalse(name, result.json.contains(TEST_API_KEY))
+                assertEquals(name, listOf("pre_write"), recorder.stageAll().map { it.stage })
+                assertEquals(name, 0, opened)
+            } finally {
+                t.close()
+            }
+        }
+    }
+
+    @Test
+    fun writeValidationUsesLockedServiceSnapshotWithoutSelectionReRead() {
+        val requested = CopyOnWriteArrayList<Long>()
+        val urls = CopyOnWriteArrayList<String>()
+        val connections = CopyOnWriteArrayList<FakeConnection>()
+        var locked = ChatServiceSnapshot(
+            id = 7,
+            baseUrl = "https://api.other.com/v1",
+            source = "https://api.other.com",
+            apiKey = "sk-seven",
+            credentialVersion = 3,
+        )
+        val lockedEndpoint = "https://api.other.com/v1/chat/completions"
+        val t = newTransport(
+            snapshot = { serviceId ->
+                requested += serviceId
+                if (serviceId != 7L) error("unexpected service lookup: $serviceId")
+                locked
+            },
+            opener = { url ->
+                urls += url.toString()
+                FakeConnection(url, body = "{\"ok\":true}".toByteArray()).also { connections += it }
+            },
+        )
+        val first = Recorder()
+        t.sendLocked(
+            421,
+            roleId = 10,
+            serviceId = 7,
+            credentialVersion = 3,
+            endpointUrl = lockedEndpoint,
+            callback = first::callback,
+        )
+        assertEquals("{\"ok\":true}", okBody(first.awaitOne().json))
+        assertEquals(listOf(7L), requested.toList())
+        assertEquals(listOf(lockedEndpoint), urls.toList())
+        assertEquals("Bearer sk-seven", connections[0].header("Authorization"))
+
+        // 其他角色与选中服务不参与写前校验；凭据版本变化后旧锁定值拒发。
+        locked = locked.copy(credentialVersion = 4)
+        val stale = Recorder()
+        t.sendLocked(
+            422,
+            roleId = 11,
+            serviceId = 7,
+            credentialVersion = 3,
+            endpointUrl = lockedEndpoint,
+            onStage = stale::onStage,
+            onStreamData = stale::onStreamData,
+            callback = stale::callback,
+        )
+        assertError(stale.awaitOne().json, "config")
+        assertEquals(listOf("pre_write"), stale.stageAll().map { it.stage })
+        assertEquals(1, urls.size)
+
+        val fresh = Recorder()
+        t.sendLocked(
+            423,
+            roleId = 11,
+            serviceId = 7,
+            credentialVersion = 4,
+            endpointUrl = lockedEndpoint,
+            callback = fresh::callback,
+        )
+        assertEquals("{\"ok\":true}", okBody(fresh.awaitOne().json))
+        assertEquals(2, urls.size)
+
+        // 同源但地址变化后，旧锁定端点仍拒发。
+        locked = locked.copy(baseUrl = "https://api.other.com/v2")
+        val moved = Recorder()
+        t.sendLocked(
+            424,
+            roleId = 11,
+            serviceId = 7,
+            credentialVersion = 4,
+            endpointUrl = lockedEndpoint,
+            onStage = moved::onStage,
+            onStreamData = moved::onStreamData,
+            callback = moved::callback,
+        )
+        assertError(moved.awaitOne().json, "config")
+        assertEquals(listOf("pre_write"), moved.stageAll().map { it.stage })
+        assertEquals(2, urls.size)
+        assertTrue(requested.all { it == 7L })
+        assertEquals(4, requested.size)
+    }
+
+    @Test
+    fun crossRoleTimedOutAttemptCannotReleaseOrRevokeNewRoleSlot() {
+        val outputGate = CountDownLatch(1)
+        val outputEntered = CountDownLatch(1)
+        val oldCloseEntered = CountDownLatch(1)
+        val oldConnection = FakeConnection(
+            URL(endpoint),
+            outputStreamGate = outputGate,
+            outputStreamEntered = outputEntered,
+            closeEntered = oldCloseEntered,
+        )
+        val responseGate = CountDownLatch(1)
+        val inputEntered = CountDownLatch(1)
+        val newConnection = FakeConnection(
+            URL(endpoint),
+            body = "data: [DONE]\n\n".toByteArray(),
+            contentType = "text/event-stream",
+            responseGate = responseGate,
+            inputEntered = inputEntered,
+        )
+        val opens = AtomicInteger()
+        val t = newTransport(
+            opener = { url ->
+                when (opens.incrementAndGet()) {
+                    1 -> oldConnection
+                    2 -> newConnection
+                    else -> FakeConnection(url)
+                }
+            },
+            totalTimeoutMs = 300,
+            streamTotalTimeoutMs = 5_000,
+        )
+        val oldRecorder = Recorder()
+        t.sendLocked(
+            601,
+            roleId = 10,
+            clearGeneration = 1,
+            requestBody = "{\"model\":\"old-secret\"}",
+            onStage = oldRecorder::onStage,
+            onStreamData = oldRecorder::onStreamData,
+            callback = oldRecorder::callback,
+        )
+        assertTrue(outputEntered.await(5, TimeUnit.SECONDS))
+        val oldTimeout = oldRecorder.awaitOne(3_000)
+        assertEquals(601L, oldTimeout.id)
+        assertError(oldTimeout.json, "timeout")
+
+        val newRecorder = Recorder()
+        t.sendLocked(
+            602,
+            roleId = 20,
+            clearGeneration = 1,
+            requestBody = "{\"stream\":true}",
+            onStage = newRecorder::onStage,
+            onStreamData = newRecorder::onStreamData,
+            callback = newRecorder::callback,
+        )
+        assertTrue(inputEntered.await(5, TimeUnit.SECONDS))
+        assertEquals(listOf("written", "response"), newRecorder.stageAll().map { it.stage })
+
+        assertTrue(t.revokeWrites(1, setOf(10L), 1_000))
+        assertEquals(0, newRecorder.count())
+
+        val busyRecorder = Recorder()
+        t.sendLocked(
+            603,
+            roleId = 10,
+            clearGeneration = 2,
+            onStage = busyRecorder::onStage,
+            onStreamData = busyRecorder::onStreamData,
+            callback = busyRecorder::callback,
+        )
+        val busy = busyRecorder.awaitOne(3_000)
+        assertEquals(603L, busy.id)
+        assertError(busy.json, "busy")
+        assertEquals(listOf("pre_write"), busyRecorder.stageAll().map { it.stage })
+        assertEquals(2, opens.get())
+
+        outputGate.countDown()
+        assertTrue(oldCloseEntered.await(5, TimeUnit.SECONDS))
+        Thread.sleep(50)
+        assertTrue(oldConnection.outputBytes.isEmpty())
+        assertEquals(1, oldConnection.outputClosed.get())
+        assertEquals(1, oldRecorder.count())
+
+        responseGate.countDown()
+        val newResult = newRecorder.awaitOne(3_000)
+        assertEquals(602L, newResult.id)
+        assertOkWithoutBody(newResult.json)
+        assertEquals(listOf("[DONE]"), newRecorder.dataAll().map { it.data })
+
+        val fresh = Recorder()
+        t.sendLocked(604, roleId = 10, clearGeneration = 2, callback = fresh::callback)
+        assertEquals("{\"choices\":[]}", okBody(fresh.awaitOne().json))
+        assertEquals(3, opens.get())
+        assertEquals(1, oldRecorder.count())
+        assertEquals(listOf("pre_write"), busyRecorder.stageAll().map { it.stage })
+    }
+
+    @Test
+    fun timeoutAfterWriteAuthorizationAbandonsWriteBeforeBytes() {
+        val authorizedEntered = CountDownLatch(1)
+        val authorizedGate = CountDownLatch(1)
+        val oldCloseEntered = CountDownLatch(1)
+        val oldConnection = FakeConnection(URL(endpoint), closeEntered = oldCloseEntered)
+        val opens = AtomicInteger()
+        val t = newTransport(
+            opener = { url ->
+                if (opens.incrementAndGet() == 1) oldConnection else FakeConnection(url)
+            },
+            totalTimeoutMs = 300,
+            afterWriteAuthorization = { id ->
+                if (id == 801L) {
+                    authorizedEntered.countDown()
+                    authorizedGate.await()
+                }
+            },
+        )
+        val oldRecorder = Recorder()
+        t.sendLocked(
+            801,
+            roleId = 10,
+            clearGeneration = 1,
+            requestBody = "{\"model\":\"old-secret\"}",
+            onStage = oldRecorder::onStage,
+            onStreamData = oldRecorder::onStreamData,
+            callback = oldRecorder::callback,
+        )
+        assertTrue(authorizedEntered.await(5, TimeUnit.SECONDS))
+
+        val oldTimeout = oldRecorder.awaitOne(3_000)
+        assertEquals(801L, oldTimeout.id)
+        assertError(oldTimeout.json, "timeout")
+        assertTrue(oldRecorder.stageAll().isEmpty())
+        assertTrue(oldConnection.outputBytes.isEmpty())
+
+        val busyRecorder = Recorder()
+        t.sendLocked(
+            802,
+            roleId = 10,
+            clearGeneration = 2,
+            onStage = busyRecorder::onStage,
+            onStreamData = busyRecorder::onStreamData,
+            callback = busyRecorder::callback,
+        )
+        val busy = busyRecorder.awaitOne(3_000)
+        assertEquals(802L, busy.id)
+        assertError(busy.json, "busy")
+        assertEquals(listOf("pre_write"), busyRecorder.stageAll().map { it.stage })
+        assertEquals(1, opens.get())
+
+        authorizedGate.countDown()
+        assertTrue(oldCloseEntered.await(5, TimeUnit.SECONDS))
+        Thread.sleep(100)
+        assertTrue(oldConnection.outputBytes.isEmpty())
+        assertEquals(1, oldConnection.outputClosed.get())
+        assertEquals(1, oldRecorder.count())
+        assertTrue(oldRecorder.stageAll().isEmpty())
+
+        val fresh = Recorder()
+        t.sendLocked(803, roleId = 10, clearGeneration = 2, callback = fresh::callback)
+        assertEquals("{\"choices\":[]}", okBody(fresh.awaitOne().json))
+        assertEquals(2, opens.get())
+    }
+
+    @Test
+    fun revokeAfterWriteAuthorizationAbandonsWriteBeforeBytes() {
+        val authorizedEntered = CountDownLatch(1)
+        val authorizedGate = CountDownLatch(1)
+        val oldConnection = FakeConnection(URL(endpoint))
+        val opens = AtomicInteger()
+        val t = newTransport(
+            opener = { url ->
+                if (opens.incrementAndGet() == 1) oldConnection else FakeConnection(url)
+            },
+            totalTimeoutMs = 5_000,
+            afterWriteAuthorization = { id ->
+                if (id == 811L) {
+                    authorizedEntered.countDown()
+                    authorizedGate.await()
+                }
+            },
+        )
+        val oldRecorder = Recorder()
+        t.sendLocked(
+            811,
+            roleId = 10,
+            clearGeneration = 1,
+            requestBody = "{\"model\":\"old-secret\"}",
+            onStage = oldRecorder::onStage,
+            onStreamData = oldRecorder::onStreamData,
+            callback = oldRecorder::callback,
+        )
+        assertTrue(authorizedEntered.await(5, TimeUnit.SECONDS))
+
+        val started = System.nanoTime()
+        assertFalse(t.revokeWrites(1, setOf(10L), 200))
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("revoke returned too early: $elapsedMs ms", elapsedMs >= 100)
+
+        val busyRecorder = Recorder()
+        t.sendLocked(
+            812,
+            roleId = 10,
+            clearGeneration = 2,
+            onStage = busyRecorder::onStage,
+            onStreamData = busyRecorder::onStreamData,
+            callback = busyRecorder::callback,
+        )
+        val busy = busyRecorder.awaitOne(3_000)
+        assertEquals(812L, busy.id)
+        assertError(busy.json, "busy")
+        assertEquals(listOf("pre_write"), busyRecorder.stageAll().map { it.stage })
+        assertEquals(1, opens.get())
+
+        authorizedGate.countDown()
+        val oldResult = oldRecorder.awaitOne(3_000)
+        assertEquals(811L, oldResult.id)
+        assertError(oldResult.json, "interrupted")
+        assertFalse(oldResult.json.contains("old-secret"))
+        assertEquals(listOf("pre_write"), oldRecorder.stageAll().map { it.stage })
+        assertTrue(oldConnection.outputBytes.isEmpty())
+        assertEquals(1, oldConnection.outputClosed.get())
+        assertTrue(t.revokeWrites(1, setOf(10L), 1_000))
+        assertEquals(1, oldRecorder.count())
+
+        val fresh = Recorder()
+        t.sendLocked(813, roleId = 10, clearGeneration = 2, callback = fresh::callback)
+        assertEquals("{\"choices\":[]}", okBody(fresh.awaitOne().json))
+        assertEquals(2, opens.get())
+    }
+
+    @Test
+    fun timeoutDuringAuthorizedWriteKeepsSlotUntilWriteEnds() {
+        val writeGate = CountDownLatch(1)
+        val writeEntered = CountDownLatch(1)
+        val closeEntered = CountDownLatch(1)
+        val oldConnection = FakeConnection(
+            URL(endpoint),
+            body = "{\"ok\":true}".toByteArray(),
+            writeGate = writeGate,
+            writeEntered = writeEntered,
+            closeEntered = closeEntered,
+        )
+        val opens = AtomicInteger()
+        val t = newTransport(
+            opener = { url ->
+                if (opens.incrementAndGet() == 1) oldConnection else FakeConnection(url)
+            },
+            totalTimeoutMs = 300,
+        )
+        val oldRecorder = Recorder()
+        t.sendLocked(
+            821,
+            roleId = 10,
+            clearGeneration = 1,
+            requestBody = "{\"model\":\"old-write\"}",
+            onStage = oldRecorder::onStage,
+            onStreamData = oldRecorder::onStreamData,
+            callback = oldRecorder::callback,
+        )
+        assertTrue(writeEntered.await(5, TimeUnit.SECONDS))
+
+        val oldTimeout = oldRecorder.awaitOne(3_000)
+        assertEquals(821L, oldTimeout.id)
+        assertError(oldTimeout.json, "timeout")
+        assertTrue(oldRecorder.stageAll().isEmpty())
+
+        // 别的角色撤销不等待也不释放已超时但仍在写的槽。
+        assertTrue(t.revokeWrites(1, setOf(20L), 1_000))
+
+        val busyRecorder = Recorder()
+        t.sendLocked(
+            822,
+            roleId = 10,
+            clearGeneration = 2,
+            onStage = busyRecorder::onStage,
+            onStreamData = busyRecorder::onStreamData,
+            callback = busyRecorder::callback,
+        )
+        val busy = busyRecorder.awaitOne(3_000)
+        assertEquals(822L, busy.id)
+        assertError(busy.json, "busy")
+        assertEquals(listOf("pre_write"), busyRecorder.stageAll().map { it.stage })
+        assertEquals(1, opens.get())
+        assertEquals(1, oldRecorder.count())
+
+        writeGate.countDown()
+        assertTrue(closeEntered.await(5, TimeUnit.SECONDS))
+        Thread.sleep(100)
+        val fresh = Recorder()
+        t.sendLocked(823, roleId = 10, clearGeneration = 2, callback = fresh::callback)
+        assertEquals("{\"choices\":[]}", okBody(fresh.awaitOne().json))
+        assertEquals(2, opens.get())
+        assertEquals("{\"model\":\"old-write\"}", oldConnection.outputBytes.toString(Charsets.UTF_8))
+        assertEquals(1, oldRecorder.count())
+        assertTrue(oldRecorder.stageAll().isEmpty())
+    }
+
+    @Test
+    fun timeoutDuringAuthorizedCloseKeepsSlotUntilCloseEnds() {
+        val closeGate = CountDownLatch(1)
+        val closeEntered = CountDownLatch(1)
+        val oldConnection = FakeConnection(
+            URL(endpoint),
+            body = "{\"ok\":true}".toByteArray(),
+            closeGate = closeGate,
+            closeEntered = closeEntered,
+        )
+        val opens = AtomicInteger()
+        val t = newTransport(
+            opener = { url ->
+                if (opens.incrementAndGet() == 1) oldConnection else FakeConnection(url)
+            },
+            totalTimeoutMs = 300,
+        )
+        val oldRecorder = Recorder()
+        t.sendLocked(
+            831,
+            roleId = 10,
+            clearGeneration = 1,
+            requestBody = "{}",
+            onStage = oldRecorder::onStage,
+            onStreamData = oldRecorder::onStreamData,
+            callback = oldRecorder::callback,
+        )
+        assertTrue(closeEntered.await(5, TimeUnit.SECONDS))
+
+        val oldTimeout = oldRecorder.awaitOne(3_000)
+        assertEquals(831L, oldTimeout.id)
+        assertError(oldTimeout.json, "timeout")
+        assertTrue(oldRecorder.stageAll().isEmpty())
+
+        val busyRecorder = Recorder()
+        t.sendLocked(
+            832,
+            roleId = 10,
+            clearGeneration = 2,
+            onStage = busyRecorder::onStage,
+            onStreamData = busyRecorder::onStreamData,
+            callback = busyRecorder::callback,
+        )
+        val busy = busyRecorder.awaitOne(3_000)
+        assertEquals(832L, busy.id)
+        assertError(busy.json, "busy")
+        assertEquals(1, opens.get())
+
+        closeGate.countDown()
+        Thread.sleep(100)
+        val fresh = Recorder()
+        t.sendLocked(833, roleId = 10, clearGeneration = 2, callback = fresh::callback)
+        assertEquals("{\"choices\":[]}", okBody(fresh.awaitOne().json))
+        assertEquals(2, opens.get())
+        assertEquals("{}", oldConnection.outputBytes.toString(Charsets.UTF_8))
+        assertEquals(1, oldRecorder.count())
+        assertTrue(oldRecorder.stageAll().isEmpty())
+    }
+
+    @Test
+    fun timeoutBeforeWritePermissionReleasesSlotAndBlocksOldWrite() {
+        val permissionEntered = CountDownLatch(1)
+        val permissionGate = CountDownLatch(1)
+        val oldCloseEntered = CountDownLatch(1)
+        val oldConnection = FakeConnection(URL(endpoint), closeEntered = oldCloseEntered)
+        val opens = AtomicInteger()
+        val t = newTransport(
+            opener = { url ->
+                if (opens.incrementAndGet() == 1) oldConnection else FakeConnection(url)
+            },
+            totalTimeoutMs = 300,
+            beforeWriteAuthorization = { id ->
+                if (id == 841L) {
+                    permissionEntered.countDown()
+                    permissionGate.await()
+                }
+            },
+        )
+        val oldRecorder = Recorder()
+        t.sendLocked(
+            841,
+            roleId = 10,
+            clearGeneration = 1,
+            requestBody = "{\"model\":\"old-secret\"}",
+            onStage = oldRecorder::onStage,
+            onStreamData = oldRecorder::onStreamData,
+            callback = oldRecorder::callback,
+        )
+        assertTrue(permissionEntered.await(5, TimeUnit.SECONDS))
+
+        val oldTimeout = oldRecorder.awaitOne(3_000)
+        assertEquals(841L, oldTimeout.id)
+        assertError(oldTimeout.json, "timeout")
+        assertTrue(oldRecorder.stageAll().isEmpty())
+
+        // 未获写许可的旧线程不占槽，新请求可直接开始。
+        val fresh = Recorder()
+        t.sendLocked(842, roleId = 10, clearGeneration = 2, callback = fresh::callback)
+        assertEquals("{\"choices\":[]}", okBody(fresh.awaitOne().json))
+        assertEquals(2, opens.get())
+
+        permissionGate.countDown()
+        assertTrue(oldCloseEntered.await(5, TimeUnit.SECONDS))
+        Thread.sleep(50)
+        assertTrue(oldConnection.outputBytes.isEmpty())
+        assertEquals(1, oldConnection.outputClosed.get())
+        assertEquals(1, oldRecorder.count())
+        assertTrue(oldRecorder.stageAll().isEmpty())
+    }
+
+    @Test
+    fun roleIdsCsvParsesDecimalSetsAndRejectsInvalidInput() {
+        assertNull(parseRoleIdsCsv(null))
+        assertEquals(setOf(0L), parseRoleIdsCsv("0"))
+        assertEquals(setOf(1L, 2L, 10L), parseRoleIdsCsv("1,2,10"))
+        assertEquals(setOf(3L), parseRoleIdsCsv("3,3"))
+        assertEquals(setOf(0L, Long.MAX_VALUE), parseRoleIdsCsv("0,${Long.MAX_VALUE}"))
+        val invalid = listOf(
+            "", ",", "1,", ",1", "1,,2", " 1", "1 ", "1, 2", "x", "1,a",
+            "-1", "+1", "1.0", "9223372036854775808", "18446744073709551615",
+        )
+        for (csv in invalid) {
+            assertNull("expected invalid CSV: $csv", parseRoleIdsCsv(csv))
+        }
+    }
 }
+
+// 既有 52 项测试以默认角色/服务/凭据版本调用新签名，保持原断言不变。
+private const val TEST_ROLE_ID = 0L
+private const val TEST_SERVICE_ID = 1L
+private const val TEST_CREDENTIAL_VERSION = 1L
+private const val TEST_ENDPOINT = "https://api.example.com/v1/chat/completions"
+private const val TEST_BASE_URL = "https://api.example.com/v1"
+private const val TEST_SOURCE = "https://api.example.com"
+private const val TEST_API_KEY = "sk-test-secret-123"
+
+private fun ChatTransport.sendLocked(
+    requestId: Long,
+    roleId: Long,
+    clearGeneration: Long = CHAT_DEFAULT_CLEAR_GENERATION,
+    serviceId: Long = TEST_SERVICE_ID,
+    credentialVersion: Long = TEST_CREDENTIAL_VERSION,
+    endpointUrl: String = TEST_ENDPOINT,
+    requestBody: String = "{}",
+    onStage: (Long, String) -> Unit = { _, _ -> },
+    onStreamData: (Long, String) -> Unit = { _, _ -> },
+    callback: (Long, String) -> Unit,
+) {
+    send(
+        requestId,
+        requestId,
+        clearGeneration,
+        roleId,
+        serviceId,
+        credentialVersion,
+        endpointUrl,
+        requestBody,
+        onStage,
+        onStreamData,
+        callback,
+    )
+}
+
+private fun ChatTransport.send(
+    attemptId: Long,
+    endpointUrl: String,
+    requestBody: String,
+    callback: (Long, String) -> Unit,
+) {
+    send(
+        attemptId,
+        attemptId,
+        CHAT_DEFAULT_CLEAR_GENERATION,
+        TEST_ROLE_ID,
+        TEST_SERVICE_ID,
+        TEST_CREDENTIAL_VERSION,
+        endpointUrl,
+        requestBody,
+        { _, _ -> },
+        { _, _ -> },
+        callback,
+    )
+}
+
+private fun ChatTransport.send(
+    attemptId: Long,
+    endpointUrl: String,
+    requestBody: String,
+    onStreamData: (Long, String) -> Unit,
+    callback: (Long, String) -> Unit,
+) {
+    send(
+        attemptId,
+        attemptId,
+        CHAT_DEFAULT_CLEAR_GENERATION,
+        TEST_ROLE_ID,
+        TEST_SERVICE_ID,
+        TEST_CREDENTIAL_VERSION,
+        endpointUrl,
+        requestBody,
+        { _, _ -> },
+        onStreamData,
+        callback,
+    )
+}
+
+private fun ChatTransport.send(
+    requestId: Long,
+    attemptId: Long,
+    endpointUrl: String,
+    requestBody: String,
+    onStage: (Long, String) -> Unit,
+    onStreamData: (Long, String) -> Unit,
+    callback: (Long, String) -> Unit,
+) {
+    send(
+        requestId,
+        attemptId,
+        CHAT_DEFAULT_CLEAR_GENERATION,
+        TEST_ROLE_ID,
+        TEST_SERVICE_ID,
+        TEST_CREDENTIAL_VERSION,
+        endpointUrl,
+        requestBody,
+        onStage,
+        onStreamData,
+        callback,
+    )
+}
+
+private fun ChatTransport.send(
+    requestId: Long,
+    attemptId: Long,
+    clearGeneration: Long,
+    endpointUrl: String,
+    requestBody: String,
+    onStage: (Long, String) -> Unit,
+    onStreamData: (Long, String) -> Unit,
+    callback: (Long, String) -> Unit,
+) {
+    send(
+        requestId,
+        attemptId,
+        clearGeneration,
+        TEST_ROLE_ID,
+        TEST_SERVICE_ID,
+        TEST_CREDENTIAL_VERSION,
+        endpointUrl,
+        requestBody,
+        onStage,
+        onStreamData,
+        callback,
+    )
+}
+
+private fun ChatTransport.revokeWrites(upToGeneration: Long, timeoutMs: Long): Boolean =
+    revokeWrites(upToGeneration, setOf(TEST_ROLE_ID), timeoutMs)
 
 private data class Callback(val id: Long, val json: String, val thread: String)
 

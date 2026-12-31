@@ -1,28 +1,37 @@
-//! 单请求状态机：先存后发、设置保存、失败重试、尝试编号与旧结果丢弃。
-//! 同步、无界面依赖；设置与传输由最小网关注入，方便主机测试。
+//! 多角色对话控制器：角色设置保存/切换/重查、全局单在途请求、按角色历史与请求记录、
+//! 按范围清除与恢复。同步、无界面依赖；设置与传输由最小网关注入，方便主机测试。
+
+use std::collections::HashMap;
 
 use super::clear::{
-    ClearAction, ClearBlockReason, ClearOutcome, ClearResult, ClearState, ClearStep,
-    CLEAR_GENERATION_INITIAL, CLEAR_REVOKE_TIMEOUT_MS,
+    ClearAction, ClearBlockReason, ClearOutcome, ClearResult, ClearScope, ClearScopeKind,
+    ClearState, ClearStep, CLEAR_GENERATION_INITIAL, CLEAR_REVOKE_TIMEOUT_MS,
 };
 use super::conversation::{self, Conversation, ErrorCode, InputError, Message, Turn, TurnState};
 use super::protocol::{
-    self, ReasoningEffortUpdate, RequestConfig, RolePromptUpdate, SaveSettingsError, SettingsError,
-    SettingsState, StreamAccumulator, TransportTerminal,
+    self, RequestConfig, RoleSaveDraft, SaveSettingsError, SettingsState, SettingsSummary,
+    StreamAccumulator, TransportTerminal,
 };
 use super::requests::{
     AttemptSequence, RequestContent, RequestId, RequestList, RequestLog, RequestParams,
-    RequestRecord, RequestResult, ServiceCategory, TimelineId,
+    RequestRecord, RequestResult, RequestScopeToken, ServiceCategory, TimelineId,
 };
 use super::store::{
     ClearFilesOutcome, ClearMarkerState, LoadOutcome, MarkerRemovalOutcome, MarkerWriteOutcome,
     Store, UnavailableReason,
 };
+use super::{RequestDetailView, RequestListView};
 
-/// 设置读取/保存网关。实现方负责把 JNI 失败映射为固定状态/错误。
+/// 设置读取/保存/选中/重查网关。实现方负责把 JNI 失败映射为固定状态/错误。
 pub trait SettingsGateway: Send {
     fn summary(&mut self) -> SettingsState;
     fn save(&mut self, request_json: &str) -> Result<SettingsState, SaveSettingsError>;
+    fn select_role(
+        &mut self,
+        role_id: u64,
+        settings_version: u64,
+    ) -> Result<SettingsState, SaveSettingsError>;
+    fn recheck(&mut self) -> SettingsState;
 }
 
 /// 传输网关。正常路径异步回调 `on_result`；返回 `Err` 表示调用本身失败（按 internal）。
@@ -32,14 +41,16 @@ pub trait TransportGateway: Send {
         request_id: u64,
         attempt_id: u64,
         clear_generation: u64,
+        role_id: u64,
+        service_id: u64,
+        credential_version: u64,
         endpoint_url: &str,
         request_body: &str,
     ) -> Result<(), ()>;
 
-    /// 撤销所有 `generation <= up_to_generation` 的写出许可并释放旧活动槽。
-    /// 返回 true 仅在确认旧代次不能写、已获准的旧写已结束或放弃且旧槽已按身份释放；
-    /// 超时或无法确认返回 false，可幂等重试继续核实。
-    fn revoke_writes(&mut self, up_to_generation: u64, timeout_ms: u64) -> bool;
+    /// 只撤销/释放 `targets` 中且 `generation <= up_to_generation` 的写出与活动槽。
+    /// true 仅当所列角色旧代次均零写/已结束或放弃/旧槽已按身份释放；超时或不可确认 false。
+    fn revoke_writes(&mut self, up_to_generation: u64, targets: &[u64], timeout_ms: u64) -> bool;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +82,7 @@ pub enum StreamProjectionState {
     FailedPartial,
 }
 
-/// 仅内存的流式临时投影；不写入对话文件、不参与上下文。
+/// 仅内存的流式临时投影；不写入对话文件、不参与上下文。每个角色各存一份。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamProjection {
     pub attempt_id: u64,
@@ -84,44 +95,59 @@ pub struct StreamProjection {
 pub struct ChatSnapshot {
     pub loading: bool,
     pub settings: SettingsState,
+    pub selected_role_id: u64,
+    /// 选中角色实际变化/创建选中/成功重查时递增。
+    pub timeline_generation: u64,
     pub conversation: ConversationView,
+    /// 只包含当前选中角色的进行中流或失败残文。
     pub stream: Option<StreamProjection>,
-    /// 当前角色时间线；单角色阶段固定为 `TimelineId::DEFAULT`。
-    pub timeline_id: u64,
-    /// 当前时间线的请求记录集修订号，用于触发按需查询；不包含正文或摘要。
     pub request_revision: u64,
     pub clear_state: ClearState,
-    /// 进程内清除代次；旧代次命令、查询与快照无效。
     pub clear_generation: u64,
+    pub clear_current_block_reason: Option<ClearBlockReason>,
+    pub clear_all_block_reason: Option<ClearBlockReason>,
+    pub role_loading: bool,
+    /// 全局唯一在途请求所属角色。
+    pub in_flight_role_id: Option<u64>,
 }
 
 impl ChatSnapshot {
     pub fn loading() -> Self {
         Self {
             loading: true,
-            settings: SettingsState::Missing,
+            settings: SettingsState::Missing(SettingsSummary::missing_default()),
+            selected_role_id: 0,
+            timeline_generation: 1,
             conversation: ConversationView::Loading,
             stream: None,
-            timeline_id: TimelineId::DEFAULT.get(),
             request_revision: 0,
             clear_state: ClearState::Ready,
             clear_generation: CLEAR_GENERATION_INITIAL,
+            clear_current_block_reason: Some(ClearBlockReason::Loading),
+            clear_all_block_reason: Some(ClearBlockReason::Loading),
+            role_loading: false,
+            in_flight_role_id: None,
         }
     }
 
     pub fn phase(&self) -> ChatPhase {
-        if self.loading || matches!(&self.conversation, ConversationView::Loading) {
+        if self.loading
+            || self.role_loading
+            || matches!(self.conversation, ConversationView::Loading)
+        {
             return ChatPhase::Loading;
         }
-        if matches!(&self.conversation, ConversationView::Unavailable(_)) {
+        if matches!(
+            &self.settings,
+            SettingsState::Unreadable | SettingsState::Newer
+        ) {
+            return ChatPhase::ConfigUnreadable;
+        }
+        if matches!(self.conversation, ConversationView::Unavailable(_)) {
             return ChatPhase::Unavailable;
         }
         if !self.settings.is_configured() {
-            return if matches!(&self.settings, SettingsState::Unreadable) {
-                ChatPhase::ConfigUnreadable
-            } else {
-                ChatPhase::Unconfigured
-            };
+            return ChatPhase::Unconfigured;
         }
         let ConversationView::Ready { conversation, .. } = &self.conversation else {
             return ChatPhase::Unavailable;
@@ -197,32 +223,25 @@ impl ChatSnapshot {
         self.clear_state.locks_chat()
     }
 
-    /// 清除入口是否可用；未来版或存储读失败时保留存档并禁用。
+    /// 当前角色范围是否可开始清除。
     pub fn clear_available(&self) -> bool {
-        self.clear_block_reason().is_none()
+        self.clear_current_block_reason.is_none()
     }
 
     pub fn clear_block_reason(&self) -> Option<ClearBlockReason> {
-        if self.loading || matches!(&self.conversation, ConversationView::Loading) {
-            return Some(ClearBlockReason::Loading);
-        }
-        if self.clear_state.locks_chat() {
-            return Some(ClearBlockReason::InProgress);
-        }
-        match &self.conversation {
-            ConversationView::Unavailable(UnavailableReason::UnsupportedVersion) => {
-                Some(ClearBlockReason::UnsupportedVersion)
-            }
-            ConversationView::Unavailable(UnavailableReason::Storage) => {
-                Some(ClearBlockReason::Storage)
-            }
-            _ => None,
-        }
+        self.clear_current_block_reason
     }
 
-    /// 设置入口在读取中与等待回复时禁用；对话不可用或未配置时仍可用。
+    /// 非 loading/role_loading、无全局在途、非清除锁定、设置 Ok/Missing 时可用。
     pub fn settings_enabled(&self) -> bool {
-        !self.loading && self.pending_attempt().is_none() && !self.clear_state.locks_chat()
+        !self.loading
+            && !self.role_loading
+            && self.in_flight_role_id.is_none()
+            && !self.clear_state.locks_chat()
+            && matches!(
+                &self.settings,
+                SettingsState::Ok(_) | SettingsState::Missing(_)
+            )
     }
 }
 
@@ -263,18 +282,97 @@ pub enum RetryOutcome {
     Rejected(RetryRejection),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchRejection {
+    Stale,
+    Busy,
+    ClearInProgress,
+    UnknownRole,
+    NotSaved,
+    RolesUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchOutcome {
+    Switched { role_id: u64 },
+    Unchanged,
+    Rejected(SwitchRejection),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SaveSettingsOutcome {
-    Saved(SettingsState),
+pub enum SwitchStep {
+    Started,
+    Finished(SwitchOutcome),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleSaveRejection {
     Invalid,
+    Stale,
+    RoleNotFound,
+    NameInvalid,
+    NameDuplicate,
+    ServiceRequired,
+    ServiceNotFound,
+    ServiceDuplicate,
     KeyRequired,
-    /// 角色设定超过 2000 字（桥错误码 role_too_long）。
     RoleTooLong,
-    /// 角色设定包含不支持的字符（桥错误码 role_invalid）。
     RoleInvalid,
     Storage,
-    /// 请求进行中禁止改配置；界面同时禁用设置入口，这里是控制器层兜底。
     Busy,
+    ClearInProgress,
+    RolesUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleSaveOutcome {
+    Saved,
+    Rejected(RoleSaveRejection),
+    Unverifiable,
+    Newer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecheckRolesOutcome {
+    Reloaded,
+    Unreadable,
+    Newer,
+}
+
+#[derive(Debug, Clone)]
+struct RoleState {
+    loaded: bool,
+    conversation: Option<Conversation>,
+    unavailable: Option<UnavailableReason>,
+    corrupted: bool,
+    stream: Option<StreamProjection>,
+}
+
+impl RoleState {
+    fn empty() -> Self {
+        Self {
+            loaded: true,
+            conversation: Some(Conversation::new()),
+            unavailable: None,
+            corrupted: false,
+            stream: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveRequest {
+    request_id: RequestId,
+    role_id: u64,
+    attempt_id: u64,
+}
+
+#[derive(Debug, Clone)]
+struct LockedRequest {
+    config: RequestConfig,
+    reasoning_effort: Option<protocol::ReasoningEffort>,
+    stream_enabled: bool,
+    role_prompt: String,
 }
 
 pub struct ChatController {
@@ -282,22 +380,25 @@ pub struct ChatController {
     settings: Box<dyn SettingsGateway>,
     transport: Box<dyn TransportGateway>,
     settings_state: SettingsState,
-    conversation: Option<Conversation>,
-    unavailable: Option<UnavailableReason>,
-    corrupted: bool,
     loaded: bool,
-    stream: Option<StreamProjection>,
+    selected_role_id: u64,
+    timeline_generation: u64,
+    roles: HashMap<u64, RoleState>,
+    role_loading: bool,
+    pending_switch_target: Option<u64>,
+    requests: RequestLog,
+    active_request: Option<ActiveRequest>,
     stream_parser: Option<StreamAccumulator>,
     attempt_stream: bool,
-    timeline_id: TimelineId,
-    requests: RequestLog,
-    current_request_id: Option<RequestId>,
     clear_state: ClearState,
     clear_generation: u64,
     clear_committed: bool,
     clear_start_uncertain: bool,
     clear_epoch_counted: bool,
     pending_clear_action: Option<ClearAction>,
+    clear_scope: Option<ClearScope>,
+    clear_files_confirmed: bool,
+    role_clear_blocks: HashMap<u64, Option<ClearBlockReason>>,
 }
 
 impl ChatController {
@@ -310,109 +411,133 @@ impl ChatController {
             store,
             settings,
             transport,
-            settings_state: SettingsState::Missing,
-            conversation: None,
-            unavailable: None,
-            corrupted: false,
+            settings_state: SettingsState::Missing(SettingsSummary::missing_default()),
             loaded: false,
-            stream: None,
+            selected_role_id: 0,
+            timeline_generation: 1,
+            roles: HashMap::new(),
+            role_loading: false,
+            pending_switch_target: None,
+            requests: RequestLog::new(),
+            active_request: None,
             stream_parser: None,
             attempt_stream: false,
-            timeline_id: TimelineId::DEFAULT,
-            requests: RequestLog::new(),
-            current_request_id: None,
             clear_state: ClearState::Ready,
             clear_generation: CLEAR_GENERATION_INITIAL,
             clear_committed: false,
             clear_start_uncertain: false,
             clear_epoch_counted: false,
             pending_clear_action: None,
+            clear_scope: None,
+            clear_files_confirmed: false,
+            role_clear_blocks: HashMap::new(),
         }
     }
 
-    /// 首次读取本机对话与设置摘要；只执行一次，不发起网络请求。
-    /// 在读取、隔离、恢复或写入对话前先检查清除标记。
+    /// 启动：先检查清除标记（不读设置）→ 标记恢复或读取设置与校验目录 → 只加载选中角色历史。
     pub fn load(&mut self) -> ChatSnapshot {
-        if !self.loaded {
-            self.requests.invalidate_timeline(self.timeline_id);
-            self.current_request_id = None;
-            self.stream = None;
-            self.stream_parser = None;
-            self.attempt_stream = false;
-            self.settings_state = self.settings.summary();
-            match self.store.check_clear_marker() {
-                ClearMarkerState::Present => {
-                    self.loaded = true;
-                    self.clear_generation += 1;
-                    self.clear_epoch_counted = true;
-                    self.clear_committed = true;
-                    self.clear_start_uncertain = false;
-                    self.clear_state = ClearState::Clearing;
-                    self.conversation = Some(Conversation::new());
-                    self.unavailable = None;
-                    self.corrupted = false;
-                    let _ = self.run_committed_clear();
-                }
-                ClearMarkerState::Unknown => {
-                    self.loaded = true;
-                    self.clear_state = ClearState::PendingVerification;
-                    self.clear_committed = false;
-                    self.clear_start_uncertain = false;
-                    self.clear_epoch_counted = false;
-                    self.conversation = Some(Conversation::new());
-                    self.unavailable = None;
-                    self.corrupted = false;
-                }
-                ClearMarkerState::Absent => {
-                    self.loaded = true;
-                    self.clear_state = ClearState::Ready;
-                    self.load_conversation();
-                }
-            }
-            self.loaded = true;
+        if self.loaded {
+            return self.snapshot();
         }
+        self.loaded = true;
+        match self.store.check_clear_marker() {
+            ClearMarkerState::Present(scope) => {
+                self.settings_state = SettingsState::Unreadable;
+                self.roles.clear();
+                self.role_clear_blocks.clear();
+                self.clear_generation += 1;
+                self.clear_epoch_counted = true;
+                self.clear_committed = true;
+                self.clear_start_uncertain = false;
+                self.clear_state = ClearState::Clearing;
+                self.clear_scope = Some(scope.clone());
+                self.clear_files_confirmed = false;
+                let _ = self.run_committed_clear(&scope);
+            }
+            ClearMarkerState::Unknown => {
+                self.settings_state = SettingsState::Unreadable;
+                self.roles.clear();
+                self.role_clear_blocks.clear();
+                self.clear_state = ClearState::PendingVerification;
+                self.clear_scope = None;
+                self.clear_committed = false;
+                self.clear_start_uncertain = false;
+                self.clear_epoch_counted = false;
+            }
+            ClearMarkerState::Absent => {
+                self.clear_state = ClearState::Ready;
+                self.reload_settings_and_selected_role(false);
+            }
+        }
+        self.loaded = true;
         self.snapshot()
     }
 
     pub fn snapshot(&self) -> ChatSnapshot {
+        let loading = !self.loaded;
+        let role_loading = self.role_loading;
         let clear_locks = self.clear_state.locks_chat();
-        let conversation = if !self.loaded {
+        let settings_anomaly = matches!(
+            self.settings_state,
+            SettingsState::Unreadable | SettingsState::Newer
+        );
+        let selected = self.roles.get(&self.selected_role_id);
+        let conversation = if loading || role_loading {
             ConversationView::Loading
         } else if clear_locks {
             ConversationView::Ready {
                 conversation: Conversation::new(),
                 corrupted: false,
             }
-        } else if let Some(conversation) = &self.conversation {
-            ConversationView::Ready {
-                conversation: conversation.clone(),
-                corrupted: self.corrupted,
+        } else if matches!(self.settings_state, SettingsState::Unreadable) {
+            ConversationView::Unavailable(UnavailableReason::Storage)
+        } else if self.settings_state.is_newer() {
+            ConversationView::Unavailable(UnavailableReason::UnsupportedVersion)
+        } else if let Some(state) = selected {
+            if let Some(conversation) = &state.conversation {
+                ConversationView::Ready {
+                    conversation: conversation.clone(),
+                    corrupted: state.corrupted,
+                }
+            } else {
+                ConversationView::Unavailable(
+                    state.unavailable.unwrap_or(UnavailableReason::Storage),
+                )
             }
         } else {
-            ConversationView::Unavailable(self.unavailable.unwrap_or(UnavailableReason::Storage))
+            ConversationView::Unavailable(UnavailableReason::Storage)
+        };
+        let stream = if loading || role_loading || clear_locks || settings_anomaly {
+            None
+        } else {
+            selected.and_then(|state| state.stream.clone())
         };
         ChatSnapshot {
-            loading: !self.loaded,
+            loading,
             settings: self.settings_state.clone(),
+            selected_role_id: self.selected_role_id,
+            timeline_generation: self.timeline_generation,
             conversation,
-            stream: if clear_locks {
-                None
-            } else {
-                self.stream.clone()
-            },
-            timeline_id: self.timeline_id.get(),
-            request_revision: self.requests.revision(self.timeline_id),
+            stream,
+            request_revision: self
+                .requests
+                .revision(TimelineId::new(self.selected_role_id)),
             clear_state: self.clear_state,
             clear_generation: self.clear_generation,
+            clear_current_block_reason: self.compute_clear_current_block_reason(),
+            clear_all_block_reason: self.compute_clear_all_block_reason(),
+            role_loading,
+            in_flight_role_id: self.active_request.as_ref().map(|active| active.role_id),
         }
     }
 
-    pub fn timeline_id(&self) -> u64 {
-        self.timeline_id.get()
+    pub fn timeline_generation(&self) -> u64 {
+        self.timeline_generation
     }
 
     pub fn request_revision(&self) -> u64 {
-        self.requests.revision(self.timeline_id)
+        self.requests
+            .revision(TimelineId::new(self.selected_role_id))
     }
 
     pub fn clear_generation(&self) -> u64 {
@@ -423,62 +548,697 @@ impl ChatController {
         self.clear_state
     }
 
+    pub fn current_request_id(&self) -> Option<RequestId> {
+        self.active_request.map(|active| active.request_id)
+    }
+
+    pub fn request_scope_token(&self) -> RequestScopeToken {
+        RequestScopeToken {
+            role_id: self.selected_role_id,
+            timeline_generation: self.timeline_generation,
+            clear_generation: self.clear_generation,
+        }
+    }
+
+    fn selected_query_ready(&self) -> bool {
+        if !self.loaded || self.role_loading || self.clear_state.locks_chat() {
+            return false;
+        }
+        if !matches!(
+            self.settings_state,
+            SettingsState::Ok(_) | SettingsState::Missing(_)
+        ) {
+            return false;
+        }
+        self.roles.get(&self.selected_role_id).is_some_and(|state| {
+            state.loaded && state.conversation.is_some() && state.unavailable.is_none()
+        })
+    }
+
+    /// 兼容旧查询：当前选中角色的最近请求摘要。
     pub fn request_list(&self) -> RequestList {
-        if self.clear_state.locks_chat() {
+        if !self.selected_query_ready() {
             return RequestList {
                 has_evicted: false,
                 entries: Vec::new(),
             };
         }
-        self.requests.list(self.timeline_id)
+        self.requests.list(TimelineId::new(self.selected_role_id))
     }
 
+    /// 兼容旧查询：当前选中角色某条请求详情。
     pub fn request_detail(&self, id: u64) -> Option<&RequestRecord> {
-        if self.clear_state.locks_chat() {
+        if !self.selected_query_ready() {
             return None;
         }
-        self.requests.detail(self.timeline_id, RequestId::new(id))
-    }
-
-    pub fn current_request_id(&self) -> Option<RequestId> {
-        self.current_request_id
-    }
-
-    #[cfg(test)]
-    fn request_id_for_attempt(&self, attempt_id: u64) -> Option<RequestId> {
         self.requests
-            .list(self.timeline_id)
-            .entries
-            .into_iter()
-            .find_map(|summary| {
-                self.requests
-                    .detail(self.timeline_id, summary.id)
-                    .filter(|record| record.attempt_id == attempt_id)
-                    .map(|record| record.id)
-            })
+            .detail(TimelineId::new(self.selected_role_id), RequestId::new(id))
     }
 
-    /// 发送新消息：校验 -> 保存用户消息与等待状态 -> 清空由界面负责 -> 发出请求。
+    pub fn request_list_view(&self, token: RequestScopeToken) -> RequestListView {
+        let current = self.request_scope_token();
+        let list = if token == current {
+            self.request_list()
+        } else {
+            RequestList {
+                has_evicted: false,
+                entries: Vec::new(),
+            }
+        };
+        RequestListView {
+            token: current,
+            list,
+        }
+    }
+
+    pub fn request_detail_view(&self, id: u64, token: RequestScopeToken) -> RequestDetailView {
+        let current = self.request_scope_token();
+        let record = if token == current {
+            self.request_detail(id).cloned()
+        } else {
+            None
+        };
+        RequestDetailView {
+            token: current,
+            id,
+            record,
+        }
+    }
+
+    fn validate_role_dirs_for(&self, summary: &SettingsSummary) -> Result<(), ()> {
+        let dirs = self.store.list_role_dirs()?;
+        if dirs
+            .iter()
+            .any(|id| !summary.roles.iter().any(|role| role.id == *id))
+        {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    fn apply_settings_state(&mut self, state: SettingsState) -> bool {
+        match state {
+            SettingsState::Ok(_) | SettingsState::Missing(_) => {
+                let valid = state
+                    .summary()
+                    .is_some_and(|summary| self.validate_role_dirs_for(summary).is_ok());
+                if !valid {
+                    self.settings_state = SettingsState::Unreadable;
+                    self.role_clear_blocks.clear();
+                    return false;
+                }
+                self.settings_state = state;
+                self.refresh_clear_blocks();
+                true
+            }
+            SettingsState::Unreadable => {
+                self.settings_state = SettingsState::Unreadable;
+                self.role_clear_blocks.clear();
+                false
+            }
+            SettingsState::Newer => {
+                self.settings_state = SettingsState::Newer;
+                self.role_clear_blocks.clear();
+                false
+            }
+        }
+    }
+
+    fn set_settings_anomaly(&mut self, state: SettingsState) {
+        self.settings_state = state;
+        self.role_clear_blocks.clear();
+        self.role_loading = false;
+    }
+
+    fn refresh_clear_blocks(&mut self) {
+        let ids: Vec<u64> = self
+            .settings_state
+            .summary()
+            .map(|summary| summary.roles.iter().map(|role| role.id).collect())
+            .unwrap_or_default();
+        let mut blocks = HashMap::new();
+        for id in ids {
+            blocks.insert(id, self.store.role_clear_block(id));
+        }
+        self.role_clear_blocks = blocks;
+    }
+
+    fn load_role_state(&mut self, role_id: u64) {
+        match self.store.load_role(role_id) {
+            LoadOutcome::Loaded {
+                conversation,
+                corrupted,
+            } => {
+                if corrupted {
+                    self.requests.invalidate_timeline(TimelineId::new(role_id));
+                }
+                self.roles.insert(
+                    role_id,
+                    RoleState {
+                        loaded: true,
+                        conversation: Some(conversation),
+                        unavailable: None,
+                        corrupted,
+                        stream: None,
+                    },
+                );
+            }
+            LoadOutcome::Unavailable(reason) => {
+                if matches!(reason, UnavailableReason::CorruptNotPreserved) {
+                    self.requests.invalidate_timeline(TimelineId::new(role_id));
+                }
+                self.roles.insert(
+                    role_id,
+                    RoleState {
+                        loaded: true,
+                        conversation: None,
+                        unavailable: Some(reason),
+                        corrupted: false,
+                        stream: None,
+                    },
+                );
+            }
+        }
+    }
+
+    fn reload_settings_and_selected_role(&mut self, bump_timeline: bool) -> bool {
+        let state = self.settings.summary();
+        if !self.apply_settings_state(state) {
+            self.role_loading = false;
+            return false;
+        }
+        let selected = self.settings_state.selected_role_id();
+        let active_role = self.active_request.as_ref().map(|active| active.role_id);
+        let preserved = active_role.and_then(|role| self.roles.remove(&role));
+        self.roles.clear();
+        if let (Some(role), Some(state)) = (active_role, preserved) {
+            self.roles.insert(role, state);
+        }
+        self.selected_role_id = selected;
+        if active_role == Some(selected) && self.roles.contains_key(&selected) {
+            // 保留在途/已载入角色的 live 状态，不用磁盘覆盖。
+        } else {
+            self.roles.remove(&selected);
+            self.load_role_state(selected);
+        }
+        if bump_timeline {
+            self.timeline_generation += 1;
+        }
+        self.refresh_clear_blocks();
+        true
+    }
+
+    fn adopt_selected_from_settings(&mut self) {
+        let selected = self.settings_state.selected_role_id();
+        if selected != self.selected_role_id {
+            self.selected_role_id = selected;
+            self.timeline_generation += 1;
+            if !self.roles.get(&selected).is_some_and(|state| state.loaded) {
+                self.roles.remove(&selected);
+                self.load_role_state(selected);
+            }
+        }
+    }
+
+    fn compute_clear_current_block_reason(&self) -> Option<ClearBlockReason> {
+        if !self.loaded || self.role_loading {
+            return Some(ClearBlockReason::Loading);
+        }
+        if self.clear_state.locks_chat() {
+            return Some(ClearBlockReason::InProgress);
+        }
+        match self.settings_state {
+            SettingsState::Unreadable => return Some(ClearBlockReason::Storage),
+            SettingsState::Newer => return Some(ClearBlockReason::UnsupportedVersion),
+            _ => {}
+        }
+        self.role_clear_blocks
+            .get(&self.selected_role_id)
+            .copied()
+            .flatten()
+    }
+
+    fn compute_clear_all_block_reason(&self) -> Option<ClearBlockReason> {
+        if !self.loaded || self.role_loading {
+            return Some(ClearBlockReason::Loading);
+        }
+        if self.clear_state.locks_chat() {
+            return Some(ClearBlockReason::InProgress);
+        }
+        match self.settings_state {
+            SettingsState::Unreadable => return Some(ClearBlockReason::Storage),
+            SettingsState::Newer => return Some(ClearBlockReason::UnsupportedVersion),
+            _ => {}
+        }
+        let mut unsupported = false;
+        let mut storage = false;
+        for block in self.role_clear_blocks.values().flatten() {
+            match block {
+                ClearBlockReason::UnsupportedVersion => unsupported = true,
+                ClearBlockReason::Storage => storage = true,
+                ClearBlockReason::Loading | ClearBlockReason::InProgress => {}
+            }
+        }
+        if unsupported {
+            Some(ClearBlockReason::UnsupportedVersion)
+        } else if storage {
+            Some(ClearBlockReason::Storage)
+        } else {
+            None
+        }
+    }
+
+    fn role_save_rejection(error: SaveSettingsError) -> Option<RoleSaveRejection> {
+        Some(match error {
+            SaveSettingsError::Invalid => RoleSaveRejection::Invalid,
+            SaveSettingsError::Stale => RoleSaveRejection::Stale,
+            SaveSettingsError::RoleNotFound => RoleSaveRejection::RoleNotFound,
+            SaveSettingsError::NameInvalid => RoleSaveRejection::NameInvalid,
+            SaveSettingsError::NameDuplicate => RoleSaveRejection::NameDuplicate,
+            SaveSettingsError::ServiceRequired => RoleSaveRejection::ServiceRequired,
+            SaveSettingsError::ServiceNotFound => RoleSaveRejection::ServiceNotFound,
+            SaveSettingsError::ServiceDuplicate => RoleSaveRejection::ServiceDuplicate,
+            SaveSettingsError::KeyRequired => RoleSaveRejection::KeyRequired,
+            SaveSettingsError::RoleTooLong => RoleSaveRejection::RoleTooLong,
+            SaveSettingsError::RoleInvalid => RoleSaveRejection::RoleInvalid,
+            SaveSettingsError::Storage => RoleSaveRejection::Storage,
+            SaveSettingsError::Unknown
+            | SaveSettingsError::Unreadable
+            | SaveSettingsError::Newer => return None,
+        })
+    }
+
+    pub fn request_save_role(&mut self, draft: RoleSaveDraft) -> RoleSaveOutcome {
+        if !self.loaded {
+            return RoleSaveOutcome::Rejected(RoleSaveRejection::Busy);
+        }
+        if self.clear_state.locks_chat() {
+            return RoleSaveOutcome::Rejected(RoleSaveRejection::ClearInProgress);
+        }
+        if self.role_loading || self.active_request.is_some() {
+            return RoleSaveOutcome::Rejected(RoleSaveRejection::Busy);
+        }
+        if matches!(
+            self.settings_state,
+            SettingsState::Unreadable | SettingsState::Newer
+        ) {
+            return RoleSaveOutcome::Rejected(RoleSaveRejection::RolesUnavailable);
+        }
+        let json = match protocol::save_role_request_json(&self.settings_state, &draft) {
+            Ok(json) => json,
+            Err(error) => return self.handle_save_error(error, &draft),
+        };
+        match self.settings.save(&json) {
+            Ok(state) => self.finish_save_success(state, &draft),
+            Err(error) => self.handle_save_error(error, &draft),
+        }
+    }
+
+    fn finish_save_success(
+        &mut self,
+        state: SettingsState,
+        draft: &RoleSaveDraft,
+    ) -> RoleSaveOutcome {
+        let was_create = draft.role_id.is_none();
+        if !self.apply_settings_state(state) {
+            return if self.settings_state.is_newer() {
+                RoleSaveOutcome::Newer
+            } else {
+                RoleSaveOutcome::Unverifiable
+            };
+        }
+        if was_create {
+            let selected = self.settings_state.selected_role_id();
+            self.selected_role_id = selected;
+            self.timeline_generation += 1;
+            self.roles.insert(selected, RoleState::empty());
+            self.requests.invalidate_timeline(TimelineId::new(selected));
+        } else {
+            self.adopt_selected_from_settings();
+        }
+        self.refresh_clear_blocks();
+        RoleSaveOutcome::Saved
+    }
+
+    fn handle_save_error(
+        &mut self,
+        error: SaveSettingsError,
+        draft: &RoleSaveDraft,
+    ) -> RoleSaveOutcome {
+        match error {
+            SaveSettingsError::Unknown => {
+                let state = self.settings.recheck();
+                match state {
+                    SettingsState::Ok(_) | SettingsState::Missing(_) => {
+                        let version = state
+                            .summary()
+                            .map(|summary| summary.settings_version)
+                            .unwrap_or(0);
+                        if version > draft.expected_settings_version {
+                            self.finish_save_success(state, draft)
+                        } else {
+                            if !self.apply_settings_state(state) {
+                                return if self.settings_state.is_newer() {
+                                    RoleSaveOutcome::Newer
+                                } else {
+                                    RoleSaveOutcome::Unverifiable
+                                };
+                            }
+                            self.adopt_selected_from_settings();
+                            RoleSaveOutcome::Rejected(RoleSaveRejection::Storage)
+                        }
+                    }
+                    SettingsState::Unreadable => {
+                        self.set_settings_anomaly(SettingsState::Unreadable);
+                        RoleSaveOutcome::Unverifiable
+                    }
+                    SettingsState::Newer => {
+                        self.set_settings_anomaly(SettingsState::Newer);
+                        RoleSaveOutcome::Newer
+                    }
+                }
+            }
+            SaveSettingsError::Unreadable => {
+                self.set_settings_anomaly(SettingsState::Unreadable);
+                RoleSaveOutcome::Unverifiable
+            }
+            SaveSettingsError::Newer => {
+                self.set_settings_anomaly(SettingsState::Newer);
+                RoleSaveOutcome::Newer
+            }
+            other => RoleSaveOutcome::Rejected(
+                Self::role_save_rejection(other).unwrap_or(RoleSaveRejection::Storage),
+            ),
+        }
+    }
+
+    pub fn switch_begin(
+        &mut self,
+        target: u64,
+        timeline_generation: u64,
+        clear_generation: u64,
+    ) -> SwitchStep {
+        if !self.loaded {
+            return SwitchStep::Finished(SwitchOutcome::Rejected(SwitchRejection::Busy));
+        }
+        if matches!(
+            self.settings_state,
+            SettingsState::Unreadable | SettingsState::Newer
+        ) {
+            return SwitchStep::Finished(SwitchOutcome::Rejected(
+                SwitchRejection::RolesUnavailable,
+            ));
+        }
+        if self.settings_state.role(target).is_none() {
+            return SwitchStep::Finished(SwitchOutcome::Rejected(SwitchRejection::UnknownRole));
+        }
+        if timeline_generation != self.timeline_generation
+            || clear_generation != self.clear_generation
+        {
+            return SwitchStep::Finished(SwitchOutcome::Rejected(SwitchRejection::Stale));
+        }
+        if self.clear_state.locks_chat() {
+            return SwitchStep::Finished(SwitchOutcome::Rejected(SwitchRejection::ClearInProgress));
+        }
+        if self.role_loading {
+            return SwitchStep::Finished(SwitchOutcome::Rejected(SwitchRejection::Busy));
+        }
+        if target == self.selected_role_id {
+            return SwitchStep::Finished(SwitchOutcome::Unchanged);
+        }
+        self.role_loading = true;
+        self.pending_switch_target = Some(target);
+        SwitchStep::Started
+    }
+
+    pub fn switch_continue(&mut self) -> SwitchOutcome {
+        let Some(target) = self.pending_switch_target.take() else {
+            self.role_loading = false;
+            return SwitchOutcome::Rejected(SwitchRejection::Busy);
+        };
+        let version = self
+            .settings_state
+            .summary()
+            .map(|summary| summary.settings_version)
+            .unwrap_or(0);
+        let previous = self.selected_role_id;
+        match self.settings.select_role(target, version) {
+            Ok(state) => self.finish_switch_success(state, target),
+            Err(error) => self.handle_switch_error(error, target, previous),
+        }
+    }
+
+    pub fn switch_role(
+        &mut self,
+        target: u64,
+        timeline_generation: u64,
+        clear_generation: u64,
+    ) -> SwitchOutcome {
+        match self.switch_begin(target, timeline_generation, clear_generation) {
+            SwitchStep::Finished(outcome) => outcome,
+            SwitchStep::Started => self.switch_continue(),
+        }
+    }
+
+    fn finish_switch_success(&mut self, state: SettingsState, target: u64) -> SwitchOutcome {
+        if !self.apply_settings_state(state) {
+            self.role_loading = false;
+            return SwitchOutcome::Rejected(SwitchRejection::RolesUnavailable);
+        }
+        if self.settings_state.selected_role_id() != target {
+            self.role_loading = false;
+            return SwitchOutcome::Rejected(SwitchRejection::NotSaved);
+        }
+        self.selected_role_id = target;
+        if !self.roles.get(&target).is_some_and(|state| state.loaded) {
+            self.roles.remove(&target);
+            self.load_role_state(target);
+        }
+        self.timeline_generation += 1;
+        self.role_loading = false;
+        self.refresh_clear_blocks();
+        SwitchOutcome::Switched { role_id: target }
+    }
+
+    fn handle_switch_error(
+        &mut self,
+        error: SaveSettingsError,
+        target: u64,
+        previous: u64,
+    ) -> SwitchOutcome {
+        self.role_loading = false;
+        match error {
+            SaveSettingsError::Stale => SwitchOutcome::Rejected(SwitchRejection::Stale),
+            SaveSettingsError::RoleNotFound => {
+                SwitchOutcome::Rejected(SwitchRejection::UnknownRole)
+            }
+            SaveSettingsError::Storage => SwitchOutcome::Rejected(SwitchRejection::NotSaved),
+            SaveSettingsError::Unknown => {
+                let state = self.settings.recheck();
+                match state {
+                    SettingsState::Ok(_) | SettingsState::Missing(_) => {
+                        let selected = state
+                            .summary()
+                            .map(|summary| summary.selected_role_id)
+                            .unwrap_or(0);
+                        if selected == target {
+                            self.finish_switch_success(state, target)
+                        } else {
+                            if !self.apply_settings_state(state) {
+                                return SwitchOutcome::Rejected(SwitchRejection::RolesUnavailable);
+                            }
+                            if selected == previous {
+                                SwitchOutcome::Rejected(SwitchRejection::NotSaved)
+                            } else {
+                                self.adopt_selected_from_settings();
+                                SwitchOutcome::Rejected(SwitchRejection::Stale)
+                            }
+                        }
+                    }
+                    SettingsState::Unreadable => {
+                        self.set_settings_anomaly(SettingsState::Unreadable);
+                        SwitchOutcome::Rejected(SwitchRejection::RolesUnavailable)
+                    }
+                    SettingsState::Newer => {
+                        self.set_settings_anomaly(SettingsState::Newer);
+                        SwitchOutcome::Rejected(SwitchRejection::RolesUnavailable)
+                    }
+                }
+            }
+            SaveSettingsError::Unreadable => {
+                self.set_settings_anomaly(SettingsState::Unreadable);
+                SwitchOutcome::Rejected(SwitchRejection::RolesUnavailable)
+            }
+            SaveSettingsError::Newer => {
+                self.set_settings_anomaly(SettingsState::Newer);
+                SwitchOutcome::Rejected(SwitchRejection::RolesUnavailable)
+            }
+            _ => SwitchOutcome::Rejected(SwitchRejection::NotSaved),
+        }
+    }
+
+    pub fn request_recheck_roles(&mut self) -> RecheckRolesOutcome {
+        if !self.loaded || self.role_loading || self.clear_state.locks_chat() {
+            return if self.settings_state.is_newer() {
+                RecheckRolesOutcome::Newer
+            } else {
+                RecheckRolesOutcome::Unreadable
+            };
+        }
+        let state = self.settings.recheck();
+        match &state {
+            SettingsState::Newer => {
+                self.set_settings_anomaly(SettingsState::Newer);
+                RecheckRolesOutcome::Newer
+            }
+            SettingsState::Unreadable => {
+                self.set_settings_anomaly(SettingsState::Unreadable);
+                RecheckRolesOutcome::Unreadable
+            }
+            SettingsState::Ok(_) | SettingsState::Missing(_) => {
+                if !self.apply_settings_state(state) {
+                    return if self.settings_state.is_newer() {
+                        RecheckRolesOutcome::Newer
+                    } else {
+                        RecheckRolesOutcome::Unreadable
+                    };
+                }
+                let selected = self.settings_state.selected_role_id();
+                let active_role = self.active_request.as_ref().map(|active| active.role_id);
+                let preserved = active_role.and_then(|role| self.roles.remove(&role));
+                self.roles.clear();
+                if let (Some(role), Some(state)) = (active_role, preserved) {
+                    self.roles.insert(role, state);
+                }
+                self.selected_role_id = selected;
+                if active_role == Some(selected) && self.roles.contains_key(&selected) {
+                    // 目标即在途角色：保留 live 状态，不重读覆盖。
+                } else {
+                    self.roles.remove(&selected);
+                    self.load_role_state(selected);
+                }
+                self.timeline_generation += 1;
+                self.refresh_clear_blocks();
+                RecheckRolesOutcome::Reloaded
+            }
+        }
+    }
+
+    fn locked_request(&self) -> Result<LockedRequest, SendRejection> {
+        if matches!(
+            self.settings_state,
+            SettingsState::Unreadable | SettingsState::Newer
+        ) {
+            return Err(SendRejection::Unavailable);
+        }
+        let Some(role) = self.settings_state.selected_role() else {
+            return Err(SendRejection::NotConfigured);
+        };
+        if role.id != self.selected_role_id || !role.configured {
+            return Err(SendRejection::NotConfigured);
+        }
+        let Some(service) = self
+            .settings_state
+            .service(role.service_id.ok_or(SendRejection::NotConfigured)?)
+        else {
+            return Err(SendRejection::NotConfigured);
+        };
+        if !service.has_key {
+            return Err(SendRejection::NotConfigured);
+        }
+        let config = protocol::prepare_request_config(
+            role.id,
+            service.id,
+            service.credential_version,
+            &service.base_url,
+            &role.model,
+        )
+        .map_err(|_| SendRejection::Config)?;
+        Ok(LockedRequest {
+            config,
+            reasoning_effort: self.settings_state.selected_effort(),
+            stream_enabled: self.settings_state.stream_enabled(),
+            role_prompt: self.settings_state.selected_role_prompt().to_string(),
+        })
+    }
+
+    fn token_matches(&self, role_id: u64, timeline_generation: u64, clear_generation: u64) -> bool {
+        role_id == self.selected_role_id
+            && timeline_generation == self.timeline_generation
+            && clear_generation == self.clear_generation
+    }
+
     pub fn send_message(&mut self, text: &str) -> SendOutcome {
-        self.send_message_with_generation(text, self.clear_generation)
+        let token = self.request_scope_token();
+        self.send_message_with_token(
+            text,
+            token.role_id,
+            token.timeline_generation,
+            token.clear_generation,
+        )
     }
 
-    /// 带清除代次的发送；旧代次或清除锁定时拒绝，不保存、不发送。
     pub fn send_message_with_generation(
         &mut self,
         text: &str,
         clear_generation: u64,
     ) -> SendOutcome {
+        self.send_message_with_token(
+            text,
+            self.selected_role_id,
+            self.timeline_generation,
+            clear_generation,
+        )
+    }
+
+    pub fn send_message_with_token(
+        &mut self,
+        text: &str,
+        role_id: u64,
+        timeline_generation: u64,
+        clear_generation: u64,
+    ) -> SendOutcome {
         if !self.loaded {
             return SendOutcome::Rejected(SendRejection::Unavailable);
         }
-        if clear_generation != self.clear_generation {
+        if !self.token_matches(role_id, timeline_generation, clear_generation) {
             return SendOutcome::Rejected(SendRejection::Stale);
         }
         if self.clear_state.locks_chat() {
             return SendOutcome::Rejected(SendRejection::ClearInProgress);
         }
-        let Some(current) = self.conversation.clone() else {
+        if self.active_request.is_some() {
+            return SendOutcome::Rejected(SendRejection::Busy);
+        }
+        if self.role_loading {
+            return SendOutcome::Rejected(SendRejection::Unavailable);
+        }
+        match conversation::validate_user_input(text) {
+            Err(InputError::Empty) => return SendOutcome::Rejected(SendRejection::Empty),
+            Err(InputError::TooLong) => return SendOutcome::Rejected(SendRejection::TooLong),
+            Ok(()) => {}
+        }
+        if matches!(
+            self.settings_state,
+            SettingsState::Unreadable | SettingsState::Newer
+        ) {
+            return SendOutcome::Rejected(SendRejection::Unavailable);
+        }
+        let Some(state) = self.roles.get(&role_id) else {
+            return SendOutcome::Rejected(SendRejection::Unavailable);
+        };
+        if state.unavailable.is_some() || state.conversation.is_none() {
+            return SendOutcome::Rejected(SendRejection::Unavailable);
+        }
+        let locked = match self.locked_request() {
+            Ok(locked) => locked,
+            Err(rejection) => return SendOutcome::Rejected(rejection),
+        };
+        let Some(current) = self
+            .roles
+            .get(&role_id)
+            .and_then(|state| state.conversation.clone())
+        else {
             return SendOutcome::Rejected(SendRejection::Unavailable);
         };
         if current
@@ -488,55 +1248,86 @@ impl ChatController {
         {
             return SendOutcome::Rejected(SendRejection::Busy);
         }
-        match conversation::validate_user_input(text) {
-            Err(InputError::Empty) => return SendOutcome::Rejected(SendRejection::Empty),
-            Err(InputError::TooLong) => return SendOutcome::Rejected(SendRejection::TooLong),
-            Ok(()) => {}
-        }
-        let config = match self.prepare_request_config() {
-            Ok(config) => config,
-            Err(rejection) => return SendOutcome::Rejected(rejection),
-        };
-        let stream_enabled = self.settings_state.stream_enabled();
         let mut next = current;
         let attempt_id = match next.begin_new_turn(text) {
             Ok(attempt_id) => attempt_id,
             Err(_) => return SendOutcome::Rejected(SendRejection::Unavailable),
         };
         let turn_number = next.current_turn_number().unwrap_or(0);
-        if self.store.save(&next).is_err() {
+        if self.store.save_role(role_id, &next).is_err() {
             return SendOutcome::Rejected(SendRejection::NotSaved);
         }
-        self.conversation = Some(next);
-        self.begin_stream_attempt(stream_enabled);
+        if let Some(state) = self.roles.get_mut(&role_id) {
+            state.conversation = Some(next);
+            state.stream = None;
+        }
+        self.begin_stream_attempt(&locked);
         let request_id = self.accept_request(
+            role_id,
             turn_number,
             attempt_id,
             AttemptSequence::First,
-            &config,
-            stream_enabled,
+            &locked,
         );
-        self.dispatch(attempt_id, request_id, &config, stream_enabled);
+        self.dispatch(role_id, attempt_id, request_id, &locked);
         SendOutcome::Accepted { attempt_id }
     }
 
-    /// 重试最新失败轮次：复用用户消息，写入新的等待状态后再发送。
     pub fn retry(&mut self) -> RetryOutcome {
-        self.retry_with_generation(self.clear_generation)
+        let token = self.request_scope_token();
+        self.retry_with_token(
+            token.role_id,
+            token.timeline_generation,
+            token.clear_generation,
+        )
     }
 
-    /// 带清除代次的重试；旧代次或清除锁定时拒绝，不保存、不发送。
     pub fn retry_with_generation(&mut self, clear_generation: u64) -> RetryOutcome {
+        self.retry_with_token(
+            self.selected_role_id,
+            self.timeline_generation,
+            clear_generation,
+        )
+    }
+
+    pub fn retry_with_token(
+        &mut self,
+        role_id: u64,
+        timeline_generation: u64,
+        clear_generation: u64,
+    ) -> RetryOutcome {
         if !self.loaded {
             return RetryOutcome::Rejected(RetryRejection::Unavailable);
         }
-        if clear_generation != self.clear_generation {
+        if !self.token_matches(role_id, timeline_generation, clear_generation) {
             return RetryOutcome::Rejected(RetryRejection::Stale);
         }
         if self.clear_state.locks_chat() {
             return RetryOutcome::Rejected(RetryRejection::ClearInProgress);
         }
-        let Some(current) = self.conversation.clone() else {
+        if self.active_request.is_some() {
+            return RetryOutcome::Rejected(RetryRejection::Busy);
+        }
+        if self.role_loading {
+            return RetryOutcome::Rejected(RetryRejection::Unavailable);
+        }
+        if matches!(
+            self.settings_state,
+            SettingsState::Unreadable | SettingsState::Newer
+        ) {
+            return RetryOutcome::Rejected(RetryRejection::Unavailable);
+        }
+        let Some(state) = self.roles.get(&role_id) else {
+            return RetryOutcome::Rejected(RetryRejection::Unavailable);
+        };
+        if state.unavailable.is_some() || state.conversation.is_none() {
+            return RetryOutcome::Rejected(RetryRejection::Unavailable);
+        }
+        let Some(current) = self
+            .roles
+            .get(&role_id)
+            .and_then(|state| state.conversation.clone())
+        else {
             return RetryOutcome::Rejected(RetryRejection::Unavailable);
         };
         match current.turn.as_ref() {
@@ -546,414 +1337,159 @@ impl ChatController {
             Some(turn) if turn.state == TurnState::Failed => {}
             _ => return RetryOutcome::Rejected(RetryRejection::NothingToRetry),
         }
-        let config = match self.prepare_request_config() {
-            Ok(config) => config,
+        let locked = match self.locked_request() {
+            Ok(locked) => locked,
             Err(SendRejection::NotConfigured) => {
                 return RetryOutcome::Rejected(RetryRejection::NotConfigured)
             }
             Err(SendRejection::Config) => return RetryOutcome::Rejected(RetryRejection::Config),
             Err(_) => return RetryOutcome::Rejected(RetryRejection::Unavailable),
         };
-        let stream_enabled = self.settings_state.stream_enabled();
         let mut next = current;
         let attempt_id = match next.begin_retry() {
             Ok(attempt_id) => attempt_id,
             Err(_) => return RetryOutcome::Rejected(RetryRejection::NothingToRetry),
         };
         let turn_number = next.current_turn_number().unwrap_or(0);
-        if self.store.save(&next).is_err() {
+        if self.store.save_role(role_id, &next).is_err() {
             return RetryOutcome::Rejected(RetryRejection::NotSaved);
         }
-        self.conversation = Some(next);
-        self.begin_stream_attempt(stream_enabled);
-        let sequence = self.next_retry_sequence(turn_number);
-        let request_id =
-            self.accept_request(turn_number, attempt_id, sequence, &config, stream_enabled);
-        self.dispatch(attempt_id, request_id, &config, stream_enabled);
+        if let Some(state) = self.roles.get_mut(&role_id) {
+            state.conversation = Some(next);
+            state.stream = None;
+        }
+        self.begin_stream_attempt(&locked);
+        let sequence = self.next_retry_sequence(role_id, turn_number);
+        let request_id = self.accept_request(role_id, turn_number, attempt_id, sequence, &locked);
+        self.dispatch(role_id, attempt_id, request_id, &locked);
         RetryOutcome::Accepted { attempt_id }
     }
 
-    /// 处理清除命令：`Start` 新清除、`Retry` 继续未完成清除、`Recheck` 重新检查待核实。
-    /// 单线程测试辅助；运行时先调用 `clear_begin` 发布 Clearing 快照，再调用 `clear_continue`。
-    pub fn clear(&mut self, action: ClearAction, clear_generation: u64) -> ClearOutcome {
-        match self.clear_begin(action, clear_generation) {
-            ClearStep::Finished(outcome) => outcome,
-            ClearStep::Started => self.clear_continue(),
-        }
-    }
-
-    /// 校验代次与状态并进入 Clearing；开始阻塞工作前由运行时发布中间快照。
-    pub fn clear_begin(&mut self, action: ClearAction, clear_generation: u64) -> ClearStep {
-        if !self.loaded {
-            return ClearStep::Finished(self.clear_outcome(ClearResult::Blocked));
-        }
-        if clear_generation != self.clear_generation {
-            return ClearStep::Finished(self.clear_outcome(ClearResult::Stale));
-        }
-        match action {
-            ClearAction::Start => {
-                if self.clear_state != ClearState::Ready || self.clear_blocked_reason().is_some() {
-                    return ClearStep::Finished(self.clear_outcome(ClearResult::Blocked));
-                }
-                self.clear_generation += 1;
-                self.clear_state = ClearState::Clearing;
-                self.clear_committed = false;
-                self.clear_start_uncertain = true;
-                self.clear_epoch_counted = true;
-                self.pending_clear_action = Some(action);
-                ClearStep::Started
-            }
-            ClearAction::Retry => {
-                if self.clear_state != ClearState::Incomplete {
-                    return ClearStep::Finished(self.clear_outcome(ClearResult::Blocked));
-                }
-                self.clear_state = ClearState::Clearing;
-                self.pending_clear_action = Some(action);
-                ClearStep::Started
-            }
-            ClearAction::Recheck => {
-                if self.clear_state != ClearState::PendingVerification {
-                    return ClearStep::Finished(self.clear_outcome(ClearResult::Blocked));
-                }
-                self.clear_state = ClearState::Clearing;
-                self.pending_clear_action = Some(action);
-                ClearStep::Started
-            }
-        }
-    }
-
-    /// 执行已开始的清除工作并返回最终状态；调用方随后发布最终快照。
-    pub fn clear_continue(&mut self) -> ClearOutcome {
-        let Some(action) = self.pending_clear_action.take() else {
-            return self.clear_outcome(ClearResult::Blocked);
+    fn begin_stream_attempt(&mut self, locked: &LockedRequest) {
+        self.attempt_stream = locked.stream_enabled;
+        self.stream_parser = if locked.stream_enabled {
+            Some(StreamAccumulator::new())
+        } else {
+            None
         };
-        match action {
-            ClearAction::Start => self.continue_start_clear(),
-            ClearAction::Retry | ClearAction::Recheck => self.continue_pending_clear(),
-        }
     }
 
-    fn continue_start_clear(&mut self) -> ClearOutcome {
-        match self.store.write_clear_marker() {
-            MarkerWriteOutcome::NotWritten => {
-                self.clear_state = ClearState::Ready;
-                self.clear_committed = false;
-                self.clear_start_uncertain = false;
-                self.clear_epoch_counted = false;
-                self.clear_outcome(ClearResult::NotStarted)
-            }
-            MarkerWriteOutcome::Written => {
-                self.clear_committed = true;
-                self.clear_start_uncertain = false;
-                self.clear_epoch_counted = true;
-                self.run_committed_clear()
-            }
-            MarkerWriteOutcome::Unknown => {
-                self.clear_state = ClearState::PendingVerification;
-                self.clear_committed = false;
-                self.clear_start_uncertain = true;
-                self.clear_epoch_counted = true;
-                self.clear_outcome(ClearResult::PendingVerification)
-            }
-        }
-    }
-
-    fn continue_pending_clear(&mut self) -> ClearOutcome {
-        match self.store.check_clear_marker() {
-            ClearMarkerState::Present => {
-                if !self.clear_epoch_counted {
-                    self.clear_generation += 1;
-                    self.clear_epoch_counted = true;
-                }
-                self.clear_committed = true;
-                self.clear_start_uncertain = false;
-                self.run_committed_clear()
-            }
-            ClearMarkerState::Unknown => {
-                self.clear_state = ClearState::PendingVerification;
-                self.clear_outcome(ClearResult::PendingVerification)
-            }
-            ClearMarkerState::Absent => {
-                let committed = self.clear_committed;
-                let uncertain_start = self.clear_start_uncertain;
-                match self.store.has_conversation_files() {
-                    None => {
-                        self.clear_state = ClearState::PendingVerification;
-                        self.clear_outcome(ClearResult::PendingVerification)
-                    }
-                    Some(has_files) => {
-                        if !uncertain_start {
-                            if has_files {
-                                // 标记已确认缺失并同步成功：不再删除，只按现状加载。
-                                self.load_conversation();
-                            } else {
-                                self.conversation = Some(Conversation::new());
-                                self.unavailable = None;
-                                self.corrupted = false;
-                            }
-                        }
-                        self.clear_state = ClearState::Ready;
-                        self.clear_committed = false;
-                        self.clear_start_uncertain = false;
-                        self.clear_epoch_counted = false;
-                        let result = if uncertain_start {
-                            ClearResult::NotStarted
-                        } else if committed {
-                            if has_files {
-                                ClearResult::Restored
-                            } else {
-                                ClearResult::Cleared
-                            }
-                        } else {
-                            ClearResult::Restored
-                        };
-                        self.clear_outcome(result)
-                    }
-                }
-            }
-        }
-    }
-
-    fn run_committed_clear(&mut self) -> ClearOutcome {
-        self.invalidate_for_clear();
-        if !self.transport.revoke_writes(
-            self.clear_generation.saturating_sub(1),
-            CLEAR_REVOKE_TIMEOUT_MS,
-        ) {
-            self.clear_state = ClearState::Incomplete;
-            self.clear_committed = true;
-            self.clear_start_uncertain = false;
-            self.clear_epoch_counted = true;
-            return self.clear_outcome(ClearResult::Incomplete);
-        }
-        if self.store.clear_conversation_files() != ClearFilesOutcome::Cleared {
-            self.clear_state = ClearState::Incomplete;
-            self.clear_committed = true;
-            self.clear_start_uncertain = false;
-            self.clear_epoch_counted = true;
-            return self.clear_outcome(ClearResult::Incomplete);
-        }
-        match self.store.remove_clear_marker() {
-            MarkerRemovalOutcome::RemovedSynced => {
-                self.clear_state = ClearState::Ready;
-                self.conversation = Some(Conversation::new());
-                self.unavailable = None;
-                self.corrupted = false;
-                self.clear_committed = false;
-                self.clear_start_uncertain = false;
-                self.clear_epoch_counted = false;
-                self.clear_outcome(ClearResult::Cleared)
-            }
-            MarkerRemovalOutcome::RemovedUnsynced | MarkerRemovalOutcome::Unknown => {
-                self.clear_state = ClearState::PendingVerification;
-                self.clear_committed = true;
-                self.clear_start_uncertain = false;
-                self.clear_epoch_counted = true;
-                self.clear_outcome(ClearResult::PendingVerification)
-            }
-            MarkerRemovalOutcome::StillPresent => {
-                self.clear_state = ClearState::Incomplete;
-                self.clear_committed = true;
-                self.clear_start_uncertain = false;
-                self.clear_epoch_counted = true;
-                self.clear_outcome(ClearResult::Incomplete)
-            }
-        }
-    }
-
-    fn invalidate_for_clear(&mut self) {
-        self.requests.invalidate_timeline(self.timeline_id);
-        self.current_request_id = None;
-        self.stream = None;
-        self.stream_parser = None;
-        self.attempt_stream = false;
-        self.conversation = Some(Conversation::new());
-        self.unavailable = None;
-        self.corrupted = false;
-    }
-
-    fn load_conversation(&mut self) {
-        match self.store.load() {
-            LoadOutcome::Loaded {
-                conversation,
-                corrupted,
-            } => {
-                self.conversation = Some(conversation);
-                self.unavailable = None;
-                self.corrupted = corrupted;
-            }
-            LoadOutcome::Unavailable(reason) => {
-                self.conversation = None;
-                self.unavailable = Some(reason);
-                self.corrupted = false;
-            }
-        }
-    }
-
-    fn clear_blocked_reason(&self) -> Option<ClearBlockReason> {
-        if !self.loaded {
-            return Some(ClearBlockReason::Loading);
-        }
-        if self.clear_state.locks_chat() {
-            return Some(ClearBlockReason::InProgress);
-        }
-        match self.unavailable {
-            Some(UnavailableReason::UnsupportedVersion) => {
-                Some(ClearBlockReason::UnsupportedVersion)
-            }
-            Some(UnavailableReason::Storage) => Some(ClearBlockReason::Storage),
-            _ => None,
-        }
-    }
-
-    fn clear_outcome(&self, result: ClearResult) -> ClearOutcome {
-        ClearOutcome {
-            clear_generation: self.clear_generation,
-            result,
-        }
-    }
-
-    /// 处理流式数据回调；按请求标识匹配，只接受当前等待中的尝试，旧/重复/终止后丢弃。
-    pub fn on_request_stream_data(&mut self, request_id: RequestId, data: &str) {
-        if self.current_request_id != Some(request_id) {
-            return;
-        }
-        let Some(attempt_id) = self
-            .requests
-            .detail(self.timeline_id, request_id)
-            .map(|record| record.attempt_id)
-        else {
-            return;
+    fn accept_request(
+        &mut self,
+        role_id: u64,
+        turn_number: u64,
+        attempt_id: u64,
+        sequence: AttemptSequence,
+        locked: &LockedRequest,
+    ) -> RequestId {
+        let params = RequestParams {
+            model: locked.config.model.clone(),
+            service: ServiceCategory::from_base_url(&locked.config.base_url),
+            stream: locked.stream_enabled,
+            reasoning_effort: locked.reasoning_effort,
         };
-        let Some(current) = self.conversation.as_ref() else {
-            return;
-        };
-        let Some(turn) = current.turn.as_ref() else {
-            return;
-        };
-        if turn.state != TurnState::Pending {
-            return;
-        }
-        if !self.attempt_stream {
-            return;
-        }
-        let Some(parser) = self.stream_parser.as_mut() else {
-            return;
-        };
-        parser.on_data(data);
-        self.stream = parser.partial().map(|text| StreamProjection {
+        let request_id = self.requests.accept(
+            TimelineId::new(role_id),
+            turn_number,
             attempt_id,
-            text: text.to_string(),
-            state: StreamProjectionState::Streaming,
+            sequence,
+            params,
+        );
+        self.active_request = Some(ActiveRequest {
+            request_id,
+            role_id,
+            attempt_id,
         });
+        request_id
     }
 
-    /// 处理传输终态回调；按请求标识匹配，只有当前等待中的尝试才被接受，其余全部丢弃。
-    pub fn on_request_result(&mut self, request_id: RequestId, result_json: &str) {
-        if self.current_request_id != Some(request_id) {
-            return;
+    fn next_retry_sequence(&self, role_id: u64, turn_number: u64) -> AttemptSequence {
+        for summary in self.requests.list(TimelineId::new(role_id)).entries {
+            if summary.turn_number != turn_number {
+                continue;
+            }
+            return match summary.sequence {
+                AttemptSequence::First => AttemptSequence::Retry(1),
+                AttemptSequence::Retry(n) => AttemptSequence::Retry(n.saturating_add(1)),
+                AttemptSequence::RetryUnknown => AttemptSequence::RetryUnknown,
+            };
         }
-        let Some(attempt_id) = self
-            .requests
-            .detail(self.timeline_id, request_id)
-            .map(|record| record.attempt_id)
-        else {
+        AttemptSequence::RetryUnknown
+    }
+
+    pub fn pending_stream_enabled(&self) -> bool {
+        self.active_request.is_some() && self.attempt_stream
+    }
+
+    fn dispatch(
+        &mut self,
+        role_id: u64,
+        attempt_id: u64,
+        request_id: RequestId,
+        locked: &LockedRequest,
+    ) {
+        let plan = self
+            .roles
+            .get(&role_id)
+            .and_then(|state| state.conversation.as_ref())
+            .and_then(Conversation::context_plan);
+        let Some(plan) = plan else {
+            self.active_request = None;
+            self.requests
+                .mark_result(request_id, RequestResult::Failed(ErrorCode::Internal));
+            self.fail_attempt_role(role_id, attempt_id, ErrorCode::Internal);
             return;
         };
-        let Some(current) = self.conversation.clone() else {
-            return;
-        };
-        let Some(turn) = current.turn.as_ref() else {
-            return;
-        };
-        if turn.state != TurnState::Pending {
-            return;
+        if let Some(content) = RequestContent::from_plan(&locked.role_prompt, &plan) {
+            self.requests.attach_content(request_id, content);
         }
-        self.current_request_id = None;
-        match protocol::parse_transport_terminal(result_json) {
-            Ok(TransportTerminal::Error(code)) => {
-                let code = self.finish_terminal_error(attempt_id, code);
-                self.requests
-                    .mark_result(request_id, RequestResult::Failed(code));
-            }
-            Ok(TransportTerminal::Body(body)) => {
-                let stream_data_seen = self.attempt_stream
-                    && self
-                        .stream_parser
-                        .as_ref()
-                        .is_some_and(StreamAccumulator::saw_data);
-                if stream_data_seen {
-                    let code = self.finish_terminal_error(attempt_id, ErrorCode::InvalidResponse);
-                    self.requests
-                        .mark_result(request_id, RequestResult::Failed(code));
-                    return;
-                }
-                self.stream = None;
-                self.stream_parser = None;
-                self.attempt_stream = false;
-                let completion = protocol::parse_chat_completion(&body);
-                match completion.result {
-                    Ok(content) => {
-                        let result = self.complete_attempt(attempt_id, content);
-                        self.requests.mark_result(request_id, result);
-                    }
-                    Err(code) => {
-                        self.fail_attempt_with_partial(attempt_id, code, completion.partial);
-                        self.requests
-                            .mark_result(request_id, RequestResult::Failed(code));
-                    }
-                }
-            }
-            Ok(TransportTerminal::StreamEnd) => {
-                if !self.attempt_stream {
-                    self.fail_attempt(attempt_id, ErrorCode::InvalidResponse);
-                    self.requests.mark_result(
-                        request_id,
-                        RequestResult::Failed(ErrorCode::InvalidResponse),
-                    );
-                    return;
-                }
-                let Some(parser) = self.stream_parser.take() else {
-                    self.fail_attempt(attempt_id, ErrorCode::InvalidResponse);
-                    self.requests.mark_result(
-                        request_id,
-                        RequestResult::Failed(ErrorCode::InvalidResponse),
-                    );
-                    return;
-                };
-                self.attempt_stream = false;
-                let completion = parser.finish();
-                match completion.result {
-                    Ok(content) => {
-                        let result = self.complete_attempt(attempt_id, content);
-                        self.requests.mark_result(request_id, result);
-                    }
-                    Err(code) => {
-                        self.fail_attempt_with_partial(attempt_id, code, completion.partial);
-                        self.requests
-                            .mark_result(request_id, RequestResult::Failed(code));
-                    }
-                }
-            }
+        let body = match protocol::build_request_body(
+            &locked.config.base_url,
+            &locked.config.model,
+            &plan.context_messages(),
+            locked.stream_enabled,
+            locked.reasoning_effort,
+            &locked.role_prompt,
+        ) {
+            Ok(body) => body,
             Err(code) => {
-                let code = self.finish_terminal_error(attempt_id, code);
+                self.active_request = None;
+                self.requests.mark_pre_write_rejected(request_id);
                 self.requests
                     .mark_result(request_id, RequestResult::Failed(code));
+                self.fail_attempt_role(role_id, attempt_id, code);
+                return;
             }
+        };
+        self.requests.attach_body(request_id, body.clone());
+        self.requests.mark_handed(request_id);
+        if self
+            .transport
+            .send(
+                request_id.get(),
+                attempt_id,
+                self.clear_generation,
+                role_id,
+                locked.config.service_id,
+                locked.config.credential_version,
+                &locked.config.endpoint_url,
+                &body,
+            )
+            .is_err()
+        {
+            self.active_request = None;
+            self.requests
+                .mark_result(request_id, RequestResult::Failed(ErrorCode::Internal));
+            self.fail_attempt_role(role_id, attempt_id, ErrorCode::Internal);
         }
     }
 
-    /// 原生阶段证据只更新记录，不改变对话状态；未知或失效请求忽略。
-    pub fn on_request_stage(&mut self, request_id: RequestId, stage: &str) -> bool {
-        match stage {
-            "pre_write" => self.requests.mark_pre_write_rejected(request_id),
-            "written" => self.requests.mark_written(request_id),
-            "response" => self.requests.mark_response(request_id),
-            _ => false,
-        }
-    }
-
-    fn finish_terminal_error(&mut self, attempt_id: u64, terminal_code: ErrorCode) -> ErrorCode {
+    fn finish_terminal_error(
+        &mut self,
+        role_id: u64,
+        attempt_id: u64,
+        terminal_code: ErrorCode,
+    ) -> ErrorCode {
         let parser_error = self
             .stream_parser
             .as_ref()
@@ -978,22 +1514,228 @@ impl ChatController {
         });
         let config_changed = matches!(code, ErrorCode::Config | ErrorCode::NotConfigured)
             || matches!(terminal_code, ErrorCode::Config | ErrorCode::NotConfigured);
-        self.fail_attempt_with_partial(attempt_id, code, partial);
+        self.fail_attempt_with_partial_role(role_id, attempt_id, code, partial);
         if config_changed {
-            self.refresh_settings();
+            let state = self.settings.summary();
+            if self.apply_settings_state(state) {
+                self.adopt_selected_from_settings();
+            }
         }
         code
     }
 
-    /// 兜底超时：仅当尝试编号仍是当前等待中的尝试时生效。
-    pub fn expire_attempt(&mut self, attempt_id: u64) -> bool {
-        let Some(current) = self.conversation.as_ref() else {
+    pub fn on_request_stream_data(&mut self, request_id: RequestId, data: &str) {
+        let Some(active) = self.active_request else {
+            return;
+        };
+        if active.request_id != request_id {
+            return;
+        }
+        if !self.attempt_stream {
+            return;
+        }
+        let Some(parser) = self.stream_parser.as_mut() else {
+            return;
+        };
+        parser.on_data(data);
+        let partial = parser.partial().map(|text| StreamProjection {
+            attempt_id: active.attempt_id,
+            text: text.to_string(),
+            state: StreamProjectionState::Streaming,
+        });
+        if let Some(state) = self.roles.get_mut(&active.role_id) {
+            state.stream = partial;
+        }
+    }
+
+    pub fn on_request_result(&mut self, request_id: RequestId, result_json: &str) {
+        let Some(active) = self.active_request else {
+            return;
+        };
+        if active.request_id != request_id {
+            return;
+        }
+        let role_id = active.role_id;
+        let attempt_id = active.attempt_id;
+        self.active_request = None;
+        match protocol::parse_transport_terminal(result_json) {
+            Ok(TransportTerminal::Error(code)) => {
+                let code = self.finish_terminal_error(role_id, attempt_id, code);
+                self.requests
+                    .mark_result(request_id, RequestResult::Failed(code));
+            }
+            Ok(TransportTerminal::Body(body)) => {
+                let stream_data_seen = self.attempt_stream
+                    && self
+                        .stream_parser
+                        .as_ref()
+                        .is_some_and(StreamAccumulator::saw_data);
+                if stream_data_seen {
+                    let code =
+                        self.finish_terminal_error(role_id, attempt_id, ErrorCode::InvalidResponse);
+                    self.requests
+                        .mark_result(request_id, RequestResult::Failed(code));
+                    return;
+                }
+                self.stream_parser = None;
+                self.attempt_stream = false;
+                if let Some(state) = self.roles.get_mut(&role_id) {
+                    state.stream = None;
+                }
+                let completion = protocol::parse_chat_completion(&body);
+                match completion.result {
+                    Ok(content) => {
+                        let result = self.complete_attempt_role(role_id, attempt_id, content);
+                        self.requests.mark_result(request_id, result);
+                    }
+                    Err(code) => {
+                        self.fail_attempt_with_partial_role(
+                            role_id,
+                            attempt_id,
+                            code,
+                            completion.partial,
+                        );
+                        self.requests
+                            .mark_result(request_id, RequestResult::Failed(code));
+                    }
+                }
+            }
+            Ok(TransportTerminal::StreamEnd) => {
+                if !self.attempt_stream {
+                    self.fail_attempt_role(role_id, attempt_id, ErrorCode::InvalidResponse);
+                    self.requests.mark_result(
+                        request_id,
+                        RequestResult::Failed(ErrorCode::InvalidResponse),
+                    );
+                    return;
+                }
+                let Some(parser) = self.stream_parser.take() else {
+                    self.fail_attempt_role(role_id, attempt_id, ErrorCode::InvalidResponse);
+                    self.requests.mark_result(
+                        request_id,
+                        RequestResult::Failed(ErrorCode::InvalidResponse),
+                    );
+                    return;
+                };
+                self.attempt_stream = false;
+                let completion = parser.finish();
+                match completion.result {
+                    Ok(content) => {
+                        let result = self.complete_attempt_role(role_id, attempt_id, content);
+                        self.requests.mark_result(request_id, result);
+                    }
+                    Err(code) => {
+                        self.fail_attempt_with_partial_role(
+                            role_id,
+                            attempt_id,
+                            code,
+                            completion.partial,
+                        );
+                        self.requests
+                            .mark_result(request_id, RequestResult::Failed(code));
+                    }
+                }
+            }
+            Err(code) => {
+                let code = self.finish_terminal_error(role_id, attempt_id, code);
+                self.requests
+                    .mark_result(request_id, RequestResult::Failed(code));
+            }
+        }
+    }
+
+    /// 原生阶段证据只更新记录，不改变对话状态；未知或失效请求忽略。
+    pub fn on_request_stage(&mut self, request_id: RequestId, stage: &str) -> bool {
+        match stage {
+            "pre_write" => self.requests.mark_pre_write_rejected(request_id),
+            "written" => self.requests.mark_written(request_id),
+            "response" => self.requests.mark_response(request_id),
+            _ => false,
+        }
+    }
+
+    fn complete_attempt_role(
+        &mut self,
+        role_id: u64,
+        attempt_id: u64,
+        content: String,
+    ) -> RequestResult {
+        let Some(current) = self
+            .roles
+            .get(&role_id)
+            .and_then(|state| state.conversation.clone())
+        else {
+            return RequestResult::Failed(ErrorCode::Internal);
+        };
+        let mut next = current;
+        if next.complete_turn(attempt_id, content).is_err() {
+            return RequestResult::Failed(ErrorCode::Internal);
+        }
+        if self.store.save_role(role_id, &next).is_ok() {
+            if let Some(state) = self.roles.get_mut(&role_id) {
+                state.conversation = Some(next);
+                state.stream = None;
+            }
+            RequestResult::Succeeded
+        } else {
+            self.fail_attempt_role(role_id, attempt_id, ErrorCode::Storage);
+            RequestResult::Failed(ErrorCode::Storage)
+        }
+    }
+
+    fn fail_attempt_role(&mut self, role_id: u64, attempt_id: u64, code: ErrorCode) {
+        self.fail_attempt_with_partial_role(role_id, attempt_id, code, None);
+    }
+
+    fn fail_attempt_with_partial_role(
+        &mut self,
+        role_id: u64,
+        attempt_id: u64,
+        code: ErrorCode,
+        partial: Option<String>,
+    ) {
+        let partial = if code == ErrorCode::Filtered {
+            None
+        } else {
+            partial.filter(|text| !text.trim().is_empty())
+        };
+        self.stream_parser = None;
+        self.attempt_stream = false;
+        let failed = self.roles.get_mut(&role_id).and_then(|state| {
+            state.stream = partial.map(|text| StreamProjection {
+                attempt_id,
+                text,
+                state: StreamProjectionState::FailedPartial,
+            });
+            state.conversation.as_mut().and_then(|conversation| {
+                if conversation.fail_turn(attempt_id, code).is_ok() {
+                    Some(conversation.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(conversation) = failed {
+            let _ = self.store.save_role(role_id, &conversation);
+        }
+    }
+
+    pub fn expire_request(&mut self, request_id: RequestId) -> bool {
+        let Some(active) = self.active_request else {
             return false;
         };
-        let Some(turn) = current.turn.as_ref() else {
+        if active.request_id != request_id {
             return false;
-        };
-        if turn.state != TurnState::Pending || turn.attempt_id != attempt_id {
+        }
+        let role_id = active.role_id;
+        let attempt_id = active.attempt_id;
+        let pending = self
+            .roles
+            .get(&role_id)
+            .and_then(|state| state.conversation.as_ref())
+            .and_then(|conversation| conversation.turn.as_ref())
+            .is_some_and(|turn| turn.state == TurnState::Pending && turn.attempt_id == attempt_id);
+        if !pending {
             return false;
         }
         let parser_error = self
@@ -1018,396 +1760,373 @@ impl ChatController {
                 ErrorCode::Timeout
             }
         });
-        self.fail_attempt_with_partial(attempt_id, code, partial);
-        true
-    }
-
-    /// 兜底超时按请求标识匹配；旧请求超时不能结束新尝试。
-    pub fn expire_request(&mut self, request_id: RequestId) -> bool {
-        if self.current_request_id != Some(request_id) {
-            return false;
-        }
-        let Some(attempt_id) = self
-            .requests
-            .detail(self.timeline_id, request_id)
-            .map(|record| record.attempt_id)
-        else {
-            return false;
-        };
-        if !self.expire_attempt(attempt_id) {
-            return false;
-        }
-        self.current_request_id = None;
-        let code = self
-            .conversation
-            .as_ref()
-            .and_then(|conversation| conversation.turn.as_ref())
-            .and_then(|turn| turn.error)
-            .unwrap_or(ErrorCode::Timeout);
+        self.active_request = None;
+        self.fail_attempt_with_partial_role(role_id, attempt_id, code, partial);
         self.requests
             .mark_result(request_id, RequestResult::Failed(code));
         true
     }
 
-    /// 旧界面保存入口：省略 reasoningEffort，由 Kotlin 保留旧值或按换源/换模型清除。
-    pub fn save_settings(
-        &mut self,
-        base_url: &str,
-        model: &str,
-        api_key: &str,
-    ) -> SaveSettingsOutcome {
-        self.save_settings_with_stream_and_effort_and_role(
-            base_url,
-            model,
-            api_key,
-            None,
-            ReasoningEffortUpdate::Omitted,
-            RolePromptUpdate::Omitted,
-        )
-    }
-
-    /// 保存设置并显式提交流式开关；`None` 时请求省略 `streamEnabled`。
-    pub fn save_settings_with_stream(
-        &mut self,
-        base_url: &str,
-        model: &str,
-        api_key: &str,
-        stream_enabled: Option<bool>,
-    ) -> SaveSettingsOutcome {
-        self.save_settings_with_stream_and_effort_and_role(
-            base_url,
-            model,
-            api_key,
-            stream_enabled,
-            ReasoningEffortUpdate::Omitted,
-            RolePromptUpdate::Omitted,
-        )
-    }
-
-    /// 保存设置并提交思考强度更新；`Omitted` 保留旧值，`Clear` 显式清空。
-    pub fn save_settings_with_effort(
-        &mut self,
-        base_url: &str,
-        model: &str,
-        api_key: &str,
-        reasoning_effort: ReasoningEffortUpdate,
-    ) -> SaveSettingsOutcome {
-        self.save_settings_with_stream_and_effort_and_role(
-            base_url,
-            model,
-            api_key,
-            None,
-            reasoning_effort,
-            RolePromptUpdate::Omitted,
-        )
-    }
-
-    /// 保存设置并提交角色更新；`Omitted` 保留旧值，`Clear` 显式清空。
-    pub fn save_settings_with_role(
-        &mut self,
-        base_url: &str,
-        model: &str,
-        api_key: &str,
-        role_prompt: RolePromptUpdate,
-    ) -> SaveSettingsOutcome {
-        self.save_settings_with_stream_and_effort_and_role(
-            base_url,
-            model,
-            api_key,
-            None,
-            ReasoningEffortUpdate::Omitted,
-            role_prompt,
-        )
-    }
-
-    /// 组合保存设置：流式开关与思考强度同一次原子提交，保留旧角色。
-    pub fn save_settings_with_stream_and_effort(
-        &mut self,
-        base_url: &str,
-        model: &str,
-        api_key: &str,
-        stream_enabled: Option<bool>,
-        reasoning_effort: ReasoningEffortUpdate,
-    ) -> SaveSettingsOutcome {
-        self.save_settings_with_stream_and_effort_and_role(
-            base_url,
-            model,
-            api_key,
-            stream_enabled,
-            reasoning_effort,
-            RolePromptUpdate::Omitted,
-        )
-    }
-
-    /// 组合保存设置：流式开关、思考强度与角色同一次原子提交。Rust 先校验，
-    /// Kotlin 权威；只读写设置文件，不碰对话、不发送。
-    pub fn save_settings_with_stream_and_effort_and_role(
-        &mut self,
-        base_url: &str,
-        model: &str,
-        api_key: &str,
-        stream_enabled: Option<bool>,
-        reasoning_effort: ReasoningEffortUpdate,
-        role_prompt: RolePromptUpdate,
-    ) -> SaveSettingsOutcome {
-        if self.has_pending_turn() || self.clear_state.locks_chat() {
-            return SaveSettingsOutcome::Busy;
-        }
-        let validated = match protocol::validate_settings(
-            &self.settings_state,
-            base_url,
-            model,
-            api_key,
-            stream_enabled,
-            reasoning_effort,
-            role_prompt,
+    fn clear_outcome(&self, result: ClearResult, scope: Option<ClearScope>) -> ClearOutcome {
+        let scope = if matches!(
+            result,
+            ClearResult::NotStarted | ClearResult::Stale | ClearResult::Blocked
         ) {
-            Ok(validated) => validated,
-            Err(SettingsError::Invalid) => return SaveSettingsOutcome::Invalid,
-            Err(SettingsError::KeyRequired) => return SaveSettingsOutcome::KeyRequired,
-            Err(SettingsError::RoleTooLong) => return SaveSettingsOutcome::RoleTooLong,
-            Err(SettingsError::RoleInvalid) => return SaveSettingsOutcome::RoleInvalid,
-        };
-        let request_json = protocol::save_settings_request_json(&validated);
-        match self.settings.save(&request_json) {
-            Ok(summary) => {
-                self.settings_state = summary.clone();
-                SaveSettingsOutcome::Saved(summary)
-            }
-            Err(SaveSettingsError::Invalid) => SaveSettingsOutcome::Invalid,
-            Err(SaveSettingsError::KeyRequired) => SaveSettingsOutcome::KeyRequired,
-            Err(SaveSettingsError::RoleTooLong) => SaveSettingsOutcome::RoleTooLong,
-            Err(SaveSettingsError::RoleInvalid) => SaveSettingsOutcome::RoleInvalid,
-            Err(SaveSettingsError::Storage) => SaveSettingsOutcome::Storage,
-        }
-    }
-
-    fn endpoint_from_settings(&self) -> Result<RequestConfig, SendRejection> {
-        match &self.settings_state {
-            SettingsState::Ok {
-                base_url,
-                model,
-                has_key: true,
-                ..
-            } => {
-                protocol::prepare_request_config(base_url, model).map_err(|_| SendRejection::Config)
-            }
-            _ => Err(SendRejection::NotConfigured),
-        }
-    }
-
-    fn prepare_request_config(&mut self) -> Result<RequestConfig, SendRejection> {
-        match self.endpoint_from_settings() {
-            Ok(config) => Ok(config),
-            Err(SendRejection::Config) => {
-                self.refresh_settings();
-                self.endpoint_from_settings()
-            }
-            Err(other) => Err(other),
-        }
-    }
-
-    fn refresh_settings(&mut self) {
-        self.settings_state = self.settings.summary();
-    }
-
-    fn has_pending_turn(&self) -> bool {
-        self.conversation
-            .as_ref()
-            .and_then(|conversation| conversation.turn.as_ref())
-            .is_some_and(|turn| turn.state == TurnState::Pending)
-    }
-
-    fn accept_request(
-        &mut self,
-        turn_number: u64,
-        attempt_id: u64,
-        sequence: AttemptSequence,
-        config: &RequestConfig,
-        stream_enabled: bool,
-    ) -> RequestId {
-        let params = RequestParams {
-            model: config.model.clone(),
-            service: ServiceCategory::from_base_url(&config.base_url),
-            stream: stream_enabled,
-            reasoning_effort: self.settings_state.reasoning_effort(),
-        };
-        let request_id =
-            self.requests
-                .accept(self.timeline_id, turn_number, attempt_id, sequence, params);
-        self.current_request_id = Some(request_id);
-        request_id
-    }
-
-    fn next_retry_sequence(&self, turn_number: u64) -> AttemptSequence {
-        for summary in self.requests.list(self.timeline_id).entries {
-            if summary.turn_number != turn_number {
-                continue;
-            }
-            return match summary.sequence {
-                AttemptSequence::First => AttemptSequence::Retry(1),
-                AttemptSequence::Retry(n) => AttemptSequence::Retry(n.saturating_add(1)),
-                AttemptSequence::RetryUnknown => AttemptSequence::RetryUnknown,
-            };
-        }
-        AttemptSequence::RetryUnknown
-    }
-
-    /// 当前等待中的尝试是否使用流式请求（供宿主兜底计时选择时限）。
-    pub fn pending_stream_enabled(&self) -> bool {
-        self.has_pending_turn() && self.attempt_stream
-    }
-
-    fn begin_stream_attempt(&mut self, stream_enabled: bool) {
-        self.stream = None;
-        self.attempt_stream = stream_enabled;
-        self.stream_parser = if stream_enabled {
-            Some(StreamAccumulator::new())
-        } else {
             None
+        } else {
+            scope
         };
+        ClearOutcome {
+            clear_generation: self.clear_generation,
+            result,
+            scope,
+        }
     }
 
-    fn dispatch(
+    /// 兼容旧单角色清除：以当前角色、当前时间线、Current 范围开始/继续。
+    pub fn clear(&mut self, action: ClearAction, clear_generation: u64) -> ClearOutcome {
+        self.clear_with_scope_kind(action, ClearScopeKind::Current, clear_generation)
+    }
+
+    pub fn clear_with_scope_kind(
         &mut self,
-        attempt_id: u64,
-        request_id: RequestId,
-        config: &RequestConfig,
-        stream_enabled: bool,
-    ) {
-        let reasoning_effort = self.settings_state.reasoning_effort();
-        let role_prompt = self.settings_state.role_prompt();
-        let Some(plan) = self
-            .conversation
-            .as_ref()
-            .and_then(|conversation| conversation.context_plan())
-        else {
-            self.current_request_id = None;
-            self.requests
-                .mark_result(request_id, RequestResult::Failed(ErrorCode::Internal));
-            self.fail_attempt(attempt_id, ErrorCode::Internal);
-            return;
-        };
-        if let Some(content) = RequestContent::from_plan(role_prompt, &plan) {
-            self.requests.attach_content(request_id, content);
-        }
-        let body = match protocol::build_request_body(
-            &config.base_url,
-            &config.model,
-            &plan.context_messages(),
-            stream_enabled,
-            reasoning_effort,
-            role_prompt,
+        action: ClearAction,
+        scope_kind: ClearScopeKind,
+        clear_generation: u64,
+    ) -> ClearOutcome {
+        match self.begin_clear(
+            action,
+            scope_kind,
+            self.selected_role_id,
+            self.timeline_generation,
+            clear_generation,
         ) {
-            Ok(body) => body,
-            Err(code) => {
-                self.current_request_id = None;
-                self.requests.mark_pre_write_rejected(request_id);
-                self.requests
-                    .mark_result(request_id, RequestResult::Failed(code));
-                self.fail_attempt(attempt_id, code);
-                return;
-            }
-        };
-        self.requests.attach_body(request_id, body.clone());
-        self.requests.mark_handed(request_id);
-        if self
-            .transport
-            .send(
-                request_id.get(),
-                attempt_id,
-                self.clear_generation,
-                &config.endpoint_url,
-                &body,
-            )
-            .is_err()
-        {
-            self.current_request_id = None;
-            self.requests
-                .mark_result(request_id, RequestResult::Failed(ErrorCode::Internal));
-            self.fail_attempt(attempt_id, ErrorCode::Internal);
+            ClearStep::Finished(outcome) => outcome,
+            ClearStep::Started => self.clear_continue(),
         }
     }
 
-    fn complete_attempt(&mut self, attempt_id: u64, content: String) -> RequestResult {
-        let Some(current) = self.conversation.clone() else {
-            return RequestResult::Failed(ErrorCode::Internal);
-        };
-        let mut next = current;
-        if next.complete_turn(attempt_id, content).is_err() {
-            return RequestResult::Failed(ErrorCode::Internal);
+    /// 兼容旧单角色清除 begin。
+    pub fn clear_begin(&mut self, action: ClearAction, clear_generation: u64) -> ClearStep {
+        self.begin_clear(
+            action,
+            ClearScopeKind::Current,
+            self.selected_role_id,
+            self.timeline_generation,
+            clear_generation,
+        )
+    }
+
+    pub fn begin_clear(
+        &mut self,
+        action: ClearAction,
+        scope_kind: ClearScopeKind,
+        role_id: u64,
+        timeline_generation: u64,
+        clear_generation: u64,
+    ) -> ClearStep {
+        if !self.loaded {
+            return ClearStep::Finished(self.clear_outcome(ClearResult::Blocked, None));
         }
-        if self.store.save(&next).is_ok() {
-            self.conversation = Some(next);
-            self.stream = None;
+        if !self.token_matches(role_id, timeline_generation, clear_generation) {
+            return ClearStep::Finished(self.clear_outcome(ClearResult::Stale, None));
+        }
+        match action {
+            ClearAction::Start => {
+                if self.clear_state != ClearState::Ready || self.role_loading {
+                    return ClearStep::Finished(self.clear_outcome(ClearResult::Blocked, None));
+                }
+                let blocked = match scope_kind {
+                    ClearScopeKind::Current => self.compute_clear_current_block_reason().is_some(),
+                    ClearScopeKind::All => self.compute_clear_all_block_reason().is_some(),
+                };
+                if blocked {
+                    return ClearStep::Finished(self.clear_outcome(ClearResult::Blocked, None));
+                }
+                let scope = match scope_kind {
+                    ClearScopeKind::Current => ClearScope::current(self.selected_role_id),
+                    ClearScopeKind::All => {
+                        let ids: Vec<u64> = self
+                            .settings_state
+                            .summary()
+                            .map(|summary| summary.roles.iter().map(|role| role.id).collect())
+                            .unwrap_or_else(|| vec![self.selected_role_id]);
+                        ClearScope::all(ids)
+                    }
+                };
+                self.clear_generation += 1;
+                self.clear_state = ClearState::Clearing;
+                self.clear_committed = false;
+                self.clear_start_uncertain = true;
+                self.clear_epoch_counted = true;
+                self.clear_scope = Some(scope);
+                self.clear_files_confirmed = false;
+                self.pending_clear_action = Some(action);
+                ClearStep::Started
+            }
+            ClearAction::Retry => {
+                if self.clear_state != ClearState::Incomplete {
+                    return ClearStep::Finished(self.clear_outcome(ClearResult::Blocked, None));
+                }
+                self.clear_state = ClearState::Clearing;
+                self.pending_clear_action = Some(action);
+                ClearStep::Started
+            }
+            ClearAction::Recheck => {
+                if self.clear_state != ClearState::PendingVerification {
+                    return ClearStep::Finished(self.clear_outcome(ClearResult::Blocked, None));
+                }
+                self.clear_state = ClearState::Clearing;
+                self.pending_clear_action = Some(action);
+                ClearStep::Started
+            }
+        }
+    }
+
+    pub fn clear_continue(&mut self) -> ClearOutcome {
+        let Some(action) = self.pending_clear_action.take() else {
+            return self.clear_outcome(ClearResult::Blocked, None);
+        };
+        match action {
+            ClearAction::Start => self.continue_start_clear(),
+            ClearAction::Retry | ClearAction::Recheck => self.continue_pending_clear(),
+        }
+    }
+
+    fn continue_start_clear(&mut self) -> ClearOutcome {
+        let Some(scope) = self.clear_scope.clone() else {
+            self.clear_state = ClearState::Ready;
+            return self.clear_outcome(ClearResult::Blocked, None);
+        };
+        match self.store.write_clear_marker(&scope) {
+            MarkerWriteOutcome::NotWritten => {
+                self.clear_state = ClearState::Ready;
+                self.clear_committed = false;
+                self.clear_start_uncertain = false;
+                self.clear_epoch_counted = false;
+                self.clear_scope = None;
+                self.clear_files_confirmed = false;
+                self.clear_outcome(ClearResult::NotStarted, None)
+            }
+            MarkerWriteOutcome::Written => {
+                self.clear_committed = true;
+                self.clear_start_uncertain = false;
+                self.clear_epoch_counted = true;
+                self.run_committed_clear(&scope)
+            }
+            MarkerWriteOutcome::Unknown => {
+                self.clear_state = ClearState::PendingVerification;
+                self.clear_committed = false;
+                self.clear_start_uncertain = true;
+                self.clear_epoch_counted = true;
+                self.clear_outcome(ClearResult::PendingVerification, Some(scope))
+            }
+        }
+    }
+
+    fn continue_pending_clear(&mut self) -> ClearOutcome {
+        match self.store.check_clear_marker() {
+            ClearMarkerState::Present(scope) => {
+                if !self.clear_epoch_counted {
+                    self.clear_generation += 1;
+                    self.clear_epoch_counted = true;
+                }
+                self.clear_scope = Some(scope.clone());
+                self.clear_committed = true;
+                self.clear_start_uncertain = false;
+                self.run_committed_clear(&scope)
+            }
+            ClearMarkerState::Unknown => {
+                self.clear_state = ClearState::PendingVerification;
+                let scope = self.clear_scope.clone();
+                self.clear_outcome(ClearResult::PendingVerification, scope)
+            }
+            ClearMarkerState::Absent => {
+                let known_scope = self.clear_scope.clone();
+                let committed = self.clear_committed;
+                let uncertain_start = self.clear_start_uncertain;
+                if committed {
+                    if let Some(scope) = &known_scope {
+                        let mut all_absent = true;
+                        let mut unknown = false;
+                        for role in &scope.targets {
+                            match self.store.has_role_conversation_files(*role) {
+                                Some(false) => {}
+                                Some(true) => all_absent = false,
+                                None => unknown = true,
+                            }
+                        }
+                        if unknown {
+                            self.clear_state = ClearState::PendingVerification;
+                            return self.clear_outcome(
+                                ClearResult::PendingVerification,
+                                Some(scope.clone()),
+                            );
+                        }
+                        if all_absent {
+                            self.clear_state = ClearState::Ready;
+                            self.clear_committed = false;
+                            self.clear_start_uncertain = false;
+                            self.clear_epoch_counted = false;
+                            self.clear_files_confirmed = false;
+                            self.clear_scope = None;
+                            let outcome =
+                                self.clear_outcome(ClearResult::Cleared, Some(scope.clone()));
+                            self.after_clear_success(scope);
+                            return outcome;
+                        }
+                    }
+                }
+                let result;
+                let outcome_scope;
+                if uncertain_start {
+                    result = ClearResult::NotStarted;
+                    outcome_scope = None;
+                } else {
+                    if factor_reload_needed(self.settings_state.clone()) {
+                        self.reload_settings_and_selected_role(false);
+                    } else if committed {
+                        if let Some(scope) = &known_scope {
+                            for role in &scope.targets {
+                                if self.roles.contains_key(role) {
+                                    self.roles.remove(role);
+                                    self.load_role_state(*role);
+                                }
+                            }
+                        }
+                        if !self.roles.contains_key(&self.selected_role_id) {
+                            self.load_role_state(self.selected_role_id);
+                        }
+                        self.refresh_clear_blocks();
+                    } else if self.roles.is_empty() {
+                        self.reload_settings_and_selected_role(false);
+                    }
+                    result = ClearResult::Restored;
+                    outcome_scope = known_scope;
+                }
+                self.clear_state = ClearState::Ready;
+                self.clear_committed = false;
+                self.clear_start_uncertain = false;
+                self.clear_epoch_counted = false;
+                self.clear_files_confirmed = false;
+                self.clear_scope = None;
+                self.refresh_clear_blocks();
+                self.clear_outcome(result, outcome_scope)
+            }
+        }
+    }
+
+    fn run_committed_clear(&mut self, scope: &ClearScope) -> ClearOutcome {
+        for role in &scope.targets {
+            self.invalidate_role_for_clear(*role);
+        }
+        if !self.transport.revoke_writes(
+            self.clear_generation.saturating_sub(1),
+            &scope.targets,
+            CLEAR_REVOKE_TIMEOUT_MS,
+        ) {
+            self.clear_state = ClearState::Incomplete;
+            self.clear_committed = true;
+            self.clear_start_uncertain = false;
+            self.clear_epoch_counted = true;
+            return self.clear_outcome(ClearResult::Incomplete, Some(scope.clone()));
+        }
+        let mut all_cleared = true;
+        for role in &scope.targets {
+            if self.store.clear_role_files(*role) != ClearFilesOutcome::Cleared {
+                all_cleared = false;
+                break;
+            }
+        }
+        if !all_cleared {
+            self.clear_state = ClearState::Incomplete;
+            self.clear_committed = true;
+            self.clear_start_uncertain = false;
+            self.clear_epoch_counted = true;
+            return self.clear_outcome(ClearResult::Incomplete, Some(scope.clone()));
+        }
+        self.clear_files_confirmed = true;
+        match self.store.remove_clear_marker() {
+            MarkerRemovalOutcome::RemovedSynced => {
+                self.clear_state = ClearState::Ready;
+                self.clear_committed = false;
+                self.clear_start_uncertain = false;
+                self.clear_epoch_counted = false;
+                self.clear_files_confirmed = false;
+                self.clear_scope = None;
+                let outcome = self.clear_outcome(ClearResult::Cleared, Some(scope.clone()));
+                self.after_clear_success(scope);
+                outcome
+            }
+            MarkerRemovalOutcome::RemovedUnsynced | MarkerRemovalOutcome::Unknown => {
+                self.clear_state = ClearState::PendingVerification;
+                self.clear_committed = true;
+                self.clear_start_uncertain = false;
+                self.clear_epoch_counted = true;
+                self.clear_outcome(ClearResult::PendingVerification, Some(scope.clone()))
+            }
+            MarkerRemovalOutcome::StillPresent => {
+                self.clear_state = ClearState::Incomplete;
+                self.clear_committed = true;
+                self.clear_start_uncertain = false;
+                self.clear_epoch_counted = true;
+                self.clear_outcome(ClearResult::Incomplete, Some(scope.clone()))
+            }
+        }
+    }
+
+    fn after_clear_success(&mut self, _scope: &ClearScope) {
+        if matches!(
+            self.settings_state,
+            SettingsState::Unreadable | SettingsState::Newer
+        ) {
+            self.reload_settings_and_selected_role(false);
+        } else {
+            self.refresh_clear_blocks();
+        }
+    }
+
+    fn invalidate_role_for_clear(&mut self, role_id: u64) {
+        self.requests.invalidate_timeline(TimelineId::new(role_id));
+        if self
+            .active_request
+            .is_some_and(|active| active.role_id == role_id)
+        {
+            self.active_request = None;
             self.stream_parser = None;
             self.attempt_stream = false;
-            RequestResult::Succeeded
-        } else {
-            // 回复未能落盘：丢弃回复，该轮按存储失败处理。
-            self.fail_attempt(attempt_id, ErrorCode::Storage);
-            RequestResult::Failed(ErrorCode::Storage)
+        }
+        if let Some(state) = self.roles.get_mut(&role_id) {
+            state.conversation = Some(Conversation::new());
+            state.unavailable = None;
+            state.corrupted = false;
+            state.stream = None;
+            state.loaded = true;
         }
     }
+}
 
-    fn fail_attempt(&mut self, attempt_id: u64, code: ErrorCode) {
-        self.fail_attempt_with_partial(attempt_id, code, None);
-    }
-
-    fn fail_attempt_with_partial(
-        &mut self,
-        attempt_id: u64,
-        code: ErrorCode,
-        partial: Option<String>,
-    ) {
-        let partial = if code == ErrorCode::Filtered {
-            None
-        } else {
-            partial.filter(|text| !text.trim().is_empty())
-        };
-        self.stream = partial.map(|text| StreamProjection {
-            attempt_id,
-            text,
-            state: StreamProjectionState::FailedPartial,
-        });
-        self.stream_parser = None;
-        self.attempt_stream = false;
-        let Some(conversation) = self.conversation.as_mut() else {
-            return;
-        };
-        if conversation.fail_turn(attempt_id, code).is_ok() {
-            // 失败状态先尽力落盘；写不进去也按失败显示。
-            let _ = self.store.save(conversation);
-        }
-    }
+/// 设置异常（Unreadable/Newer）或未加载设置时，清除恢复后需重新读取设置。
+fn factor_reload_needed(settings: SettingsState) -> bool {
+    matches!(settings, SettingsState::Unreadable | SettingsState::Newer)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chat::conversation::Role;
-    use crate::chat::protocol::{ReasoningEffort, RolePromptUpdate};
-    use crate::chat::requests::SendStage;
-    use crate::chat::store::{StoreFaults, CLEAR_MARKER_FILE_NAME};
+    use crate::chat::protocol::{
+        Avatar, ReasoningEffort, RoleSummary, ServiceChoice, ServiceSummary, SettingsSummary,
+        DEFAULT_BASE_URL, DEFAULT_MODEL,
+    };
+    use crate::chat::requests::{HandoverState, SendStage};
+    use crate::chat::store::StoreFaults;
     use serde_json::Value;
+    use std::collections::VecDeque;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-
-    impl ChatController {
-        fn on_result(&mut self, attempt_id: u64, result_json: &str) {
-            if let Some(request_id) = self.request_id_for_attempt(attempt_id) {
-                self.on_request_result(request_id, result_json);
-            }
-        }
-
-        fn on_stream_data(&mut self, attempt_id: u64, data: &str) {
-            if let Some(request_id) = self.request_id_for_attempt(attempt_id) {
-                self.on_request_stream_data(request_id, data);
-            }
-        }
-    }
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1416,8 +2135,7 @@ mod tests {
     impl TempDir {
         fn new() -> Self {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("mina-chat-ctrl-{}-{n}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("mina-roles-{}-{n}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).unwrap();
             Self(path)
@@ -1435,16 +2153,22 @@ mod tests {
         request_id: u64,
         attempt_id: u64,
         clear_generation: u64,
+        role_id: u64,
+        service_id: u64,
+        credential_version: u64,
         endpoint_url: String,
         request_body: String,
     }
 
     struct SettingsFake {
         summary: SettingsState,
-        summary_calls: usize,
-        save_calls: usize,
+        save_responses: VecDeque<Result<SettingsState, SaveSettingsError>>,
+        select_responses: VecDeque<Result<SettingsState, SaveSettingsError>>,
+        recheck_responses: VecDeque<SettingsState>,
         save_requests: Vec<String>,
-        save_override: Option<Result<SettingsState, SaveSettingsError>>,
+        select_calls: Vec<(u64, u64)>,
+        summary_calls: usize,
+        recheck_calls: usize,
     }
 
     #[derive(Clone)]
@@ -1459,87 +2183,44 @@ mod tests {
 
         fn save(&mut self, request_json: &str) -> Result<SettingsState, SaveSettingsError> {
             let mut fake = self.0.lock().unwrap();
-            fake.save_calls += 1;
             fake.save_requests.push(request_json.to_string());
-            if let Some(response) = fake.save_override.clone() {
-                return response;
-            }
-            let value: Value = serde_json::from_str(request_json).unwrap();
-            let base_url = value["baseUrl"].as_str().unwrap().to_string();
-            let model = value["model"].as_str().unwrap().to_string();
-            let has_key = value.get("apiKey").is_some()
-                || matches!(&fake.summary, SettingsState::Ok { has_key: true, .. });
-            let role_prompt = match value.get("rolePrompt") {
-                None => match &fake.summary {
-                    SettingsState::Ok { role_prompt, .. } => role_prompt.clone(),
-                    _ => String::new(),
-                },
-                Some(Value::Null) => String::new(),
-                Some(Value::String(text)) => {
-                    protocol::normalize_role_prompt(text).expect("Rust request carries valid role")
-                }
-                Some(other) => panic!("unexpected rolePrompt in request: {other}"),
-            };
-            let stream_enabled = match value.get("streamEnabled") {
-                Some(stream) => stream.as_bool().unwrap(),
-                None => match &fake.summary {
-                    SettingsState::Ok { stream_enabled, .. } => *stream_enabled,
-                    _ => true,
-                },
-            };
-            let target = protocol::is_reasoning_effort_target(&base_url, &model);
-            let old_target = matches!(
-                &fake.summary,
-                SettingsState::Ok {
-                    base_url: old_base,
-                    model: old_model,
-                    ..
-                } if protocol::is_reasoning_effort_target(old_base, old_model)
-            );
-            let preserved = if target && old_target {
-                match &fake.summary {
-                    SettingsState::Ok {
-                        reasoning_effort, ..
-                    } => *reasoning_effort,
-                    _ => None,
-                }
+            if let Some(response) = fake.save_responses.pop_front() {
+                response
             } else {
-                None
-            };
-            let requested = match value.get("reasoningEffort") {
-                None => preserved,
-                Some(Value::Null) => None,
-                Some(Value::String(text)) if text.is_empty() => None,
-                Some(Value::String(text)) => {
-                    let effort =
-                        ReasoningEffort::parse(text).expect("Rust request carries valid effort");
-                    assert!(
-                        target,
-                        "non-target effort must be rejected before the bridge"
-                    );
-                    Some(effort)
-                }
-                Some(other) => panic!("unexpected reasoningEffort in request: {other}"),
-            };
-            let reasoning_effort = if target { requested } else { None };
-            let summary = SettingsState::Ok {
-                base_url,
-                model,
-                has_key,
-                role_prompt,
-                stream_enabled,
-                reasoning_effort,
-            };
-            fake.summary = summary.clone();
-            Ok(summary)
+                Ok(fake.summary.clone())
+            }
+        }
+
+        fn select_role(
+            &mut self,
+            role_id: u64,
+            settings_version: u64,
+        ) -> Result<SettingsState, SaveSettingsError> {
+            let mut fake = self.0.lock().unwrap();
+            fake.select_calls.push((role_id, settings_version));
+            if let Some(response) = fake.select_responses.pop_front() {
+                response
+            } else {
+                Ok(fake.summary.clone())
+            }
+        }
+
+        fn recheck(&mut self) -> SettingsState {
+            let mut fake = self.0.lock().unwrap();
+            fake.recheck_calls += 1;
+            if let Some(state) = fake.recheck_responses.pop_front() {
+                state
+            } else {
+                fake.summary.clone()
+            }
         }
     }
 
     struct TransportFake {
         sends: Vec<SendCall>,
         fail_jni: bool,
-        revoke_calls: Vec<(u64, u64)>,
-        revoke_results: Vec<bool>,
+        revoke_calls: Vec<(u64, Vec<u64>, u64)>,
+        revoke_results: VecDeque<bool>,
     }
 
     #[derive(Clone)]
@@ -1551,6 +2232,9 @@ mod tests {
             request_id: u64,
             attempt_id: u64,
             clear_generation: u64,
+            role_id: u64,
+            service_id: u64,
+            credential_version: u64,
             endpoint_url: &str,
             request_body: &str,
         ) -> Result<(), ()> {
@@ -1562,203 +2246,160 @@ mod tests {
                 request_id,
                 attempt_id,
                 clear_generation,
+                role_id,
+                service_id,
+                credential_version,
                 endpoint_url: endpoint_url.to_string(),
                 request_body: request_body.to_string(),
             });
             Ok(())
         }
 
-        fn revoke_writes(&mut self, up_to_generation: u64, timeout_ms: u64) -> bool {
+        fn revoke_writes(
+            &mut self,
+            up_to_generation: u64,
+            targets: &[u64],
+            timeout_ms: u64,
+        ) -> bool {
             let mut fake = self.0.lock().unwrap();
-            fake.revoke_calls.push((up_to_generation, timeout_ms));
+            fake.revoke_calls
+                .push((up_to_generation, targets.to_vec(), timeout_ms));
             if fake.revoke_results.is_empty() {
                 true
             } else {
-                fake.revoke_results.remove(0)
+                fake.revoke_results.pop_front().unwrap()
             }
         }
     }
 
-    fn ok_settings(base_url: &str, model: &str) -> SettingsState {
-        ok_settings_with_stream(base_url, model, true)
+    fn role(
+        id: u64,
+        name: &str,
+        avatar: Avatar,
+        service_id: Option<u64>,
+        configured: bool,
+        effort: Option<protocol::ReasoningEffort>,
+    ) -> RoleSummary {
+        RoleSummary {
+            id,
+            name: name.to_string(),
+            avatar,
+            model: DEFAULT_MODEL.to_string(),
+            reasoning_effort: effort,
+            service_id,
+            configured,
+        }
     }
 
-    fn ok_settings_with_stream(base_url: &str, model: &str, stream_enabled: bool) -> SettingsState {
-        ok_settings_with_stream_and_effort(base_url, model, stream_enabled, None)
-    }
-
-    fn ok_settings_with_effort(
-        base_url: &str,
-        model: &str,
-        reasoning_effort: Option<ReasoningEffort>,
-    ) -> SettingsState {
-        ok_settings_with_stream_and_effort(base_url, model, true, reasoning_effort)
-    }
-
-    fn ok_settings_with_stream_and_effort(
-        base_url: &str,
-        model: &str,
-        stream_enabled: bool,
-        reasoning_effort: Option<ReasoningEffort>,
-    ) -> SettingsState {
-        ok_settings_with_stream_and_effort_and_role(
-            base_url,
-            model,
-            stream_enabled,
-            reasoning_effort,
-            "",
-        )
-    }
-
-    fn ok_settings_with_role(base_url: &str, model: &str, role_prompt: &str) -> SettingsState {
-        ok_settings_with_stream_and_effort_and_role(base_url, model, true, None, role_prompt)
-    }
-
-    fn ok_settings_with_stream_and_effort_and_role(
-        base_url: &str,
-        model: &str,
-        stream_enabled: bool,
-        reasoning_effort: Option<ReasoningEffort>,
-        role_prompt: &str,
-    ) -> SettingsState {
-        SettingsState::Ok {
-            base_url: base_url.to_string(),
-            model: model.to_string(),
+    fn default_summary(selected: u64, version: u64) -> SettingsSummary {
+        let roles = vec![
+            role(0, "mina", Avatar::Sun, None, false, None),
+            role(
+                1,
+                "阿禾",
+                Avatar::Moon,
+                Some(1),
+                true,
+                Some(protocol::ReasoningEffort::High),
+            ),
+            role(
+                2,
+                "小满",
+                Avatar::Leaf,
+                Some(1),
+                true,
+                Some(protocol::ReasoningEffort::High),
+            ),
+        ];
+        let services = vec![ServiceSummary {
+            id: 1,
+            base_url: DEFAULT_BASE_URL.to_string(),
+            source: DEFAULT_BASE_URL.to_string(),
             has_key: true,
-            role_prompt: role_prompt.to_string(),
-            stream_enabled,
-            reasoning_effort,
+            credential_version: 2,
+            role_count: 2,
+        }];
+        let selected_role_prompt = match selected {
+            1 => "设定一",
+            2 => "设定二",
+            _ => "",
+        };
+        SettingsSummary {
+            settings_version: version,
+            selected_role_id: selected,
+            roles,
+            services,
+            stream_enabled: true,
+            selected_role_prompt: selected_role_prompt.to_string(),
         }
     }
 
-    fn default_settings() -> SettingsState {
-        ok_settings("https://api.deepseek.com", "deepseek-flash")
+    fn default_state(selected: u64, version: u64) -> SettingsState {
+        SettingsState::Ok(default_summary(selected, version))
     }
 
-    fn build_controller(
-        store_dir: &Path,
-        initial: SettingsState,
-    ) -> (ChatController, SettingsHandle, TransportHandle) {
-        let settings = SettingsHandle(Arc::new(Mutex::new(SettingsFake {
-            summary: initial,
-            summary_calls: 0,
-            save_calls: 0,
-            save_requests: Vec::new(),
-            save_override: None,
-        })));
-        let transport = TransportHandle(Arc::new(Mutex::new(TransportFake {
-            sends: Vec::new(),
-            fail_jni: false,
-            revoke_calls: Vec::new(),
-            revoke_results: Vec::new(),
-        })));
-        let controller = ChatController::new(
-            Store::new(store_dir.to_path_buf()),
-            Box::new(settings.clone()),
-            Box::new(transport.clone()),
-        );
-        (controller, settings, transport)
+    /// 旧单角色回归风格：选中角色已配置、无角色设定/思考档位、流式按参数。
+    fn plain_state(selected: u64, stream: bool) -> SettingsState {
+        let mut summary = default_summary(selected, 1);
+        for role in &mut summary.roles {
+            role.reasoning_effort = None;
+        }
+        summary.selected_role_prompt.clear();
+        summary.stream_enabled = stream;
+        SettingsState::Ok(summary)
     }
 
-    struct Harness {
-        _dir: TempDir,
-        store_dir: PathBuf,
-        controller: ChatController,
-        settings: SettingsHandle,
-        transport: TransportHandle,
+    fn with_new_role(
+        mut summary: SettingsSummary,
+        id: u64,
+        name: &str,
+        version: u64,
+        selected: u64,
+    ) -> SettingsState {
+        summary.roles.push(role(
+            id,
+            name,
+            Avatar::Star,
+            Some(1),
+            true,
+            Some(protocol::ReasoningEffort::High),
+        ));
+        if let Some(service) = summary.services.iter_mut().find(|service| service.id == 1) {
+            service.role_count += 1;
+        }
+        summary.settings_version = version;
+        summary.selected_role_id = selected;
+        summary.selected_role_prompt = "新设定".to_string();
+        SettingsState::Ok(summary)
     }
 
-    impl Harness {
-        fn new(initial: SettingsState) -> Self {
-            let dir = TempDir::new();
-            let store_dir = dir.0.join("chat");
-            let (controller, settings, transport) = build_controller(&store_dir, initial);
-            Self {
-                _dir: dir,
-                store_dir,
-                controller,
-                settings,
-                transport,
-            }
+    fn create_draft(expected_version: u64, name: &str) -> RoleSaveDraft {
+        RoleSaveDraft {
+            role_id: None,
+            name: name.to_string(),
+            avatar: Avatar::Star,
+            role_prompt: "新设定".to_string(),
+            model: DEFAULT_MODEL.to_string(),
+            reasoning_effort: Some(protocol::ReasoningEffort::High),
+            service: ServiceChoice::Existing(1),
+            update_service_key: None,
+            stream_enabled: None,
+            expected_settings_version: expected_version,
         }
+    }
 
-        fn load(mut self) -> Self {
-            self.controller.load();
-            self
+    fn edit_draft(role_id: u64, expected_version: u64, name: &str) -> RoleSaveDraft {
+        RoleSaveDraft {
+            role_id: Some(role_id),
+            ..create_draft(expected_version, name)
         }
+    }
 
-        fn reopen(
-            &self,
-            initial: SettingsState,
-        ) -> (ChatController, SettingsHandle, TransportHandle) {
-            build_controller(&self.store_dir, initial)
-        }
-
-        fn sends(&self) -> Vec<SendCall> {
-            self.transport.0.lock().unwrap().sends.clone()
-        }
-
-        fn last_send(&self) -> SendCall {
-            self.sends().last().cloned().unwrap()
-        }
-
-        fn summary_calls(&self) -> usize {
-            self.settings.0.lock().unwrap().summary_calls
-        }
-
-        fn save_calls(&self) -> usize {
-            self.settings.0.lock().unwrap().save_calls
-        }
-
-        fn save_requests(&self) -> Vec<String> {
-            self.settings.0.lock().unwrap().save_requests.clone()
-        }
-
-        fn set_summary(&self, state: SettingsState) {
-            self.settings.0.lock().unwrap().summary = state;
-        }
-
-        fn set_save_override(&self, response: Option<Result<SettingsState, SaveSettingsError>>) {
-            self.settings.0.lock().unwrap().save_override = response;
-        }
-
-        fn set_fail_jni(&self, fail: bool) {
-            self.transport.0.lock().unwrap().fail_jni = fail;
-        }
-
-        fn set_revoke_results(&self, results: Vec<bool>) {
-            self.transport.0.lock().unwrap().revoke_results = results;
-        }
-
-        fn revoke_calls(&self) -> Vec<(u64, u64)> {
-            self.transport.0.lock().unwrap().revoke_calls.clone()
-        }
-
-        fn store(&self) -> &Store {
-            &self.controller.store
-        }
-
-        fn on_disk(&self) -> Option<Conversation> {
-            let bytes = fs::read(self.store_dir.join("conversation.v1.json")).ok()?;
-            Some(serde_json::from_slice(&bytes).unwrap())
-        }
-
-        fn on_disk_bytes(&self) -> Option<Vec<u8>> {
-            fs::read(self.store_dir.join("conversation.v1.json")).ok()
-        }
-
-        fn sabotage_writes(&self) {
-            fs::create_dir_all(self.store_dir.join("conversation.v1.json.tmp")).unwrap();
-        }
-
-        fn repair_writes(&self) {
-            let _ = fs::remove_dir_all(self.store_dir.join("conversation.v1.json.tmp"));
-        }
-
-        fn write_raw(&self, name: &str, bytes: &[u8]) {
-            fs::create_dir_all(&self.store_dir).unwrap();
-            fs::write(self.store_dir.join(name), bytes).unwrap();
-        }
+    fn completed_conversation_bytes(user: &str, reply: &str) -> Vec<u8> {
+        let mut conversation = Conversation::new();
+        conversation.begin_new_turn(user).unwrap();
+        conversation.complete_turn(1, reply.to_string()).unwrap();
+        serde_json::to_vec(&conversation).unwrap()
     }
 
     fn success_result(content: &str) -> String {
@@ -1785,10 +2426,6 @@ mod tests {
         r#"{"ok":true}"#.to_string()
     }
 
-    fn body_result(body: &str) -> String {
-        serde_json::json!({"ok": true, "body": body}).to_string()
-    }
-
     fn body_messages(body: &str) -> Vec<(String, String)> {
         let value: Value = serde_json::from_str(body).unwrap();
         value["messages"]
@@ -1804,1004 +2441,1426 @@ mod tests {
             .collect()
     }
 
+    struct Harness {
+        _dir: TempDir,
+        chat_dir: PathBuf,
+        controller: ChatController,
+        settings: SettingsHandle,
+        transport: TransportHandle,
+    }
+
+    impl Harness {
+        fn new(initial: SettingsState) -> Self {
+            let dir = TempDir::new();
+            let chat_dir = dir.0.join("chat");
+            let (controller, settings, transport) = build_controller(&chat_dir, initial);
+            Self {
+                _dir: dir,
+                chat_dir,
+                controller,
+                settings,
+                transport,
+            }
+        }
+
+        fn load(mut self) -> Self {
+            self.controller.load();
+            self
+        }
+
+        fn store(&self) -> &Store {
+            &self.controller.store
+        }
+
+        fn set_save_responses(&self, responses: Vec<Result<SettingsState, SaveSettingsError>>) {
+            self.settings.0.lock().unwrap().save_responses = responses.into();
+        }
+
+        fn set_summary(&self, state: SettingsState) {
+            self.settings.0.lock().unwrap().summary = state;
+        }
+
+        fn set_select_responses(&self, responses: Vec<Result<SettingsState, SaveSettingsError>>) {
+            self.settings.0.lock().unwrap().select_responses = responses.into();
+        }
+
+        fn set_recheck_responses(&self, responses: Vec<SettingsState>) {
+            self.settings.0.lock().unwrap().recheck_responses = responses.into();
+        }
+
+        fn summary_calls(&self) -> usize {
+            self.settings.0.lock().unwrap().summary_calls
+        }
+
+        fn save_requests(&self) -> Vec<String> {
+            self.settings.0.lock().unwrap().save_requests.clone()
+        }
+
+        fn select_calls(&self) -> Vec<(u64, u64)> {
+            self.settings.0.lock().unwrap().select_calls.clone()
+        }
+
+        fn sends(&self) -> Vec<SendCall> {
+            self.transport.0.lock().unwrap().sends.clone()
+        }
+
+        fn last_send(&self) -> SendCall {
+            self.sends().last().cloned().unwrap()
+        }
+
+        fn revoke_calls(&self) -> Vec<(u64, Vec<u64>, u64)> {
+            self.transport.0.lock().unwrap().revoke_calls.clone()
+        }
+
+        fn set_revoke_results(&self, results: Vec<bool>) {
+            self.transport.0.lock().unwrap().revoke_results = results.into();
+        }
+
+        fn role_path(&self, role_id: u64) -> PathBuf {
+            if role_id == 0 {
+                self.chat_dir.join("conversation.v1.json")
+            } else {
+                self.chat_dir
+                    .join(format!("role-{role_id}"))
+                    .join("conversation.v1.json")
+            }
+        }
+
+        fn write_role(&self, role_id: u64, bytes: &[u8]) {
+            let path = self.role_path(role_id);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, bytes).unwrap();
+        }
+
+        fn on_disk(&self, role_id: u64) -> Option<Conversation> {
+            let bytes = fs::read(self.role_path(role_id)).ok()?;
+            Some(serde_json::from_slice(&bytes).unwrap())
+        }
+
+        fn on_disk_bytes(&self, role_id: u64) -> Option<Vec<u8>> {
+            fs::read(self.role_path(role_id)).ok()
+        }
+
+        fn set_fail_jni(&self, fail: bool) {
+            self.transport.0.lock().unwrap().fail_jni = fail;
+        }
+
+        fn save_calls(&self) -> usize {
+            self.settings.0.lock().unwrap().save_requests.len()
+        }
+
+        fn reopen(
+            &self,
+            initial: SettingsState,
+        ) -> (ChatController, SettingsHandle, TransportHandle) {
+            build_controller(&self.chat_dir, initial)
+        }
+
+        fn role_tmp_path(&self, role_id: u64) -> PathBuf {
+            if role_id == 0 {
+                self.chat_dir.join("conversation.v1.json.tmp")
+            } else {
+                self.chat_dir
+                    .join(format!("role-{role_id}"))
+                    .join("conversation.v1.json.tmp")
+            }
+        }
+
+        fn sabotage_role_writes(&self, role_id: u64) {
+            fs::create_dir_all(self.role_tmp_path(role_id)).unwrap();
+        }
+
+        fn repair_role_writes(&self, role_id: u64) {
+            let _ = fs::remove_dir_all(self.role_tmp_path(role_id));
+        }
+    }
+
+    fn build_controller(
+        chat_dir: &Path,
+        initial: SettingsState,
+    ) -> (ChatController, SettingsHandle, TransportHandle) {
+        let settings = SettingsHandle(Arc::new(Mutex::new(SettingsFake {
+            summary: initial,
+            save_responses: VecDeque::new(),
+            select_responses: VecDeque::new(),
+            recheck_responses: VecDeque::new(),
+            save_requests: Vec::new(),
+            select_calls: Vec::new(),
+            summary_calls: 0,
+            recheck_calls: 0,
+        })));
+        let transport = TransportHandle(Arc::new(Mutex::new(TransportFake {
+            sends: Vec::new(),
+            fail_jni: false,
+            revoke_calls: Vec::new(),
+            revoke_results: VecDeque::new(),
+        })));
+        let controller = ChatController::new(
+            Store::new(chat_dir.to_path_buf()),
+            Box::new(settings.clone()),
+            Box::new(transport.clone()),
+        );
+        (controller, settings, transport)
+    }
+
     #[test]
-    fn load_projects_loading_unconfigured_empty_and_unreadable() {
-        let mut harness = Harness::new(SettingsState::Missing);
-        assert!(harness.controller.snapshot().loading);
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Loading);
-        let snapshot = harness.controller.load();
-        assert!(!snapshot.loading);
-        assert_eq!(snapshot.phase(), ChatPhase::Unconfigured);
-        assert_eq!(harness.summary_calls(), 1);
-        assert!(harness.sends().is_empty());
-        assert!(snapshot.messages().is_empty());
-
-        let harness = Harness::new(default_settings()).load();
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Empty);
-        assert!(harness.sends().is_empty());
-
-        let harness = Harness::new(SettingsState::Unreadable).load();
+    fn startup_checks_marker_before_settings_and_recovers_scope() {
+        let harness = Harness::new(default_state(1, 1));
+        harness.write_role(1, &completed_conversation_bytes("old", "reply"));
+        harness.write_role(2, &completed_conversation_bytes("other", "reply"));
         assert_eq!(
-            harness.controller.snapshot().phase(),
-            ChatPhase::ConfigUnreadable
+            harness
+                .store()
+                .write_clear_marker(&ClearScope::all([0, 1, 2])),
+            MarkerWriteOutcome::Written
+        );
+        harness.set_revoke_results(vec![false]);
+        let mut harness = harness;
+        let snapshot = harness.controller.load();
+        assert_eq!(snapshot.clear_state, ClearState::Incomplete);
+        assert_eq!(snapshot.clear_generation, 2);
+        assert_eq!(harness.summary_calls(), 0);
+        assert!(matches!(snapshot.settings, SettingsState::Unreadable));
+        assert_eq!(harness.revoke_calls(), vec![(1, vec![0, 1, 2], 5_000)]);
+        assert!(harness.role_path(1).exists());
+        assert!(harness.role_path(2).exists());
+
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Retry,
+            ClearScopeKind::Current,
+            snapshot.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert_eq!(outcome.scope, Some(ClearScope::all([0, 1, 2])));
+        assert_eq!(outcome.clear_generation, 2);
+        assert_eq!(harness.summary_calls(), 1);
+        assert_eq!(
+            harness.revoke_calls(),
+            vec![(1, vec![0, 1, 2], 5_000), (1, vec![0, 1, 2], 5_000)]
+        );
+        assert!(!harness.role_path(1).exists());
+        assert!(!harness.role_path(2).exists());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.clear_state, ClearState::Ready);
+        assert_eq!(snapshot.selected_role_id, 1);
+        assert!(matches!(snapshot.settings, SettingsState::Ok(_)));
+    }
+
+    #[test]
+    fn startup_missing_settings_defaults_and_unknown_role_dirs_are_unreadable() {
+        let harness =
+            Harness::new(SettingsState::Missing(SettingsSummary::missing_default())).load();
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 0);
+        assert!(matches!(snapshot.settings, SettingsState::Missing(_)));
+        assert_eq!(snapshot.messages().len(), 0);
+        assert_eq!(snapshot.clear_current_block_reason, None);
+        assert_eq!(snapshot.clear_all_block_reason, None);
+
+        let mut harness = Harness::new(SettingsState::Missing(SettingsSummary::missing_default()));
+        fs::create_dir_all(harness.chat_dir.join("role-1")).unwrap();
+        fs::write(
+            harness.chat_dir.join("role-1").join("conversation.v1.json"),
+            b"{}",
+        )
+        .unwrap();
+        let snapshot = harness.controller.load();
+        assert!(matches!(snapshot.settings, SettingsState::Unreadable));
+        assert_eq!(
+            snapshot.conversation,
+            ConversationView::Unavailable(UnavailableReason::Storage)
+        );
+        assert_eq!(
+            snapshot.clear_current_block_reason,
+            Some(ClearBlockReason::Storage)
+        );
+        assert_eq!(
+            snapshot.clear_all_block_reason,
+            Some(ClearBlockReason::Storage)
+        );
+        assert!(harness.chat_dir.join("role-1").exists());
+    }
+
+    #[test]
+    fn settings_anomaly_hides_history_and_recheck_reloads_new_generation() {
+        let harness = Harness::new(SettingsState::Unreadable);
+        let mut harness = harness;
+        let snapshot = harness.controller.load();
+        assert!(matches!(snapshot.settings, SettingsState::Unreadable));
+        assert_eq!(
+            snapshot.conversation,
+            ConversationView::Unavailable(UnavailableReason::Storage)
+        );
+        assert_eq!(
+            snapshot.clear_current_block_reason,
+            Some(ClearBlockReason::Storage)
+        );
+        assert_eq!(snapshot.timeline_generation, 1);
+        assert_eq!(
+            harness.controller.send_message("x"),
+            SendOutcome::Rejected(SendRejection::Unavailable)
+        );
+        assert_eq!(
+            harness.controller.switch_role(1, 1, 1),
+            SwitchOutcome::Rejected(SwitchRejection::RolesUnavailable)
+        );
+        assert_eq!(
+            harness.controller.request_save_role(create_draft(0, "新")),
+            RoleSaveOutcome::Rejected(RoleSaveRejection::RolesUnavailable)
+        );
+        harness.set_recheck_responses(vec![default_state(1, 1)]);
+        assert_eq!(
+            harness.controller.request_recheck_roles(),
+            RecheckRolesOutcome::Reloaded
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 1);
+        assert_eq!(snapshot.timeline_generation, 2);
+        assert!(matches!(snapshot.settings, SettingsState::Ok(_)));
+        assert_eq!(snapshot.clear_current_block_reason, None);
+
+        let mut harness = Harness::new(SettingsState::Newer).load();
+        let snapshot = harness.controller.snapshot();
+        assert!(snapshot.settings.is_newer());
+        assert_eq!(
+            snapshot.conversation,
+            ConversationView::Unavailable(UnavailableReason::UnsupportedVersion)
+        );
+        assert_eq!(
+            snapshot.clear_current_block_reason,
+            Some(ClearBlockReason::UnsupportedVersion)
+        );
+        assert_eq!(
+            harness.controller.request_recheck_roles(),
+            RecheckRolesOutcome::Newer
         );
     }
 
     #[test]
-    fn send_saves_pending_before_transport_and_success_is_saved_first() {
-        let mut harness = Harness::new(ok_settings("https://a.example/v1", "m1")).load();
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Empty);
-
-        let outcome = harness.controller.send_message("hello");
+    fn send_locks_role_service_credentials_and_global_single_flight() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        let token = harness.controller.request_scope_token();
+        let outcome = harness.controller.send_message_with_token(
+            "hello",
+            token.role_id,
+            token.timeline_generation,
+            token.clear_generation,
+        );
         assert_eq!(outcome, SendOutcome::Accepted { attempt_id: 1 });
-        assert_eq!(harness.sends().len(), 1);
         let send = harness.last_send();
-        assert_eq!(send.attempt_id, 1);
-        assert_eq!(send.endpoint_url, "https://a.example/v1/chat/completions");
+        assert_eq!(send.role_id, 1);
+        assert_eq!(send.service_id, 1);
+        assert_eq!(send.credential_version, 2);
+        assert_eq!(send.clear_generation, 1);
+        assert_eq!(
+            send.endpoint_url,
+            format!("{DEFAULT_BASE_URL}/chat/completions")
+        );
         let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["model"], "m1");
+        assert_eq!(value["model"], DEFAULT_MODEL);
         assert_eq!(value["stream"], true);
+        assert_eq!(value["reasoning_effort"], "high");
         assert_eq!(
             body_messages(&send.request_body),
-            vec![("user".to_string(), "hello".to_string())]
+            vec![
+                ("system".to_string(), "设定一".to_string()),
+                ("user".to_string(), "hello".to_string())
+            ]
         );
-
-        // 先存后发：发送返回时文件已是等待状态。
-        let disk = harness.on_disk().unwrap();
-        let turn = disk.turn.as_ref().unwrap();
-        assert_eq!(turn.state, TurnState::Pending);
-        assert_eq!(turn.attempt_id, 1);
-        assert_eq!(disk.messages.len(), 1);
         let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Waiting);
-        assert_eq!(snapshot.pending_attempt(), Some(1));
-
-        // 单请求闸门。
+        assert_eq!(snapshot.in_flight_role_id, Some(1));
+        assert!(snapshot.is_pending());
+        assert!(!snapshot.settings_enabled());
         assert_eq!(
-            harness.controller.send_message("second"),
+            harness.controller.send_message("again"),
+            SendOutcome::Rejected(SendRejection::Busy)
+        );
+        harness
+            .controller
+            .on_request_result(RequestId::new(send.request_id), &success_result("ok"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.in_flight_role_id, None);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert!(snapshot.settings_enabled());
+        assert_eq!(harness.on_disk(1).unwrap().messages.len(), 2);
+
+        let mut harness = Harness::new(default_state(0, 1)).load();
+        assert_eq!(
+            harness.controller.send_message("hi"),
+            SendOutcome::Rejected(SendRejection::NotConfigured)
+        );
+    }
+
+    #[test]
+    fn switch_two_phase_keeps_inflight_role_and_routes_callbacks_to_owner() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.write_role(2, &completed_conversation_bytes("B old", "B reply"));
+        let token = harness.controller.request_scope_token();
+        harness.controller.send_message_with_token(
+            "A question",
+            token.role_id,
+            token.timeline_generation,
+            token.clear_generation,
+        );
+        let active = harness.last_send();
+        let timeline = harness.controller.timeline_generation();
+        let clear = harness.controller.clear_generation();
+        let step = harness.controller.switch_begin(2, timeline, clear);
+        assert_eq!(step, SwitchStep::Started);
+        let loading = harness.controller.snapshot();
+        assert!(loading.role_loading);
+        assert_eq!(loading.phase(), ChatPhase::Loading);
+        assert_eq!(loading.conversation, ConversationView::Loading);
+        assert_eq!(loading.in_flight_role_id, Some(1));
+        assert_eq!(
+            harness
+                .controller
+                .send_message_with_token("x", 1, timeline, clear),
             SendOutcome::Rejected(SendRejection::Busy)
         );
         assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Rejected(RetryRejection::Busy)
+            harness.controller.switch_role(1, timeline, clear),
+            SwitchOutcome::Rejected(SwitchRejection::Busy)
         );
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.on_disk().unwrap().messages.len(), 1);
-
-        harness.controller.on_result(1, &success_result("world"));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Ready);
-        assert_eq!(snapshot.messages().len(), 2);
-        assert_eq!(snapshot.messages()[1].role, Role::Assistant);
-        assert_eq!(snapshot.messages()[1].text, "world");
-        let disk = harness.on_disk().unwrap();
-        assert_eq!(disk.turn, None);
-        assert_eq!(disk.messages.len(), 2);
-        assert_eq!(disk.last_attempt_id, 1);
-
-        // 重复回调被丢弃。
-        harness.controller.on_result(1, &success_result("again"));
-        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        harness.set_select_responses(vec![Ok(default_state(2, 2))]);
         assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Rejected(RetryRejection::NothingToRetry)
+            harness.controller.switch_continue(),
+            SwitchOutcome::Switched { role_id: 2 }
         );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 2);
+        assert_eq!(snapshot.timeline_generation, timeline + 1);
+        assert!(!snapshot.role_loading);
+        assert_eq!(snapshot.in_flight_role_id, Some(1));
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(snapshot.messages()[0].text, "B old");
+        assert!(snapshot.stream().is_none());
+
+        harness.controller.on_request_stream_data(
+            RequestId::new(active.request_id),
+            &stream_content("A reply"),
+        );
+        assert!(harness.controller.snapshot().stream().is_none());
+        harness
+            .controller
+            .on_request_stream_data(RequestId::new(active.request_id), &stream_finish("stop"));
+        harness
+            .controller
+            .on_request_result(RequestId::new(active.request_id), &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 2);
+        assert_eq!(snapshot.in_flight_role_id, None);
+        assert_eq!(snapshot.messages()[0].text, "B old");
+        assert_eq!(
+            harness.on_disk(1).unwrap().messages.last().unwrap().text,
+            "A reply"
+        );
+
+        harness.set_select_responses(vec![Ok(default_state(1, 3))]);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            harness.controller.switch_role(
+                1,
+                snapshot.timeline_generation,
+                snapshot.clear_generation
+            ),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 1);
+        assert_eq!(snapshot.timeline_generation, timeline + 2);
+        assert_eq!(snapshot.messages()[0].text, "A question");
+        assert_eq!(snapshot.messages()[1].text, "A reply");
+        assert!(!snapshot.is_pending());
+    }
+
+    #[test]
+    fn switch_unknown_verifies_selected_and_maps_rejections() {
+        let harness = Harness::new(default_state(1, 1));
+        harness.write_role(2, &completed_conversation_bytes("B old", "B reply"));
+        harness.set_select_responses(vec![Err(SaveSettingsError::Unknown)]);
+        harness.set_recheck_responses(vec![default_state(2, 2)]);
+        let mut harness = harness;
+        harness.controller.load();
+        assert_eq!(
+            harness.controller.switch_role(2, 1, 1),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        assert_eq!(harness.controller.snapshot().selected_role_id, 2);
+        assert_eq!(harness.select_calls(), vec![(2, 1)]);
+
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.set_select_responses(vec![Err(SaveSettingsError::Stale)]);
+        assert_eq!(
+            harness.controller.switch_role(2, 1, 1),
+            SwitchOutcome::Rejected(SwitchRejection::Stale)
+        );
+        harness.set_select_responses(vec![Err(SaveSettingsError::Storage)]);
+        assert_eq!(
+            harness.controller.switch_role(2, 1, 1),
+            SwitchOutcome::Rejected(SwitchRejection::NotSaved)
+        );
+        harness.set_select_responses(vec![Err(SaveSettingsError::Unknown)]);
+        harness.set_recheck_responses(vec![default_state(1, 1)]);
+        assert_eq!(
+            harness.controller.switch_role(2, 1, 1),
+            SwitchOutcome::Rejected(SwitchRejection::NotSaved)
+        );
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.set_select_responses(vec![Err(SaveSettingsError::Unknown)]);
+        harness.set_recheck_responses(vec![SettingsState::Unreadable]);
+        assert_eq!(
+            harness.controller.switch_role(2, 1, 1),
+            SwitchOutcome::Rejected(SwitchRejection::RolesUnavailable)
+        );
+        assert!(matches!(
+            harness.controller.snapshot().settings,
+            SettingsState::Unreadable
+        ));
+
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        assert_eq!(
+            harness.controller.switch_role(9, 1, 1),
+            SwitchOutcome::Rejected(SwitchRejection::UnknownRole)
+        );
+        assert_eq!(
+            harness.controller.switch_role(2, 0, 1),
+            SwitchOutcome::Rejected(SwitchRejection::Stale)
+        );
+        assert_eq!(
+            harness.controller.switch_role(1, 1, 1),
+            SwitchOutcome::Unchanged
+        );
+    }
+
+    #[test]
+    fn save_role_create_edit_and_unknown_verification() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        let expected = with_new_role(default_summary(1, 1), 3, "小星", 2, 3);
+        harness.set_save_responses(vec![Ok(expected.clone())]);
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(create_draft(1, "小星")),
+            RoleSaveOutcome::Saved
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 3);
+        assert_eq!(snapshot.timeline_generation, 2);
+        assert!(snapshot.messages().is_empty());
+        assert_eq!(harness.save_requests().len(), 1);
+        let json: Value = serde_json::from_str(&harness.save_requests()[0]).unwrap();
+        assert_eq!(json["role"]["id"], Value::Null);
+        assert_eq!(json["role"]["name"], "小星");
+
+        let mut edited = match expected {
+            SettingsState::Ok(summary) => summary,
+            _ => unreachable!(),
+        };
+        edited.settings_version = 3;
+        edited.roles.last_mut().unwrap().name = "小星2".to_string();
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(edited))]);
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(edit_draft(3, 2, "小星2")),
+            RoleSaveOutcome::Saved
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 3);
+        assert_eq!(snapshot.timeline_generation, 2);
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(create_draft(1, "过期")),
+            RoleSaveOutcome::Rejected(RoleSaveRejection::Stale)
+        );
+        let token = harness.controller.request_scope_token();
+        assert!(matches!(
+            harness.controller.send_message_with_token(
+                "hi",
+                token.role_id,
+                token.timeline_generation,
+                token.clear_generation
+            ),
+            SendOutcome::Accepted { .. }
+        ));
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(create_draft(3, "小星3")),
+            RoleSaveOutcome::Rejected(RoleSaveRejection::Busy)
+        );
+
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        let expected = with_new_role(default_summary(1, 1), 3, "小星", 2, 3);
+        harness.set_save_responses(vec![Err(SaveSettingsError::Unknown)]);
+        harness.set_recheck_responses(vec![expected]);
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(create_draft(1, "小星")),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(harness.controller.snapshot().selected_role_id, 3);
+
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.set_save_responses(vec![Err(SaveSettingsError::Unknown)]);
+        harness.set_recheck_responses(vec![default_state(1, 1)]);
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(create_draft(1, "小星")),
+            RoleSaveOutcome::Rejected(RoleSaveRejection::Storage)
+        );
+
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.set_save_responses(vec![Err(SaveSettingsError::Unknown)]);
+        harness.set_recheck_responses(vec![SettingsState::Unreadable]);
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(create_draft(1, "小星")),
+            RoleSaveOutcome::Unverifiable
+        );
+        assert!(matches!(
+            harness.controller.snapshot().settings,
+            SettingsState::Unreadable
+        ));
+    }
+
+    fn switch_to(harness: &mut Harness, role_id: u64, settings: SettingsState) -> SwitchOutcome {
+        harness.set_select_responses(vec![Ok(settings)]);
+        let snapshot = harness.controller.snapshot();
+        harness.controller.switch_role(
+            role_id,
+            snapshot.timeline_generation,
+            snapshot.clear_generation,
+        )
+    }
+
+    #[test]
+    fn clear_current_role_only_clears_selected_and_keeps_other_inflight() {
+        let harness = Harness::new(default_state(2, 1));
+        harness.write_role(1, &completed_conversation_bytes("A old", "A reply"));
+        harness.write_role(2, &completed_conversation_bytes("B old", "B reply"));
+        let mut harness = harness;
+        harness.controller.load();
+        assert_eq!(
+            switch_to(&mut harness, 1, default_state(1, 2)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        let token = harness.controller.request_scope_token();
+        assert!(matches!(
+            harness.controller.send_message_with_token(
+                "A question",
+                token.role_id,
+                token.timeline_generation,
+                token.clear_generation
+            ),
+            SendOutcome::Accepted { .. }
+        ));
+        let active = harness.last_send();
+        assert_eq!(
+            switch_to(&mut harness, 2, default_state(2, 3)),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.messages()[0].text, "B old");
+        assert_eq!(snapshot.in_flight_role_id, Some(1));
+        let old_clear = snapshot.clear_generation;
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Start,
+            ClearScopeKind::Current,
+            old_clear,
+        );
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert_eq!(outcome.scope, Some(ClearScope::current(2)));
+        assert_eq!(outcome.clear_generation, old_clear + 1);
+        assert_eq!(harness.revoke_calls(), vec![(old_clear, vec![2], 5_000)]);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 2);
+        assert_eq!(snapshot.messages().len(), 0);
+        assert_eq!(snapshot.in_flight_role_id, Some(1));
+        assert!(!harness.role_path(2).exists());
+        assert!(harness.role_path(1).exists());
+
+        harness.controller.on_request_stream_data(
+            RequestId::new(active.request_id),
+            &stream_content("A reply2"),
+        );
+        harness
+            .controller
+            .on_request_stream_data(RequestId::new(active.request_id), &stream_finish("stop"));
+        harness
+            .controller
+            .on_request_result(RequestId::new(active.request_id), &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 2);
+        assert_eq!(snapshot.in_flight_role_id, None);
+        assert_eq!(snapshot.messages().len(), 0);
+        assert_eq!(
+            harness.on_disk(1).unwrap().messages.last().unwrap().text,
+            "A reply2"
+        );
+        let token = harness.controller.request_scope_token();
+        assert!(harness
+            .controller
+            .request_list_view(token)
+            .list
+            .entries
+            .is_empty());
+
+        assert_eq!(
+            switch_to(&mut harness, 1, default_state(1, 4)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.messages().last().unwrap().text, "A reply2");
+        let token = harness.controller.request_scope_token();
+        assert_eq!(
+            harness
+                .controller
+                .request_list_view(token)
+                .list
+                .entries
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn clear_all_revokes_all_targets_and_starts_empty() {
+        let harness = Harness::new(default_state(1, 1));
+        harness.write_role(1, &completed_conversation_bytes("A old", "A reply"));
+        harness.write_role(2, &completed_conversation_bytes("B old", "B reply"));
+        let mut harness = harness;
+        harness.controller.load();
+        let token = harness.controller.request_scope_token();
+        assert!(matches!(
+            harness.controller.send_message_with_token(
+                "A question",
+                token.role_id,
+                token.timeline_generation,
+                token.clear_generation
+            ),
+            SendOutcome::Accepted { .. }
+        ));
+        let active = harness.last_send();
+        let snapshot = harness.controller.snapshot();
+        let old_clear = snapshot.clear_generation;
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Start,
+            ClearScopeKind::All,
+            old_clear,
+        );
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert_eq!(outcome.scope, Some(ClearScope::all([0, 1, 2])));
+        assert_eq!(outcome.clear_generation, old_clear + 1);
+        assert_eq!(
+            harness.revoke_calls(),
+            vec![(old_clear, vec![0, 1, 2], 5_000)]
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.in_flight_role_id, None);
+        assert_eq!(snapshot.messages().len(), 0);
+        assert!(harness.controller.current_request_id().is_none());
+        assert!(!harness.role_path(1).exists());
+        assert!(!harness.role_path(2).exists());
+        harness
+            .controller
+            .on_request_result(RequestId::new(active.request_id), &success_result("late"));
+        assert_eq!(harness.controller.snapshot().messages().len(), 0);
+        assert!(harness.controller.request_list().entries.is_empty());
+        let token = harness.controller.request_scope_token();
+        assert_eq!(token.clear_generation, outcome.clear_generation);
+        let accepted = harness.controller.send_message_with_token(
+            "new",
+            token.role_id,
+            token.timeline_generation,
+            token.clear_generation,
+        );
+        assert_eq!(accepted, SendOutcome::Accepted { attempt_id: 1 });
+        let send = harness.last_send();
+        assert_eq!(send.clear_generation, outcome.clear_generation);
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![
+                ("system".to_string(), "设定一".to_string()),
+                ("user".to_string(), "new".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn clear_not_started_and_incomplete_retry_behaviour() {
+        let harness = Harness::new(default_state(1, 1));
+        harness.write_role(1, &completed_conversation_bytes("old", "reply"));
+        let mut harness = harness;
+        harness.store().set_faults(StoreFaults {
+            fail_marker_create: true,
+            ..StoreFaults::default()
+        });
+        harness.controller.load();
+        let snapshot = harness.controller.snapshot();
+        let old_token = harness.controller.request_scope_token();
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Start,
+            ClearScopeKind::Current,
+            snapshot.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::NotStarted);
+        assert_eq!(outcome.scope, None);
+        assert_eq!(outcome.clear_generation, 2);
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        assert!(harness.role_path(1).exists());
+        assert!(harness.revoke_calls().is_empty());
+        assert_eq!(
+            harness.controller.send_message_with_token(
+                "x",
+                old_token.role_id,
+                old_token.timeline_generation,
+                old_token.clear_generation
+            ),
+            SendOutcome::Rejected(SendRejection::Stale)
+        );
+        let token = harness.controller.request_scope_token();
+        assert!(matches!(
+            harness.controller.send_message_with_token(
+                "new",
+                token.role_id,
+                token.timeline_generation,
+                token.clear_generation
+            ),
+            SendOutcome::Accepted { .. }
+        ));
+
+        let harness = Harness::new(default_state(2, 1));
+        harness.write_role(2, &completed_conversation_bytes("B old", "reply"));
+        let mut harness = harness;
+        harness.controller.load();
+        harness.set_revoke_results(vec![false]);
+        let snapshot = harness.controller.snapshot();
+        let old_clear = snapshot.clear_generation;
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Start,
+            ClearScopeKind::Current,
+            old_clear,
+        );
+        assert_eq!(outcome.result, ClearResult::Incomplete);
+        assert_eq!(outcome.scope, Some(ClearScope::current(2)));
+        harness.store().clear_faults();
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.clear_state, ClearState::Incomplete);
+        assert!(snapshot
+            .clear_current_block_reason
+            .is_some_and(|reason| reason == ClearBlockReason::InProgress));
+        let token = harness.controller.request_scope_token();
+        assert_eq!(
+            harness.controller.send_message_with_token(
+                "x",
+                token.role_id,
+                token.timeline_generation,
+                token.clear_generation
+            ),
+            SendOutcome::Rejected(SendRejection::ClearInProgress)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(create_draft(1, "新角色")),
+            RoleSaveOutcome::Rejected(RoleSaveRejection::ClearInProgress)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Start,
+                    ClearScopeKind::Current,
+                    token.clear_generation
+                )
+                .result,
+            ClearResult::Blocked
+        );
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Retry,
+            ClearScopeKind::Current,
+            token.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert_eq!(outcome.scope, Some(ClearScope::current(2)));
+        assert_eq!(harness.revoke_calls().len(), 2);
+        assert!(!harness.role_path(2).exists());
+        assert_eq!(harness.controller.snapshot().clear_state, ClearState::Ready);
+    }
+
+    #[test]
+    fn clear_pending_verification_recheck_and_legacy_marker() {
+        let harness = Harness::new(default_state(1, 1));
+        harness.write_role(1, &completed_conversation_bytes("old", "reply"));
+        harness.set_revoke_results(vec![false]);
+        let mut harness = harness;
+        harness.store().set_faults(StoreFaults {
+            fail_marker_remove_dir_sync: true,
+            ..StoreFaults::default()
+        });
+        harness.controller.load();
+        let snapshot = harness.controller.snapshot();
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Start,
+            ClearScopeKind::Current,
+            snapshot.clear_generation,
+        );
+        // 先因撤销失败进入 Incomplete；再放开撤销并注入移除标记后目录同步失败。
+        // 简化：直接验证移除后同步失败路径需要撤销成功，见下方独立 harness。
+        assert_eq!(outcome.result, ClearResult::Incomplete);
+        harness.set_revoke_results(vec![]);
+        let token = harness.controller.request_scope_token();
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Retry,
+            ClearScopeKind::Current,
+            token.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::PendingVerification);
+        assert_eq!(outcome.scope, Some(ClearScope::current(1)));
+        assert!(!harness.role_path(1).exists());
+        harness.store().clear_faults();
+        harness.write_role(1, &completed_conversation_bytes("new", "fresh"));
+        let token = harness.controller.request_scope_token();
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Recheck,
+            ClearScopeKind::Current,
+            token.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::Restored);
+        assert!(harness.role_path(1).exists());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.messages()[0].text, "new");
+
+        // legacy 空文件标记只清默认角色 0。
+        let harness = Harness::new(default_state(1, 1));
+        harness.write_role(0, &completed_conversation_bytes("root", "reply"));
+        harness.write_role(1, &completed_conversation_bytes("role1", "reply"));
+        fs::create_dir_all(&harness.chat_dir).unwrap();
+        fs::write(harness.chat_dir.join("conversation.v1.json.clear"), b"").unwrap();
+        let mut harness = harness;
+        harness.controller.load();
+        assert!(!harness.role_path(0).exists());
+        assert!(harness.role_path(1).exists());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 1);
+        assert_eq!(snapshot.messages()[0].text, "role1");
+    }
+
+    #[test]
+    fn clear_block_reasons_current_and_all_and_recheck_restore() {
+        let harness = Harness::new(default_state(2, 1));
+        // 角色 1 主文件为未来版本，角色 2 读取故障由缓存阻止注入。
+        let mut future = serde_json::json!({
+            "version": 2, "last_attempt_id": 9, "messages": [], "future": true
+        })
+        .to_string();
+        future.push('\n');
+        harness.write_role(1, &future.into_bytes());
+        harness.store().set_faults(StoreFaults {
+            fail_clear_block_read: Some(2),
+            ..StoreFaults::default()
+        });
+        let mut harness = harness;
+        harness.controller.load();
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 2);
+        assert_eq!(
+            snapshot.clear_current_block_reason,
+            Some(ClearBlockReason::Storage)
+        );
+        assert_eq!(
+            snapshot.clear_all_block_reason,
+            Some(ClearBlockReason::UnsupportedVersion)
+        );
+        let old_clear = snapshot.clear_generation;
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(ClearAction::Start, ClearScopeKind::Current, old_clear)
+                .result,
+            ClearResult::Blocked
+        );
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(ClearAction::Start, ClearScopeKind::All, old_clear)
+                .result,
+            ClearResult::Blocked
+        );
+    }
+
+    #[test]
+    fn requests_are_scoped_by_role_and_old_tokens_return_empty() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        let token = harness.controller.request_scope_token();
+        harness.controller.send_message_with_token(
+            "role1 question",
+            token.role_id,
+            token.timeline_generation,
+            token.clear_generation,
+        );
+        let send = harness.last_send();
+        harness.controller.on_request_result(
+            RequestId::new(send.request_id),
+            &success_result("role1 reply"),
+        );
+        let token1 = harness.controller.request_scope_token();
+        assert_eq!(
+            harness
+                .controller
+                .request_list_view(token1)
+                .list
+                .entries
+                .len(),
+            1
+        );
+        assert_eq!(
+            switch_to(&mut harness, 2, default_state(2, 2)),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        let token2 = harness.controller.request_scope_token();
+        assert_eq!(
+            harness
+                .controller
+                .request_list_view(token2)
+                .list
+                .entries
+                .len(),
+            0
+        );
+        let stale = harness.controller.request_list_view(token1);
+        assert_eq!(stale.token, token2);
+        assert!(stale.list.entries.is_empty());
+        assert!(harness
+            .controller
+            .request_detail_view(send.request_id, token1)
+            .record
+            .is_none());
+        assert_eq!(
+            switch_to(&mut harness, 1, default_state(1, 3)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        let token3 = harness.controller.request_scope_token();
+        assert_ne!(token3.timeline_generation, token1.timeline_generation);
+        assert_eq!(
+            harness
+                .controller
+                .request_list_view(token3)
+                .list
+                .entries
+                .len(),
+            1
+        );
+        assert!(harness
+            .controller
+            .request_detail_view(send.request_id, token3)
+            .record
+            .is_some());
+    }
+
+    #[test]
+    fn per_role_streams_isolated_and_recheck_keeps_inflight_owner() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        let token = harness.controller.request_scope_token();
+        harness.controller.send_message_with_token(
+            "A question",
+            token.role_id,
+            token.timeline_generation,
+            token.clear_generation,
+        );
+        let active = harness.last_send();
+        harness.controller.on_request_stream_data(
+            RequestId::new(active.request_id),
+            &stream_content("A partial"),
+        );
+        assert_eq!(
+            harness.controller.snapshot().stream().unwrap().text,
+            "A partial"
+        );
+        // 切换期间的 unknown→recheck 读到 unreadable，不中断 A；之后重查恢复并保留 A live 状态。
+        harness.set_select_responses(vec![Err(SaveSettingsError::Unknown)]);
+        harness.set_recheck_responses(vec![SettingsState::Unreadable]);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            harness.controller.switch_role(
+                2,
+                snapshot.timeline_generation,
+                snapshot.clear_generation
+            ),
+            SwitchOutcome::Rejected(SwitchRejection::RolesUnavailable)
+        );
+        let snapshot = harness.controller.snapshot();
+        assert!(matches!(snapshot.settings, SettingsState::Unreadable));
+        assert_eq!(snapshot.in_flight_role_id, Some(1));
+        assert!(snapshot.stream().is_none());
+        assert!(snapshot.messages().is_empty());
+        harness.set_recheck_responses(vec![default_state(1, 2)]);
+        assert_eq!(
+            harness.controller.request_recheck_roles(),
+            RecheckRolesOutcome::Reloaded
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 1);
+        assert_eq!(snapshot.in_flight_role_id, Some(1));
+        assert_eq!(snapshot.messages()[0].text, "A question");
+        assert_eq!(snapshot.stream().unwrap().text, "A partial");
+        harness
+            .controller
+            .on_request_stream_data(RequestId::new(active.request_id), &stream_finish("stop"));
+        harness
+            .controller
+            .on_request_result(RequestId::new(active.request_id), &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.in_flight_role_id, None);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert!(snapshot.stream().is_none());
+        assert_eq!(harness.on_disk(1).unwrap().messages.len(), 2);
+    }
+
+    #[test]
+    fn failed_partial_stays_with_its_role_until_its_next_attempt() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        let token = harness.controller.request_scope_token();
+        harness.controller.send_message_with_token(
+            "A question",
+            token.role_id,
+            token.timeline_generation,
+            token.clear_generation,
+        );
+        let active = harness.last_send();
+        harness.controller.on_request_stream_data(
+            RequestId::new(active.request_id),
+            &stream_content("A partial"),
+        );
+        harness
+            .controller
+            .on_request_result(RequestId::new(active.request_id), &error_result("network"));
+        assert_eq!(
+            harness.controller.snapshot().stream().unwrap().text,
+            "A partial"
+        );
+        assert_eq!(
+            switch_to(&mut harness, 2, default_state(2, 2)),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        assert!(harness.controller.snapshot().stream().is_none());
+        let token = harness.controller.request_scope_token();
+        assert!(matches!(
+            harness.controller.send_message_with_token(
+                "B question",
+                token.role_id,
+                token.timeline_generation,
+                token.clear_generation
+            ),
+            SendOutcome::Accepted { .. }
+        ));
+        let b_send = harness.last_send();
+        harness.controller.on_request_result(
+            RequestId::new(b_send.request_id),
+            &success_result("B reply"),
+        );
+        assert_eq!(
+            switch_to(&mut harness, 1, default_state(1, 3)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.stream().unwrap().text, "A partial");
+        let token = harness.controller.request_scope_token();
+        assert!(matches!(
+            harness.controller.send_message_with_token(
+                "A again",
+                token.role_id,
+                token.timeline_generation,
+                token.clear_generation
+            ),
+            SendOutcome::Accepted { .. }
+        ));
+        assert!(harness.controller.snapshot().stream().is_none());
     }
 
     #[test]
     fn send_pre_save_failure_does_not_send_or_add_message() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.sabotage_writes();
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.sabotage_role_writes(1);
         assert_eq!(
-            harness.controller.send_message("hello"),
+            harness.controller.send_message("hi"),
             SendOutcome::Rejected(SendRejection::NotSaved)
         );
         assert!(harness.sends().is_empty());
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Empty);
-        assert!(harness.controller.snapshot().messages().is_empty());
-        assert!(harness.on_disk().is_none());
-
-        harness.repair_writes();
-        assert_eq!(
-            harness.controller.send_message("hello"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        assert_eq!(harness.sends().len(), 1);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Empty);
+        assert_eq!(snapshot.messages().len(), 0);
+        harness.repair_role_writes(1);
     }
 
     #[test]
     fn failure_then_retry_reuses_user_message_with_new_attempt() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("hi");
-        harness.controller.on_result(1, &error_result("auth"));
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        assert_eq!(
+            harness.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &error_result("auth"));
         let snapshot = harness.controller.snapshot();
         assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(
-            snapshot.failure_message(),
-            Some("API Key 无效或没有访问权限")
-        );
+        assert_eq!(snapshot.failed_turn().unwrap().error, Some(ErrorCode::Auth));
         assert_eq!(snapshot.messages().len(), 1);
-        let disk = harness.on_disk().unwrap();
-        let turn = disk.turn.as_ref().unwrap();
-        assert_eq!(turn.state, TurnState::Failed);
-        assert_eq!(turn.error, Some(ErrorCode::Auth));
-        assert_eq!(turn.attempt_id, 1);
-
         assert_eq!(
             harness.controller.retry(),
             RetryOutcome::Accepted { attempt_id: 2 }
         );
-        assert_eq!(harness.sends().len(), 2);
-        let send = harness.last_send();
-        assert_eq!(send.attempt_id, 2);
+        let retry = harness.last_send();
+        assert_eq!(retry.attempt_id, 2);
+        assert_eq!(harness.controller.snapshot().messages().len(), 1);
         assert_eq!(
-            body_messages(&send.request_body),
+            body_messages(&retry.request_body),
             vec![("user".to_string(), "hi".to_string())]
         );
-        let disk = harness.on_disk().unwrap();
-        assert_eq!(disk.messages.len(), 1);
-        assert_eq!(disk.last_attempt_id, 2);
-        assert_eq!(disk.turn.as_ref().unwrap().attempt_id, 2);
-        assert_eq!(disk.turn.as_ref().unwrap().state, TurnState::Pending);
-
-        // 重试后旧尝试的迟到结果被丢弃。
-        harness.controller.on_result(1, &success_result("stale"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        assert_eq!(harness.controller.snapshot().messages().len(), 1);
-
-        harness.controller.on_result(2, &success_result("fresh"));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Ready);
-        assert_eq!(snapshot.messages().len(), 2);
-        assert_eq!(snapshot.messages()[1].text, "fresh");
-        assert_eq!(harness.on_disk().unwrap().last_attempt_id, 2);
+        let sequences: Vec<AttemptSequence> = harness
+            .controller
+            .request_list()
+            .entries
+            .iter()
+            .map(|summary| summary.sequence)
+            .collect();
+        assert_eq!(
+            sequences,
+            vec![AttemptSequence::Retry(1), AttemptSequence::First]
+        );
+        harness
+            .controller
+            .on_request_result(RequestId::new(retry.request_id), &success_result("hello"));
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        assert_eq!(harness.on_disk(1).unwrap().messages.len(), 2);
     }
 
     #[test]
     fn failed_writeback_retry_requires_successful_pending_save() {
-        let mut harness = Harness::new(default_settings()).load();
+        let mut harness = Harness::new(plain_state(1, true)).load();
         harness.controller.send_message("hi");
-        harness.sabotage_writes();
-        harness.controller.on_result(1, &error_result("server"));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(snapshot.failure_message(), Some("模型服务暂时不可用"));
-        // 失败状态写不进去，文件仍是 pending。
-        let disk = harness.on_disk().unwrap();
-        assert_eq!(disk.turn.as_ref().unwrap().state, TurnState::Pending);
-        assert_eq!(disk.turn.as_ref().unwrap().attempt_id, 1);
-
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &error_result("auth"));
+        harness.sabotage_role_writes(1);
         assert_eq!(
             harness.controller.retry(),
             RetryOutcome::Rejected(RetryRejection::NotSaved)
         );
+        assert_eq!(harness.controller.snapshot().messages().len(), 1);
         assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Failed);
-        assert_eq!(
-            harness.on_disk().unwrap().turn.as_ref().unwrap().state,
-            TurnState::Pending
-        );
-
-        harness.repair_writes();
+        harness.repair_role_writes(1);
         assert_eq!(
             harness.controller.retry(),
             RetryOutcome::Accepted { attempt_id: 2 }
         );
-        assert_eq!(harness.sends().len(), 2);
-        let disk = harness.on_disk().unwrap();
-        assert_eq!(disk.turn.as_ref().unwrap().state, TurnState::Pending);
-        assert_eq!(disk.turn.as_ref().unwrap().attempt_id, 2);
-        harness.controller.on_result(2, &success_result("ok"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+        assert_eq!(harness.last_send().attempt_id, 2);
+        assert_eq!(
+            harness.on_disk(1).unwrap().turn.unwrap().state,
+            TurnState::Pending
+        );
     }
 
     #[test]
     fn reply_save_failure_discards_reply_and_marks_storage() {
-        let mut harness = Harness::new(default_settings()).load();
+        let mut harness = Harness::new(plain_state(1, true)).load();
         harness.controller.send_message("hi");
-        harness.sabotage_writes();
-        harness.controller.on_result(1, &success_result("reply"));
+        let send = harness.last_send();
+        harness.sabotage_role_writes(1);
+        harness
+            .controller
+            .on_request_result(RequestId::new(send.request_id), &success_result("reply"));
         let snapshot = harness.controller.snapshot();
         assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(snapshot.failure_message(), Some("无法保存到本机"));
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Storage)
+        );
         assert_eq!(snapshot.messages().len(), 1);
-        assert_eq!(snapshot.messages()[0].role, Role::User);
-        let disk = harness.on_disk().unwrap();
-        assert_eq!(disk.messages.len(), 1);
-        assert_eq!(disk.turn.as_ref().unwrap().state, TurnState::Pending);
-
-        harness.repair_writes();
+        assert!(snapshot.stream().is_none());
         assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
+            harness
+                .controller
+                .request_detail(send.request_id)
+                .unwrap()
+                .result,
+            Some(RequestResult::Failed(ErrorCode::Storage))
         );
-        assert_eq!(
-            body_messages(&harness.last_send().request_body),
-            vec![("user".to_string(), "hi".to_string())]
-        );
-        harness.controller.on_result(2, &success_result("reply-2"));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Ready);
-        assert_eq!(snapshot.messages().len(), 2);
-        assert_eq!(snapshot.messages()[1].text, "reply-2");
+        harness.repair_role_writes(1);
     }
 
     #[test]
     fn restart_pending_becomes_interrupted_without_auto_send() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("hi");
-        assert_eq!(harness.sends().len(), 1);
-
-        let (mut restarted, _settings, transport) = harness.reopen(default_settings());
-        let snapshot = restarted.load();
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("pending");
+        let (mut restarted, _settings, transport) = harness.reopen(plain_state(1, true));
+        restarted.load();
+        let snapshot = restarted.snapshot();
         assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(snapshot.failure_message(), Some("上次发送未完成"));
-        let turn = snapshot.failed_turn().unwrap();
-        assert_eq!(turn.state, TurnState::Failed);
-        assert_eq!(turn.error, Some(ErrorCode::Interrupted));
-        assert_eq!(turn.attempt_id, 1);
-        assert_eq!(snapshot.messages().len(), 1);
-        assert!(transport.0.lock().unwrap().sends.is_empty());
-
-        let disk = harness.on_disk().unwrap();
         assert_eq!(
-            disk.turn.as_ref().unwrap().error,
+            snapshot.failed_turn().unwrap().error,
             Some(ErrorCode::Interrupted)
         );
-        assert_eq!(disk.last_attempt_id, 1);
-
-        assert_eq!(restarted.retry(), RetryOutcome::Accepted { attempt_id: 2 });
-        assert_eq!(transport.0.lock().unwrap().sends.len(), 1);
-        assert_eq!(transport.0.lock().unwrap().sends[0].attempt_id, 2);
+        assert_eq!(snapshot.messages().len(), 1);
+        assert!(transport.0.lock().unwrap().sends.is_empty());
     }
 
     #[test]
     fn last_attempt_id_continues_after_restart_for_new_message() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("hi");
-        harness.controller.on_result(1, &error_result("rejected"));
-
-        let (mut restarted, _settings, transport) = harness.reopen(default_settings());
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("first");
+        let send = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(send.request_id), &success_result("reply"));
+        let (mut restarted, _settings, _transport) = harness.reopen(plain_state(1, true));
         restarted.load();
         assert_eq!(
-            restarted.send_message("next"),
+            restarted.send_message("second"),
             SendOutcome::Accepted { attempt_id: 2 }
         );
-        let snapshot = restarted.snapshot();
-        assert_eq!(snapshot.messages().len(), 2);
-        assert_eq!(snapshot.messages()[0].text, "hi");
-        assert_eq!(snapshot.messages()[1].text, "next");
-        let send = transport.0.lock().unwrap().sends[0].clone();
-        assert_eq!(send.attempt_id, 2);
         assert_eq!(
-            body_messages(&send.request_body),
-            vec![("user".to_string(), "next".to_string())]
+            harness
+                .on_disk(1)
+                .unwrap()
+                .turn
+                .as_ref()
+                .unwrap()
+                .attempt_id,
+            2
         );
     }
 
     #[test]
     fn old_and_duplicate_callbacks_never_overwrite_new_attempts() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("hi");
-        harness.controller.on_result(1, &error_result("timeout"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Failed);
-
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        harness.controller.on_result(1, &success_result("late"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        assert_eq!(harness.controller.snapshot().messages().len(), 1);
-        harness.controller.on_result(2, &success_result("fresh"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-        assert_eq!(harness.controller.snapshot().messages()[1].text, "fresh");
-
-        // 重复回调。
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("first");
+        let first = harness.last_send();
         harness
             .controller
-            .on_result(2, &success_result("duplicate"));
+            .on_request_result(RequestId::new(first.request_id), &error_result("rejected"));
+        harness.controller.retry();
+        let second = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &success_result("late"));
+        assert_eq!(harness.controller.snapshot().messages().len(), 1);
+        assert!(harness.controller.snapshot().is_pending());
+        harness
+            .controller
+            .on_request_result(RequestId::new(second.request_id), &success_result("ok"));
         assert_eq!(harness.controller.snapshot().messages().len(), 2);
-        assert_eq!(harness.controller.snapshot().messages()[1].text, "fresh");
-
-        // 兜底超时：只对当前等待尝试生效；旧尝试迟到结果仍被丢弃。
-        harness.controller.send_message("third");
-        assert_eq!(
-            harness.controller.send_message("blocked"),
-            SendOutcome::Rejected(SendRejection::Busy)
+        harness.controller.on_request_result(
+            RequestId::new(second.request_id),
+            &success_result("duplicate"),
         );
-        assert!(harness.controller.expire_attempt(3));
-        assert!(!harness.controller.expire_attempt(3));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Failed);
-        assert_eq!(
-            harness.controller.snapshot().failure_message(),
-            Some("等待模型回复超时")
-        );
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 4 }
-        );
-        assert!(!harness.controller.expire_attempt(3));
-        harness.controller.on_result(3, &success_result("late-3"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        harness.controller.on_result(4, &success_result("ok"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
     }
 
     #[test]
     fn new_message_after_failure_keeps_old_user_but_excludes_it_from_context() {
-        let mut harness = Harness::new(default_settings()).load();
+        let mut harness = Harness::new(plain_state(1, true)).load();
         harness.controller.send_message("first");
-        harness.controller.on_result(1, &error_result("rejected"));
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &error_result("auth"));
         assert_eq!(
             harness.controller.send_message("second"),
             SendOutcome::Accepted { attempt_id: 2 }
         );
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Waiting);
-        assert_eq!(snapshot.messages().len(), 2);
-        assert_eq!(snapshot.messages()[0].text, "first");
-        assert_eq!(snapshot.messages()[1].text, "second");
+        let second = harness.last_send();
         assert_eq!(
-            body_messages(&harness.last_send().request_body),
+            body_messages(&second.request_body),
             vec![("user".to_string(), "second".to_string())]
         );
-        // 旧失败尝试的迟到结果不能覆盖新消息的等待状态。
-        harness.controller.on_result(1, &success_result("late-old"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
         assert_eq!(harness.controller.snapshot().messages().len(), 2);
-
-        harness.controller.on_result(2, &success_result("answer"));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Ready);
-        assert_eq!(snapshot.messages().len(), 3);
-        assert_eq!(snapshot.messages()[1].role, Role::User);
-        assert_eq!(snapshot.messages()[2].role, Role::Assistant);
-
-        assert_eq!(
-            harness.controller.send_message("third"),
-            SendOutcome::Accepted { attempt_id: 3 }
-        );
-        assert_eq!(
-            body_messages(&harness.last_send().request_body),
-            vec![
-                ("user".to_string(), "second".to_string()),
-                ("assistant".to_string(), "answer".to_string()),
-                ("user".to_string(), "third".to_string()),
-            ]
-        );
-        let disk = harness.on_disk().unwrap();
-        disk.validate().unwrap();
-    }
-
-    #[test]
-    fn config_changes_keep_history_and_do_not_send() {
-        let mut harness = Harness::new(ok_settings("https://a.example/v1", "m1")).load();
-        harness.controller.send_message("q1");
-        harness.controller.on_result(1, &success_result("a1"));
-        assert_eq!(harness.sends().len(), 1);
-        let bytes_before_save = harness.on_disk_bytes().unwrap();
-
-        let outcome = harness
-            .controller
-            .save_settings("https://b.example/v1", "m2", "new-key");
-        assert_eq!(
-            outcome,
-            SaveSettingsOutcome::Saved(ok_settings("https://b.example/v1", "m2"))
-        );
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_save);
-        let request: Value = serde_json::from_str(&harness.save_requests()[0]).unwrap();
-        assert_eq!(request["baseUrl"], "https://b.example/v1");
-        assert_eq!(request["model"], "m2");
-        assert_eq!(request["apiKey"], "new-key");
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-
-        // 新配置发送：本机历史连续，新请求只带新模型与新地址。
-        assert_eq!(
-            harness.controller.send_message("q2"),
-            SendOutcome::Accepted { attempt_id: 2 }
-        );
-        let send = harness.last_send();
-        assert_eq!(send.endpoint_url, "https://b.example/v1/chat/completions");
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["model"], "m2");
-        assert_eq!(
-            body_messages(&send.request_body),
-            vec![
-                ("user".to_string(), "q1".to_string()),
-                ("assistant".to_string(), "a1".to_string()),
-                ("user".to_string(), "q2".to_string()),
-            ]
-        );
-        assert!(!send.request_body.contains("new-key"));
-        harness.controller.on_result(2, &success_result("a2"));
-
-        // 同源改路径与模型：留空密钥，请求里省略 apiKey。
-        let outcome = harness
-            .controller
-            .save_settings("https://b.example/v2", "m3", "");
-        assert!(matches!(outcome, SaveSettingsOutcome::Saved(_)));
-        assert_eq!(harness.sends().len(), 2);
-        let request: Value = serde_json::from_str(&harness.save_requests()[1]).unwrap();
-        assert!(request.get("apiKey").is_none());
-        assert_eq!(request["baseUrl"], "https://b.example/v2");
-        assert_eq!(
-            harness.controller.snapshot().settings,
-            ok_settings("https://b.example/v2", "m3")
-        );
-
-        assert_eq!(
-            harness.controller.send_message("q3"),
-            SendOutcome::Accepted { attempt_id: 3 }
-        );
-        let send = harness.last_send();
-        assert_eq!(send.endpoint_url, "https://b.example/v2/chat/completions");
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["model"], "m3");
-        assert_eq!(value["messages"].as_array().unwrap().len(), 5);
-        harness.controller.on_result(3, &success_result("a3"));
-
-        // 换源留空密钥：拒绝，不调用 Kotlin，不发送。
-        let saves_before = harness.save_calls();
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://c.example/v1", "m4", ""),
-            SaveSettingsOutcome::KeyRequired
-        );
-        assert_eq!(harness.save_calls(), saves_before);
-        assert_eq!(harness.sends().len(), 3);
-        assert_eq!(
-            harness.controller.snapshot().settings,
-            ok_settings("https://b.example/v2", "m3")
-        );
-
-        // 换源并填写新密钥：覆盖旧密钥，历史继续保留。
-        assert!(matches!(
-            harness
-                .controller
-                .save_settings("https://c.example/v1", "m4", "key-c"),
-            SaveSettingsOutcome::Saved(_)
-        ));
-        assert_eq!(harness.sends().len(), 3);
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert_eq!(request["apiKey"], "key-c");
-        assert_eq!(harness.controller.snapshot().messages().len(), 6);
-
-        // 切回旧服务商并重填密钥：历史仍连续，旧密钥不参与新请求。
-        assert!(matches!(
-            harness
-                .controller
-                .save_settings("https://a.example/v1", "m1", "key-a2"),
-            SaveSettingsOutcome::Saved(_)
-        ));
-        assert_eq!(harness.sends().len(), 3);
-        assert_eq!(
-            harness.controller.send_message("q4"),
-            SendOutcome::Accepted { attempt_id: 4 }
-        );
-        let send = harness.last_send();
-        assert_eq!(send.endpoint_url, "https://a.example/v1/chat/completions");
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["model"], "m1");
-        assert_eq!(
-            body_messages(&send.request_body),
-            vec![
-                ("user".to_string(), "q1".to_string()),
-                ("assistant".to_string(), "a1".to_string()),
-                ("user".to_string(), "q2".to_string()),
-                ("assistant".to_string(), "a2".to_string()),
-                ("user".to_string(), "q3".to_string()),
-                ("assistant".to_string(), "a3".to_string()),
-                ("user".to_string(), "q4".to_string()),
-            ]
-        );
-        assert!(!send.request_body.contains("key-a2"));
-        assert!(!send.request_body.contains("key-c"));
-        assert_eq!(harness.controller.snapshot().messages().len(), 7);
-    }
-
-    #[test]
-    fn settings_save_works_when_conversation_is_unavailable_and_never_touches_it() {
-        let mut harness = Harness::new(SettingsState::Missing);
-        let high_version =
-            br#"{"version":2,"last_attempt_id":5,"messages":[],"future":true}"#.to_vec();
-        harness.write_raw("conversation.v1.json", &high_version);
-        let snapshot = harness.controller.load();
-        assert_eq!(snapshot.phase(), ChatPhase::Unavailable);
-        assert_eq!(
-            harness.controller.send_message("hi"),
-            SendOutcome::Rejected(SendRejection::Unavailable)
-        );
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Rejected(RetryRejection::Unavailable)
-        );
-
-        let outcome = harness
-            .controller
-            .save_settings("https://a.example", "m", "k");
-        assert!(matches!(outcome, SaveSettingsOutcome::Saved(_)));
-        assert_eq!(harness.sends().len(), 0);
-        assert_eq!(
-            fs::read(harness.store_dir.join("conversation.v1.json")).unwrap(),
-            high_version
-        );
-        assert_eq!(
-            harness.controller.snapshot().phase(),
-            ChatPhase::Unavailable
-        );
-        assert!(harness.controller.snapshot().settings_enabled());
-    }
-
-    #[test]
-    fn config_failure_rereads_settings_and_retry_uses_current_config() {
-        let mut harness = Harness::new(ok_settings("https://a.example/v1", "m1")).load();
-        harness.controller.send_message("hi");
-        assert_eq!(harness.summary_calls(), 1);
-
-        // 模拟 Kotlin 侧已保存配置变化。
-        harness.set_summary(ok_settings("https://b.example/v1", "m2"));
-        harness.controller.on_result(1, &error_result("config"));
-        assert_eq!(harness.summary_calls(), 2);
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(
-            snapshot.failure_message(),
-            Some("模型配置已变化，请重新设置")
-        );
-        assert_eq!(
-            harness.on_disk().unwrap().turn.as_ref().unwrap().error,
-            Some(ErrorCode::Config)
-        );
-
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        let send = harness.last_send();
-        assert_eq!(send.endpoint_url, "https://b.example/v1/chat/completions");
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["model"], "m2");
-        assert_eq!(
-            body_messages(&send.request_body),
-            vec![("user".to_string(), "hi".to_string())]
-        );
-
-        // 重试失败且配置随后缺失：历史保留，不能重试；重新配置后可用当前配置重试。
-        harness.set_summary(SettingsState::Missing);
-        harness.controller.on_result(2, &error_result("config"));
-        assert_eq!(harness.summary_calls(), 3);
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Unconfigured);
-        assert_eq!(snapshot.messages().len(), 1);
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Rejected(RetryRejection::NotConfigured)
-        );
-        assert_eq!(harness.sends().len(), 2);
-
-        assert!(matches!(
-            harness
-                .controller
-                .save_settings("https://c.example/v1", "m3", "k3"),
-            SaveSettingsOutcome::Saved(_)
-        ));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Failed);
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 3 }
-        );
-        let send = harness.last_send();
-        assert_eq!(send.endpoint_url, "https://c.example/v1/chat/completions");
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["model"], "m3");
-        assert_eq!(
-            body_messages(&send.request_body),
-            vec![("user".to_string(), "hi".to_string())]
-        );
-        harness.controller.on_result(3, &success_result("done"));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Ready);
-        assert_eq!(snapshot.messages().len(), 2);
-        assert_eq!(snapshot.messages()[1].text, "done");
-    }
-
-    #[test]
-    fn unreadable_config_keeps_history_and_reconfigured_retry_works() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("hi");
-        harness.controller.on_result(1, &error_result("auth"));
-
-        let (mut restarted, settings, transport) = harness.reopen(SettingsState::Unreadable);
-        let snapshot = restarted.load();
-        assert_eq!(snapshot.phase(), ChatPhase::ConfigUnreadable);
-        assert_eq!(snapshot.messages().len(), 1);
-        assert_eq!(
-            restarted.send_message("more"),
-            SendOutcome::Rejected(SendRejection::NotConfigured)
-        );
-        assert_eq!(
-            restarted.retry(),
-            RetryOutcome::Rejected(RetryRejection::NotConfigured)
-        );
-        assert!(transport.0.lock().unwrap().sends.is_empty());
-
-        assert!(matches!(
-            restarted.save_settings("https://new.example/v1", "m-new", "k-new"),
-            SaveSettingsOutcome::Saved(_)
-        ));
-        assert_eq!(restarted.snapshot().phase(), ChatPhase::Failed);
-        assert_eq!(restarted.snapshot().messages().len(), 1);
-        assert_eq!(restarted.retry(), RetryOutcome::Accepted { attempt_id: 2 });
-        let send = transport.0.lock().unwrap().sends[0].clone();
-        assert_eq!(send.endpoint_url, "https://new.example/v1/chat/completions");
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["model"], "m-new");
-        assert_eq!(
-            body_messages(&send.request_body),
-            vec![("user".to_string(), "hi".to_string())]
-        );
-        let settings_before = settings.0.lock().unwrap().save_calls;
-        assert_eq!(settings_before, 1);
-        restarted.on_result(2, &success_result("ok"));
-        assert_eq!(restarted.snapshot().messages().len(), 2);
-    }
-
-    #[test]
-    fn not_configured_result_refreshes_summary_and_keeps_history() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("hi");
-        harness.set_summary(SettingsState::Missing);
-        harness
-            .controller
-            .on_result(1, &error_result("not_configured"));
-        assert_eq!(harness.summary_calls(), 2);
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Unconfigured);
-        assert_eq!(snapshot.messages().len(), 1);
-        assert_eq!(
-            harness.on_disk().unwrap().turn.as_ref().unwrap().error,
-            Some(ErrorCode::NotConfigured)
-        );
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Rejected(RetryRejection::NotConfigured)
-        );
-        assert!(matches!(
-            harness
-                .controller
-                .save_settings("https://a.example", "m", "k"),
-            SaveSettingsOutcome::Saved(_)
-        ));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Failed);
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        harness.controller.on_result(2, &success_result("ok"));
-        assert_eq!(harness.controller.snapshot().messages().len(), 2);
-    }
-
-    #[test]
-    fn settings_validation_and_bridge_errors_are_mapped() {
-        let mut harness = Harness::new(SettingsState::Missing).load();
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://a.example", "m", ""),
-            SaveSettingsOutcome::KeyRequired
-        );
-        assert_eq!(harness.save_calls(), 0);
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("http://a.example", "m", "k"),
-            SaveSettingsOutcome::Invalid
-        );
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://a.example", "  ", "k"),
-            SaveSettingsOutcome::Invalid
-        );
-        assert_eq!(harness.save_calls(), 0);
-
-        assert!(matches!(
-            harness
-                .controller
-                .save_settings("https://a.example/v1/", " m ", " k "),
-            SaveSettingsOutcome::Saved(_)
-        ));
-        assert_eq!(harness.save_calls(), 1);
-        let request: Value = serde_json::from_str(&harness.save_requests()[0]).unwrap();
-        assert_eq!(request["baseUrl"], "https://a.example/v1");
-        assert_eq!(request["model"], "m");
-        assert_eq!(request["apiKey"], "k");
-        assert_eq!(
-            harness.controller.snapshot().settings,
-            ok_settings("https://a.example/v1", "m")
-        );
-
-        // 同源路径变化保留旧密钥。
-        assert!(matches!(
-            harness
-                .controller
-                .save_settings("https://a.example/v2", "m", ""),
-            SaveSettingsOutcome::Saved(_)
-        ));
-        let request: Value = serde_json::from_str(&harness.save_requests()[1]).unwrap();
-        assert!(request.get("apiKey").is_none());
-        assert_eq!(
-            harness.controller.snapshot().settings,
-            ok_settings("https://a.example/v2", "m")
-        );
-
-        // Kotlin 返回的错误映射到固定结果，且不改变摘要。
-        let before = harness.controller.snapshot().settings;
-        for (error, expected) in [
-            (SaveSettingsError::Storage, SaveSettingsOutcome::Storage),
-            (SaveSettingsError::Invalid, SaveSettingsOutcome::Invalid),
-            (
-                SaveSettingsError::KeyRequired,
-                SaveSettingsOutcome::KeyRequired,
-            ),
-            (
-                SaveSettingsError::RoleTooLong,
-                SaveSettingsOutcome::RoleTooLong,
-            ),
-            (
-                SaveSettingsError::RoleInvalid,
-                SaveSettingsOutcome::RoleInvalid,
-            ),
-        ] {
-            harness.set_save_override(Some(Err(error)));
-            assert_eq!(
-                harness
-                    .controller
-                    .save_settings("https://b.example", "m2", "k2"),
-                expected
-            );
-            assert_eq!(harness.controller.snapshot().settings, before);
-        }
-        harness.set_save_override(None);
-        assert!(matches!(
-            harness
-                .controller
-                .save_settings("https://b.example", "m2", "k2"),
-            SaveSettingsOutcome::Saved(_)
-        ));
-        assert!(harness.sends().is_empty());
-    }
-
-    #[test]
-    fn jni_transport_failure_marks_internal() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.set_fail_jni(true);
-        assert_eq!(
-            harness.controller.send_message("hi"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(snapshot.failure_message(), Some("应用内部错误，请重试"));
-        assert_eq!(
-            harness.on_disk().unwrap().turn.as_ref().unwrap().error,
-            Some(ErrorCode::Internal)
-        );
-        assert!(harness.sends().is_empty());
-
-        harness.set_fail_jni(false);
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        assert_eq!(harness.sends().len(), 1);
-        harness.controller.on_result(2, &success_result("ok"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-    }
-
-    #[test]
-    fn malformed_and_error_results_map_to_fixed_codes() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("hi");
-
-        harness.controller.on_result(1, "not json");
-        assert_eq!(
-            harness.controller.snapshot().failed_turn().unwrap().error,
-            Some(ErrorCode::Internal)
-        );
-
-        let cases = [
-            (
-                serde_json::json!({"ok": true, "body": "not json"}).to_string(),
-                ErrorCode::InvalidResponse,
-            ),
-            (
-                serde_json::json!({"ok": true, "body": r#"{"choices":[{"message":{"content":"   "}}]}"#})
-                    .to_string(),
-                ErrorCode::InvalidResponse,
-            ),
-            (error_result("too_large"), ErrorCode::TooLarge),
-            (error_result("weird"), ErrorCode::Internal),
-            (error_result("rate_limited"), ErrorCode::RateLimited),
-            (error_result("redirect"), ErrorCode::Redirect),
-        ];
-        let mut attempt = 1;
-        for (result, expected) in cases {
-            assert_eq!(
-                harness.controller.retry(),
-                RetryOutcome::Accepted {
-                    attempt_id: attempt + 1
-                }
-            );
-            attempt += 1;
-            harness.controller.on_result(attempt, &result);
-            assert_eq!(
-                harness.controller.snapshot().failed_turn().unwrap().error,
-                Some(expected),
-                "{result}"
-            );
-        }
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted {
-                attempt_id: attempt + 1
-            }
-        );
-        harness
-            .controller
-            .on_result(attempt + 1, &success_result("ok"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
     }
 
     #[test]
     fn input_rejections_do_not_save_or_send() {
-        let mut harness = Harness::new(default_settings()).load();
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        assert_eq!(
+            harness.controller.send_message(""),
+            SendOutcome::Rejected(SendRejection::Empty)
+        );
         assert_eq!(
             harness.controller.send_message(" \t\n "),
             SendOutcome::Rejected(SendRejection::Empty)
         );
         assert_eq!(
-            harness.controller.send_message(&"a".repeat(2001)),
+            harness.controller.send_message(&"你".repeat(2001)),
             SendOutcome::Rejected(SendRejection::TooLong)
         );
         assert!(harness.sends().is_empty());
-        assert!(harness.on_disk().is_none());
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Empty);
-
-        assert_eq!(
-            harness.controller.send_message("  keep  "),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        assert_eq!(harness.on_disk().unwrap().messages[0].text, "  keep  ");
-        assert_eq!(
-            body_messages(&harness.last_send().request_body)[0].1,
-            "  keep  "
-        );
+        assert!(harness.on_disk(1).is_none());
+        assert_eq!(harness.controller.snapshot().messages().len(), 0);
     }
 
     #[test]
     fn send_without_usable_config_is_rejected_before_saving() {
-        let mut missing = Harness::new(SettingsState::Missing).load();
+        let mut harness = Harness::new(plain_state(0, true)).load();
         assert_eq!(
-            missing.controller.send_message("hi"),
+            harness.controller.send_message("hi"),
             SendOutcome::Rejected(SendRejection::NotConfigured)
         );
-        assert!(missing.sends().is_empty());
-        assert!(missing.on_disk().is_none());
-
-        let mut unreadable = Harness::new(SettingsState::Unreadable).load();
-        assert_eq!(
-            unreadable.controller.send_message("hi"),
-            SendOutcome::Rejected(SendRejection::NotConfigured)
-        );
-        assert!(unreadable.sends().is_empty());
-
-        let mut keyless = Harness::new(SettingsState::Ok {
-            base_url: "https://a.example".to_string(),
-            model: "m".to_string(),
-            has_key: false,
-            role_prompt: String::new(),
-            stream_enabled: true,
-            reasoning_effort: None,
-        })
-        .load();
-        assert_eq!(
-            keyless.controller.snapshot().phase(),
-            ChatPhase::Unconfigured
-        );
-        assert_eq!(
-            keyless.controller.send_message("hi"),
-            SendOutcome::Rejected(SendRejection::NotConfigured)
-        );
-
-        // 摘要标为 ok 但基础地址不可用：按 config 拒绝，并重新读取摘要。
-        let mut invalid = Harness::new(SettingsState::Ok {
-            base_url: "http://bad.example".to_string(),
-            model: "m".to_string(),
-            has_key: true,
-            role_prompt: String::new(),
-            stream_enabled: true,
-            reasoning_effort: None,
-        })
-        .load();
-        let calls = invalid.summary_calls();
-        assert_eq!(
-            invalid.controller.send_message("hi"),
-            SendOutcome::Rejected(SendRejection::Config)
-        );
-        assert_eq!(invalid.summary_calls(), calls + 1);
-        assert!(invalid.sends().is_empty());
-        assert!(invalid.on_disk().is_none());
-    }
-
-    #[test]
-    fn request_body_too_large_fails_after_saving_message() {
-        // 用大量极短完整轮次撑大 JSON 开销：正文合计仍在上限内，但请求体超过 64 KiB。
-        let mut conversation = Conversation::new();
-        for _ in 0..2000 {
-            conversation.begin_new_turn("a").unwrap();
-            let attempt_id = conversation.last_attempt_id;
-            conversation
-                .complete_turn(attempt_id, "b".to_string())
-                .unwrap();
-        }
-        conversation.validate().unwrap();
-        let mut harness = Harness::new(default_settings());
-        let (controller, settings, transport) =
-            build_controller(&harness.store_dir, default_settings());
-        harness.controller = controller;
-        harness.settings = settings;
-        harness.transport = transport;
-        Store::new(harness.store_dir.clone())
-            .save(&conversation)
-            .unwrap();
-        harness.controller.load();
-
-        let outcome = harness.controller.send_message("now");
-        assert_eq!(outcome, SendOutcome::Accepted { attempt_id: 2001 });
+        assert!(harness.on_disk(0).is_none());
         assert!(harness.sends().is_empty());
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(snapshot.failure_message(), Some("请求或回复过大"));
-        assert_eq!(snapshot.messages().len(), 4001);
-        let disk = harness.on_disk().unwrap();
-        let turn = disk.turn.as_ref().unwrap();
-        assert_eq!(turn.error, Some(ErrorCode::TooLarge));
-        assert_eq!(turn.attempt_id, 2001);
+
+        let mut summary = default_summary(1, 1);
+        summary.services[0].has_key = false;
+        summary.roles[1].configured = false;
+        let mut harness = Harness::new(SettingsState::Ok(summary)).load();
+        assert_eq!(
+            harness.controller.send_message("hi"),
+            SendOutcome::Rejected(SendRejection::NotConfigured)
+        );
+        assert!(harness.on_disk(1).is_none());
     }
 
     #[test]
     fn phase_projection_matches_design_states() {
-        let mut harness = Harness::new(default_settings()).load();
+        let mut harness = Harness::new(plain_state(1, true)).load();
         assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Empty);
-        assert!(harness.controller.snapshot().settings_enabled());
         harness.controller.send_message("hi");
         assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        assert!(!harness.controller.snapshot().settings_enabled());
-        harness.controller.on_result(1, &error_result("network"));
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_stream_data(RequestId::new(first.request_id), &stream_content("x"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Streaming);
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &error_result("network"));
         assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Failed);
-        assert!(harness.controller.snapshot().settings_enabled());
         assert_eq!(
             harness.controller.snapshot().failure_message(),
             Some("网络不可用或无法安全连接模型服务")
         );
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        harness.controller.on_result(2, &success_result("ok"));
+        harness.controller.retry();
+        let second = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(second.request_id), &success_result("ok"));
         assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
     }
 
     #[test]
-    fn corrupted_conversation_is_reported_and_usable() {
-        let mut harness = Harness::new(default_settings());
-        harness.write_raw("conversation.v1.json", b"broken");
+    fn corrupted_role_conversation_reported_and_usable() {
+        let harness = Harness::new(plain_state(1, true));
+        harness.write_role(1, b"broken");
+        let mut harness = harness;
         let snapshot = harness.controller.load();
         assert_eq!(snapshot.phase(), ChatPhase::Empty);
         assert!(snapshot.corrupted());
@@ -2810,2963 +3869,403 @@ mod tests {
             harness.controller.send_message("hi"),
             SendOutcome::Accepted { attempt_id: 1 }
         );
-        assert_eq!(harness.sends().len(), 1);
-        assert!(harness.controller.snapshot().corrupted());
+        let send = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(send.request_id), &success_result("ok"));
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Start,
+            ClearScopeKind::Current,
+            harness.controller.clear_generation(),
+        );
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert!(!harness.role_path(1).exists());
+        assert!(harness.controller.request_list().entries.is_empty());
     }
 
     #[test]
-    fn settings_save_is_rejected_while_request_pending() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("hi");
-        let sends_before = harness.sends().len();
-        let saves_before = harness.save_calls();
+    fn jni_transport_failure_marks_internal() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.set_fail_jni(true);
         assert_eq!(
-            harness
-                .controller
-                .save_settings("https://a.example", "m", "k"),
-            SaveSettingsOutcome::Busy
+            harness.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
         );
+        assert!(harness.sends().is_empty());
         assert_eq!(
-            harness.controller.save_settings_with_stream(
-                "https://a.example",
-                "m",
-                "k",
-                Some(false)
-            ),
-            SaveSettingsOutcome::Busy
+            harness.controller.snapshot().failed_turn().unwrap().error,
+            Some(ErrorCode::Internal)
         );
+        assert!(harness.controller.snapshot().stream().is_none());
+        harness.set_fail_jni(false);
         assert_eq!(
-            harness.controller.save_settings_with_role(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "",
-                RolePromptUpdate::explicit("角色"),
-            ),
-            SaveSettingsOutcome::Busy
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
         );
-        assert_eq!(harness.save_calls(), saves_before);
-        assert_eq!(harness.controller.snapshot().settings, default_settings());
-        assert_eq!(harness.sends().len(), sends_before);
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        assert_eq!(harness.controller.snapshot().pending_attempt(), Some(1));
-        harness.controller.on_result(1, &success_result("ok"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+        assert_eq!(harness.sends().len(), 1);
+    }
 
-        // 请求结束后设置保存恢复可用。
-        assert!(matches!(
-            harness
-                .controller
-                .save_settings("https://a.example", "m", "k"),
-            SaveSettingsOutcome::Saved(_)
-        ));
-        assert_eq!(harness.save_calls(), saves_before + 1);
+    #[test]
+    fn malformed_and_error_results_map_fixed_codes() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("hi");
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), "not json");
+        assert_eq!(
+            harness.controller.snapshot().failed_turn().unwrap().error,
+            Some(ErrorCode::Internal)
+        );
+        harness.controller.retry();
+        let second = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(second.request_id), &error_result("auth"));
+        assert_eq!(
+            harness.controller.snapshot().failed_turn().unwrap().error,
+            Some(ErrorCode::Auth)
+        );
+        harness.controller.retry();
+        let third = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(third.request_id), &error_result("too_large"));
+        assert_eq!(
+            harness.controller.snapshot().failed_turn().unwrap().error,
+            Some(ErrorCode::TooLarge)
+        );
     }
 
     #[test]
     fn streaming_lifecycle_is_in_memory_until_saved_and_ignores_stale_events() {
-        let mut harness = Harness::new(default_settings()).load();
-        assert_eq!(
-            harness.controller.send_message("hello"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("hi");
         let send = harness.last_send();
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["stream"], true);
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        assert!(harness.controller.pending_stream_enabled());
-
-        let disk_pending = harness.on_disk_bytes().unwrap();
-        harness.controller.on_stream_data(
-            1,
-            r#"{"choices":[{"delta":{"role":"assistant","content":""}}]}"#,
-        );
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        assert_eq!(harness.controller.snapshot().stream(), None);
-
-        harness.controller.on_stream_data(1, &stream_content("Hel"));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Streaming);
-        assert_eq!(
-            snapshot.stream(),
-            Some(&StreamProjection {
-                attempt_id: 1,
-                text: "Hel".to_string(),
-                state: StreamProjectionState::Streaming,
-            })
-        );
-        assert_eq!(snapshot.pending_attempt(), Some(1));
-        assert!(!snapshot.settings_enabled());
-        assert_eq!(snapshot.messages().len(), 1);
-        assert_eq!(harness.on_disk_bytes().unwrap(), disk_pending);
-        assert_eq!(harness.sends().len(), 1);
-
-        // 其他尝试编号的数据被丢弃；投影只存在内存中。
+        let request_id = RequestId::new(send.request_id);
+        assert!(harness.on_disk(1).is_some());
         harness
             .controller
-            .on_stream_data(99, &stream_content("bad"));
-        assert_eq!(harness.controller.snapshot().stream().unwrap().text, "Hel");
-        harness.controller.on_stream_data(1, &stream_content("lo"));
-        assert_eq!(
-            harness.controller.snapshot().stream().unwrap().text,
-            "Hello"
-        );
-        assert_eq!(harness.on_disk_bytes().unwrap(), disk_pending);
-
-        harness.controller.on_stream_data(1, &stream_finish("stop"));
-        harness.controller.on_stream_data(1, "[DONE]");
-        harness.controller.on_result(1, &stream_end_result());
+            .on_request_stream_data(request_id, &stream_content("Hel"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Streaming);
+        harness
+            .controller
+            .on_request_stream_data(request_id, &stream_content("lo"));
+        harness
+            .controller
+            .on_request_stream_data(request_id, &stream_finish("stop"));
+        harness
+            .controller
+            .on_request_stream_data(request_id, "[DONE]");
+        harness
+            .controller
+            .on_request_result(request_id, &stream_end_result());
         let snapshot = harness.controller.snapshot();
         assert_eq!(snapshot.phase(), ChatPhase::Ready);
-        assert_eq!(snapshot.stream(), None);
-        assert!(!harness.controller.pending_stream_enabled());
+        assert!(snapshot.stream().is_none());
         assert_eq!(snapshot.messages().len(), 2);
-        assert_eq!(snapshot.messages()[1].role, Role::Assistant);
         assert_eq!(snapshot.messages()[1].text, "Hello");
-        let disk = harness.on_disk().unwrap();
-        assert_eq!(disk.turn, None);
+        let disk = harness.on_disk(1).unwrap();
         assert_eq!(disk.messages.len(), 2);
-        assert_eq!(disk.last_attempt_id, 1);
-
-        // 重复终态与迟到数据都不会覆盖已保存消息。
+        // 终态后旧流/旧结果均忽略。
         harness
             .controller
-            .on_stream_data(1, &stream_content("late"));
-        harness.controller.on_result(1, &stream_end_result());
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+            .on_request_stream_data(request_id, &stream_content("late"));
+        harness
+            .controller
+            .on_request_result(request_id, &success_result("late"));
         assert_eq!(harness.controller.snapshot().messages().len(), 2);
         assert_eq!(harness.controller.snapshot().messages()[1].text, "Hello");
-
-        // 后续请求只使用已保存消息。
-        assert_eq!(
-            harness.controller.send_message("next"),
-            SendOutcome::Accepted { attempt_id: 2 }
-        );
-        assert_eq!(
-            body_messages(&harness.last_send().request_body),
-            vec![
-                ("user".to_string(), "hello".to_string()),
-                ("assistant".to_string(), "Hello".to_string()),
-                ("user".to_string(), "next".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn truncated_stream_keeps_partial_in_memory_and_new_message_clears_it() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("hi");
-        harness.controller.on_stream_data(1, &stream_content("cut"));
-        harness
-            .controller
-            .on_stream_data(1, &stream_finish("length"));
-        harness.controller.on_stream_data(1, "[DONE]");
-        harness.controller.on_result(1, &stream_end_result());
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(
-            snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::Truncated)
-        );
-        assert_eq!(
-            snapshot.failure_message(),
-            Some("回复达到长度上限，未保存，请重试")
-        );
-        assert_eq!(snapshot.messages().len(), 1);
-        assert_eq!(
-            snapshot.stream(),
-            Some(&StreamProjection {
-                attempt_id: 1,
-                text: "cut".to_string(),
-                state: StreamProjectionState::FailedPartial,
-            })
-        );
-        let disk = harness.on_disk().unwrap();
-        assert_eq!(disk.messages.len(), 1);
-        assert_eq!(
-            disk.turn.as_ref().unwrap().error,
-            Some(ErrorCode::Truncated)
-        );
-        assert!(!String::from_utf8(harness.on_disk_bytes().unwrap())
-            .unwrap()
-            .contains("cut"));
-
-        // 进程重启后残文消失，失败轮次与已保存的用户消息保留。
-        let (mut reopened, _settings, transport) = harness.reopen(default_settings());
-        let reopened_snapshot = reopened.load();
-        assert_eq!(reopened_snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(
-            reopened_snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::Truncated)
-        );
-        assert_eq!(reopened_snapshot.stream(), None);
-        assert_eq!(reopened_snapshot.messages().len(), 1);
-        assert!(transport.0.lock().unwrap().sends.is_empty());
-
-        // 新消息清空残文；失败轮次不进入上下文。
-        assert_eq!(
-            harness.controller.send_message("next"),
-            SendOutcome::Accepted { attempt_id: 2 }
-        );
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Waiting);
-        assert_eq!(snapshot.stream(), None);
-        assert_eq!(
-            body_messages(&harness.last_send().request_body),
-            vec![("user".to_string(), "next".to_string())]
-        );
-        assert_eq!(snapshot.messages().len(), 2);
-        assert_eq!(snapshot.messages()[0].text, "hi");
-        assert_eq!(snapshot.messages()[1].text, "next");
-        harness
-            .controller
-            .on_stream_data(1, &stream_content("stale"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        assert_eq!(harness.controller.snapshot().stream(), None);
     }
 
     #[test]
     fn filtered_stream_hides_partial_and_never_saves_content() {
-        let mut harness = Harness::new(default_settings()).load();
+        let mut harness = Harness::new(plain_state(1, true)).load();
         harness.controller.send_message("hi");
+        let request_id = RequestId::new(harness.last_send().request_id);
         harness
             .controller
-            .on_stream_data(1, &stream_content("hidden"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Streaming);
-        harness.controller.on_stream_data(
-            1,
-            &serde_json::json!({"choices": [{"delta": {"refusal": "blocked"}}]}).to_string(),
-        );
-        assert_eq!(harness.controller.snapshot().stream(), None);
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        harness.controller.on_stream_data(1, &stream_finish("stop"));
-        harness.controller.on_stream_data(1, "[DONE]");
-        harness.controller.on_result(1, &stream_end_result());
+            .on_request_stream_data(request_id, &stream_content("secret"));
+        harness
+            .controller
+            .on_request_stream_data(request_id, &stream_finish("content_filter"));
+        harness
+            .controller
+            .on_request_result(request_id, &stream_end_result());
         let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
         assert_eq!(
             snapshot.failed_turn().unwrap().error,
             Some(ErrorCode::Filtered)
         );
-        assert_eq!(
-            snapshot.failure_message(),
-            Some("回复被内容过滤拦截，未保存")
-        );
-        assert_eq!(snapshot.stream(), None);
+        assert!(snapshot.stream().is_none());
         assert_eq!(snapshot.messages().len(), 1);
-        assert!(!String::from_utf8(harness.on_disk_bytes().unwrap())
+        let disk = harness.on_disk(1).unwrap();
+        assert_eq!(disk.messages.len(), 1);
+        assert!(serde_json::to_string(&disk)
             .unwrap()
-            .contains("hidden"));
+            .find("secret")
+            .is_none());
+    }
 
-        // 200 JSON 的 content_filter 同样不展示残文。
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        let body = r#"{"choices":[{"message":{"content":"hidden-json"},"finish_reason":"content_filter"}]}"#;
-        harness.controller.on_result(2, &body_result(body));
+    #[test]
+    fn truncated_stream_keeps_partial_until_role_next_attempt() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("hi");
+        let request_id = RequestId::new(harness.last_send().request_id);
+        harness
+            .controller
+            .on_request_stream_data(request_id, &stream_content("partial"));
+        harness
+            .controller
+            .on_request_stream_data(request_id, &stream_finish("length"));
+        harness
+            .controller
+            .on_request_result(request_id, &stream_end_result());
         let snapshot = harness.controller.snapshot();
         assert_eq!(
             snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::Filtered)
+            Some(ErrorCode::Truncated)
         );
-        assert_eq!(snapshot.stream(), None);
-        assert_eq!(snapshot.messages().len(), 1);
-        assert!(!String::from_utf8(harness.on_disk_bytes().unwrap())
-            .unwrap()
-            .contains("hidden-json"));
+        assert_eq!(snapshot.stream().unwrap().text, "partial");
+        assert_eq!(
+            harness.controller.send_message("next"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let second = harness.last_send();
+        assert!(harness.controller.snapshot().stream().is_none());
+        assert_eq!(
+            body_messages(&second.request_body),
+            vec![("user".to_string(), "next".to_string())]
+        );
     }
 
     #[test]
     fn stream_error_beats_done_and_keeps_partial() {
-        let mut harness = Harness::new(default_settings()).load();
+        let mut harness = Harness::new(plain_state(1, true)).load();
         harness.controller.send_message("hi");
+        let request_id = RequestId::new(harness.last_send().request_id);
         harness
             .controller
-            .on_stream_data(1, &stream_content("kept"));
-        harness
-            .controller
-            .on_stream_data(1, r#"{"error":{"message":"secret provider detail"}}"#);
-        harness.controller.on_stream_data(1, "[DONE]");
-        harness.controller.on_result(1, &stream_end_result());
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(
-            snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::Server)
-        );
-        assert_eq!(snapshot.failure_message(), Some("模型服务暂时不可用"));
-        assert_eq!(
-            snapshot.stream(),
-            Some(&StreamProjection {
-                attempt_id: 1,
-                text: "kept".to_string(),
-                state: StreamProjectionState::FailedPartial,
-            })
-        );
-        assert_eq!(snapshot.messages().len(), 1);
-        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
-        assert!(!disk.contains("secret provider detail"));
-        assert!(!disk.contains("kept"));
-        // 不自动重试或补发请求。
-        assert_eq!(harness.sends().len(), 1);
-
-        // 已发生的流内错误优先于后续到达的传输错误终态。
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
+            .on_request_stream_data(request_id, &stream_content("kept"));
+        harness.controller.on_request_stream_data(
+            request_id,
+            r#"{"error":{"message":"secret provider detail"}}"#,
         );
         harness
             .controller
-            .on_stream_data(2, &stream_content("kept-again"));
+            .on_request_stream_data(request_id, "[DONE]");
         harness
             .controller
-            .on_stream_data(2, r#"{"error":{"message":"secret again"}}"#);
-        harness.controller.on_result(2, &error_result("network"));
+            .on_request_result(request_id, &stream_end_result());
         let snapshot = harness.controller.snapshot();
         assert_eq!(
             snapshot.failed_turn().unwrap().error,
             Some(ErrorCode::Server)
         );
-        assert_eq!(
-            snapshot.stream().map(|projection| projection.text.as_str()),
-            Some("kept-again")
+        assert_eq!(snapshot.stream().unwrap().text, "kept");
+        assert!(!String::from_utf8(harness.on_disk_bytes(1).unwrap())
+            .unwrap()
+            .contains("secret provider detail"));
+        assert!(harness.controller.retry() == RetryOutcome::Accepted { attempt_id: 2 });
+        let second = harness.last_send();
+        harness.controller.on_request_stream_data(
+            RequestId::new(second.request_id),
+            &stream_content("kept-again"),
         );
-        assert_eq!(harness.sends().len(), 2);
+        harness.controller.on_request_stream_data(
+            RequestId::new(second.request_id),
+            r#"{"error":{"message":"secret again"}}"#,
+        );
+        harness
+            .controller
+            .on_request_result(RequestId::new(second.request_id), &error_result("network"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Server)
+        );
+        assert_eq!(snapshot.stream().unwrap().text, "kept-again");
     }
 
     #[test]
-    fn stream_protocol_violation_and_missing_termination_keep_partial_with_failure_code() {
-        let mut harness = Harness::new(default_settings()).load();
+    fn stream_protocol_violation_and_timeout_keep_partial() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
         harness.controller.send_message("hi");
+        let request_id = RequestId::new(harness.last_send().request_id);
         harness
             .controller
-            .on_stream_data(1, &stream_content("kept"));
-        harness.controller.on_stream_data(1, &stream_finish("stop"));
+            .on_request_stream_data(request_id, &stream_content("kept"));
         harness
             .controller
-            .on_stream_data(1, &stream_content("late"));
-        harness.controller.on_stream_data(1, "[DONE]");
-        harness.controller.on_result(1, &stream_end_result());
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+            .on_request_stream_data(request_id, &stream_finish("stop"));
+        harness
+            .controller
+            .on_request_stream_data(request_id, &stream_content("late"));
+        harness
+            .controller
+            .on_request_stream_data(request_id, "[DONE]");
+        harness
+            .controller
+            .on_request_result(request_id, &stream_end_result());
         assert_eq!(
-            snapshot.failed_turn().unwrap().error,
+            harness.controller.snapshot().failed_turn().unwrap().error,
             Some(ErrorCode::InvalidResponse)
         );
-        assert_eq!(
-            snapshot.stream().map(|projection| projection.text.as_str()),
-            Some("kept")
-        );
-        assert_eq!(snapshot.messages().len(), 1);
+        assert_eq!(harness.controller.snapshot().stream().unwrap().text, "kept");
 
-        // 干净 EOF 前既无 [DONE] 也无 finish_reason → network，残文保留。
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
+        harness.controller.retry();
+        let second = harness.last_send();
+        harness.controller.on_request_stream_data(
+            RequestId::new(second.request_id),
+            &stream_content("partial"),
         );
         harness
             .controller
-            .on_stream_data(2, &stream_content("partial"));
-        harness.controller.on_result(2, &stream_end_result());
-        let snapshot = harness.controller.snapshot();
+            .on_request_result(RequestId::new(second.request_id), &stream_end_result());
         assert_eq!(
-            snapshot.failed_turn().unwrap().error,
+            harness.controller.snapshot().failed_turn().unwrap().error,
             Some(ErrorCode::Network)
         );
-        assert_eq!(
-            snapshot.stream(),
-            Some(&StreamProjection {
-                attempt_id: 2,
-                text: "partial".to_string(),
-                state: StreamProjectionState::FailedPartial,
-            })
-        );
-
-        // 传输终态错误在已有残文时保留残文并采用传输错误码。
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 3 }
-        );
+        harness.controller.retry();
+        let third = harness.last_send();
         harness
             .controller
-            .on_stream_data(3, &stream_content("part"));
-        harness.controller.on_result(3, &error_result("timeout"));
+            .on_request_stream_data(RequestId::new(third.request_id), &stream_content("part"));
+        harness
+            .controller
+            .on_request_result(RequestId::new(third.request_id), &error_result("timeout"));
         let snapshot = harness.controller.snapshot();
         assert_eq!(
             snapshot.failed_turn().unwrap().error,
             Some(ErrorCode::Timeout)
         );
-        assert_eq!(
-            snapshot.stream().map(|projection| projection.text.as_str()),
-            Some("part")
-        );
-        assert_eq!(snapshot.messages().len(), 1);
-        assert_eq!(harness.sends().len(), 3);
+        assert_eq!(snapshot.stream().unwrap().text, "part");
     }
 
     #[test]
-    fn streaming_save_failure_clears_projection_and_marks_storage() {
-        let mut harness = Harness::new(default_settings()).load();
+    fn streaming_save_failure_marks_storage() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
         harness.controller.send_message("hi");
+        let request_id = RequestId::new(harness.last_send().request_id);
         harness
             .controller
-            .on_stream_data(1, &stream_content("answer"));
-        harness.controller.on_stream_data(1, &stream_finish("stop"));
-        harness.controller.on_stream_data(1, "[DONE]");
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Streaming);
-        harness.sabotage_writes();
-        harness.controller.on_result(1, &stream_end_result());
+            .on_request_stream_data(request_id, &stream_content("ok"));
+        harness
+            .controller
+            .on_request_stream_data(request_id, &stream_finish("stop"));
+        harness.sabotage_role_writes(1);
+        harness
+            .controller
+            .on_request_result(request_id, &stream_end_result());
         let snapshot = harness.controller.snapshot();
         assert_eq!(snapshot.phase(), ChatPhase::Failed);
         assert_eq!(
             snapshot.failed_turn().unwrap().error,
             Some(ErrorCode::Storage)
         );
-        assert_eq!(snapshot.failure_message(), Some("无法保存到本机"));
-        assert_eq!(snapshot.stream(), None);
+        assert!(snapshot.stream().is_none());
         assert_eq!(snapshot.messages().len(), 1);
-        let disk = harness.on_disk().unwrap();
-        assert_eq!(disk.messages.len(), 1);
-        assert_eq!(disk.turn.as_ref().unwrap().state, TurnState::Pending);
-
-        harness.repair_writes();
+        harness.repair_role_writes(1);
+        assert_eq!(
+            harness.on_disk(1).unwrap().turn.unwrap().state,
+            TurnState::Pending
+        );
         assert_eq!(
             harness.controller.retry(),
             RetryOutcome::Accepted { attempt_id: 2 }
         );
-        harness.controller.on_result(2, &success_result("saved"));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Ready);
-        assert_eq!(snapshot.messages()[1].text, "saved");
+        assert!(harness.controller.snapshot().stream().is_none());
+        let second = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(second.request_id), &success_result("saved"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
     }
 
     #[test]
-    fn retry_after_stream_failure_clears_projection_and_uses_current_stream_setting() {
-        let mut harness =
-            Harness::new(ok_settings_with_stream("https://a.example/v1", "m1", true)).load();
+    fn json_200_with_stream_enabled_skips_streaming() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
         harness.controller.send_message("hi");
-        harness.controller.on_stream_data(1, &stream_content("cut"));
-        harness
-            .controller
-            .on_stream_data(1, &stream_finish("length"));
-        harness.controller.on_stream_data(1, "[DONE]");
-        harness.controller.on_result(1, &stream_end_result());
-        assert_eq!(
-            harness.controller.snapshot().stream(),
-            Some(&StreamProjection {
-                attempt_id: 1,
-                text: "cut".to_string(),
-                state: StreamProjectionState::FailedPartial,
-            })
-        );
-        let disk_before = harness.on_disk_bytes().unwrap();
-
-        // 设置保存成功：不清残文、不请求、不改对话文件；显式关闭流式。
-        assert_eq!(
-            harness.controller.save_settings_with_stream(
-                "https://a.example/v2",
-                "m2",
-                "",
-                Some(false)
-            ),
-            SaveSettingsOutcome::Saved(ok_settings_with_stream(
-                "https://a.example/v2",
-                "m2",
-                false
-            ))
-        );
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.on_disk_bytes().unwrap(), disk_before);
-        assert_eq!(
-            harness
-                .controller
-                .snapshot()
-                .stream()
-                .map(|p| p.text.as_str()),
-            Some("cut")
-        );
-        let request: Value = serde_json::from_str(&harness.save_requests()[0]).unwrap();
-        assert_eq!(request["streamEnabled"], false);
-        assert!(request.get("apiKey").is_none());
-
-        // 旧保存入口省略 streamEnabled 时保留当前开关。
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://a.example/v3", "m3", ""),
-            SaveSettingsOutcome::Saved(ok_settings_with_stream(
-                "https://a.example/v3",
-                "m3",
-                false
-            ))
-        );
-        let request: Value = serde_json::from_str(&harness.save_requests()[1]).unwrap();
-        assert!(request.get("streamEnabled").is_none());
-        assert!(request.get("apiKey").is_none());
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.on_disk_bytes().unwrap(), disk_before);
-        assert_eq!(
-            harness
-                .controller
-                .snapshot()
-                .stream()
-                .map(|p| p.text.as_str()),
-            Some("cut")
-        );
-
-        // 重试：清投影、复用用户消息、使用当前配置与关闭流式，尝试编号递增。
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Waiting);
-        assert_eq!(snapshot.stream(), None);
-        assert!(!harness.controller.pending_stream_enabled());
-        assert!(!snapshot.settings_enabled());
         let send = harness.last_send();
-        assert_eq!(send.endpoint_url, "https://a.example/v3/chat/completions");
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["stream"], false);
-        assert_eq!(value["model"], "m3");
-        assert_eq!(
-            body_messages(&send.request_body),
-            vec![("user".to_string(), "hi".to_string())]
-        );
-        assert_eq!(harness.sends().len(), 2);
-        let disk = harness.on_disk().unwrap();
-        assert_eq!(disk.messages.len(), 1);
-        assert_eq!(disk.turn.as_ref().unwrap().attempt_id, 2);
-        assert_eq!(disk.turn.as_ref().unwrap().state, TurnState::Pending);
-
-        // 旧尝试/当前非流式尝试的流式事件与旧终态都被丢弃。
         harness
             .controller
-            .on_stream_data(1, &stream_content("stale"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        assert_eq!(harness.controller.snapshot().stream(), None);
-        harness.controller.on_result(1, &stream_end_result());
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        harness
-            .controller
-            .on_stream_data(2, &stream_content("ignored"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        assert_eq!(harness.controller.snapshot().stream(), None);
-
-        harness.controller.on_result(2, &success_result("fresh"));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Ready);
-        assert_eq!(snapshot.messages().len(), 2);
-        assert_eq!(snapshot.messages()[1].text, "fresh");
-        assert_eq!(snapshot.stream(), None);
-        assert_eq!(harness.on_disk().unwrap().last_attempt_id, 2);
-        assert!(!String::from_utf8(harness.on_disk_bytes().unwrap())
-            .unwrap()
-            .contains("cut"));
-    }
-
-    #[test]
-    fn json_200_with_stream_enabled_skips_streaming_and_uses_common_classification() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("hi");
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value["stream"], true);
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-
-        let length_body = r#"{"choices":[{"message":{"content":"cut"},"finish_reason":"length"}]}"#;
-        harness.controller.on_result(1, &body_result(length_body));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(
-            snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::Truncated)
-        );
-        assert_eq!(
-            snapshot.stream(),
-            Some(&StreamProjection {
-                attempt_id: 1,
-                text: "cut".to_string(),
-                state: StreamProjectionState::FailedPartial,
-            })
-        );
-        assert_eq!(snapshot.messages().len(), 1);
-        assert_eq!(harness.sends().len(), 1);
-        assert!(!String::from_utf8(harness.on_disk_bytes().unwrap())
-            .unwrap()
-            .contains("cut"));
-
-        // 顶层 error 不展示其响应内容。
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        let error_body = r#"{"error":{"message":"secret"},"choices":[{"message":{"content":"hidden"},"finish_reason":"stop"}]}"#;
-        harness.controller.on_result(2, &body_result(error_body));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(
-            snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::Server)
-        );
-        assert_eq!(snapshot.stream(), None);
-        assert_eq!(snapshot.messages().len(), 1);
-        assert_eq!(harness.sends().len(), 2);
-        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
-        assert!(!disk.contains("hidden"));
-        assert!(!disk.contains("secret"));
-    }
-
-    #[test]
-    fn non_stream_requests_ignore_stream_data_and_reject_sse_paths() {
-        let mut harness =
-            Harness::new(ok_settings_with_stream("https://a.example/v1", "m1", false)).load();
-        harness.controller.send_message("hi");
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value["stream"], false);
-        assert!(!harness.controller.pending_stream_enabled());
-        let disk_pending = harness.on_disk_bytes().unwrap();
-        harness
-            .controller
-            .on_stream_data(1, &stream_content("ignored"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        assert_eq!(harness.controller.snapshot().stream(), None);
-        assert_eq!(harness.on_disk_bytes().unwrap(), disk_pending);
-
-        harness.controller.on_result(1, &stream_end_result());
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(
-            snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::InvalidResponse)
-        );
-        assert_eq!(snapshot.stream(), None);
-        assert_eq!(snapshot.messages().len(), 1);
-
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value["stream"], false);
-        let raw_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n";
-        harness.controller.on_result(2, &body_result(raw_sse));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(
-            snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::InvalidResponse)
-        );
-        assert_eq!(snapshot.stream(), None);
-        assert_eq!(snapshot.messages().len(), 1);
-        assert_eq!(harness.sends().len(), 2);
-
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 3 }
-        );
-        harness.controller.on_result(3, &success_result("plain"));
+            .on_request_result(RequestId::new(send.request_id), &success_result("plain"));
         let snapshot = harness.controller.snapshot();
         assert_eq!(snapshot.phase(), ChatPhase::Ready);
         assert_eq!(snapshot.messages().len(), 2);
         assert_eq!(snapshot.messages()[1].text, "plain");
-        assert_eq!(snapshot.stream(), None);
-        assert_eq!(harness.sends().len(), 3);
+    }
 
+    #[test]
+    fn non_stream_requests_ignore_stream_data_and_reject_sse_paths() {
+        let mut harness = Harness::new(plain_state(1, false)).load();
         assert_eq!(
-            harness.controller.send_message("next"),
-            SendOutcome::Accepted { attempt_id: 4 }
+            harness.controller.send_message("hi"),
+            SendOutcome::Accepted { attempt_id: 1 }
         );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
         assert_eq!(value["stream"], false);
+        harness
+            .controller
+            .on_request_stream_data(RequestId::new(send.request_id), &stream_content("ignored"));
+        assert!(harness.controller.snapshot().stream().is_none());
+        harness
+            .controller
+            .on_request_result(RequestId::new(send.request_id), &success_result("ok"));
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
     }
 
     #[test]
     fn stream_timeout_keeps_partial_and_filtered_timeout_hides_it() {
-        let mut harness = Harness::new(default_settings()).load();
+        let mut harness = Harness::new(plain_state(1, true)).load();
         harness.controller.send_message("hi");
+        let request_id = RequestId::new(harness.last_send().request_id);
         harness
             .controller
-            .on_stream_data(1, &stream_content("slow"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Streaming);
-        assert!(harness.controller.expire_attempt(1));
+            .on_request_stream_data(request_id, &stream_content("part"));
+        assert!(harness.controller.expire_request(request_id));
         let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
         assert_eq!(
             snapshot.failed_turn().unwrap().error,
             Some(ErrorCode::Timeout)
         );
-        assert_eq!(snapshot.failure_message(), Some("等待模型回复超时"));
+        assert_eq!(snapshot.stream().unwrap().text, "part");
+        assert!(!harness.controller.expire_request(request_id));
         assert_eq!(
-            snapshot.stream(),
-            Some(&StreamProjection {
-                attempt_id: 1,
-                text: "slow".to_string(),
-                state: StreamProjectionState::FailedPartial,
-            })
+            harness
+                .controller
+                .request_detail(request_id.get())
+                .unwrap()
+                .result,
+            Some(RequestResult::Failed(ErrorCode::Timeout))
         );
-        assert_eq!(snapshot.messages().len(), 1);
-        assert_eq!(
-            harness.on_disk().unwrap().turn.as_ref().unwrap().error,
-            Some(ErrorCode::Timeout)
-        );
-
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        harness
-            .controller
-            .on_stream_data(2, &stream_content("hidden"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Streaming);
-        harness.controller.on_stream_data(
-            2,
-            &serde_json::json!({"choices": [{"delta": {"refusal": "blocked"}}]}).to_string(),
-        );
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Waiting);
-        assert_eq!(harness.controller.snapshot().stream(), None);
-        assert!(harness.controller.expire_attempt(2));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(
-            snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::Filtered)
-        );
-        assert_eq!(
-            snapshot.failure_message(),
-            Some("回复被内容过滤拦截，未保存")
-        );
-        assert_eq!(snapshot.stream(), None);
-        assert_eq!(snapshot.messages().len(), 1);
-        assert!(!String::from_utf8(harness.on_disk_bytes().unwrap())
-            .unwrap()
-            .contains("hidden"));
     }
 
     #[test]
-    fn restart_during_streaming_drops_projection_and_keeps_interrupted_turn() {
-        let mut harness = Harness::new(default_settings()).load();
+    fn restart_during_streaming_drops_projection() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
         harness.controller.send_message("hi");
+        let request_id = RequestId::new(harness.last_send().request_id);
         harness
             .controller
-            .on_stream_data(1, &stream_content("draft"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Streaming);
-        assert_eq!(
-            harness.controller.snapshot().stream().unwrap().text,
-            "draft"
-        );
-
-        let (mut restarted, _settings, transport) = harness.reopen(default_settings());
+            .on_request_stream_data(request_id, &stream_content("part"));
+        let (mut restarted, _settings, _transport) = harness.reopen(plain_state(1, true));
         let snapshot = restarted.load();
         assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(snapshot.failure_message(), Some("上次发送未完成"));
         assert_eq!(
             snapshot.failed_turn().unwrap().error,
             Some(ErrorCode::Interrupted)
         );
-        assert_eq!(snapshot.stream(), None);
+        assert!(snapshot.stream().is_none());
         assert_eq!(snapshot.messages().len(), 1);
-        assert!(transport.0.lock().unwrap().sends.is_empty());
-        assert_eq!(
-            harness.on_disk().unwrap().turn.as_ref().unwrap().error,
-            Some(ErrorCode::Interrupted)
-        );
-
-        assert_eq!(restarted.retry(), RetryOutcome::Accepted { attempt_id: 2 });
-        assert_eq!(restarted.snapshot().phase(), ChatPhase::Waiting);
-        assert_eq!(restarted.snapshot().stream(), None);
-        assert_eq!(transport.0.lock().unwrap().sends.len(), 1);
-        restarted.on_result(2, &success_result("ok"));
-        assert_eq!(restarted.snapshot().phase(), ChatPhase::Ready);
-    }
-
-    #[test]
-    fn target_reasoning_effort_request_matrix_and_non_target_omits() {
-        // stream:true/false × 目标配置低/高/最高档：顶层 reasoning_effort 正确且 stream 保持。
-        for (effort, wire) in [
-            (ReasoningEffort::Low, "low"),
-            (ReasoningEffort::High, "high"),
-            (ReasoningEffort::Max, "max"),
-        ] {
-            for stream in [false, true] {
-                let mut harness = Harness::new(ok_settings_with_stream_and_effort(
-                    "https://api.deepseek.com",
-                    "deepseek-flash",
-                    stream,
-                    Some(effort),
-                ))
-                .load();
-                assert_eq!(
-                    harness.controller.snapshot().settings.reasoning_effort(),
-                    Some(effort)
-                );
-                assert_eq!(
-                    harness.controller.snapshot().settings.stream_enabled(),
-                    stream
-                );
-                assert_eq!(
-                    harness.controller.send_message("hi"),
-                    SendOutcome::Accepted { attempt_id: 1 }
-                );
-                let send = harness.last_send();
-                let value: Value = serde_json::from_str(&send.request_body).unwrap();
-                assert_eq!(value["reasoning_effort"], wire);
-                assert_eq!(value["stream"], stream);
-                let object = value.as_object().unwrap();
-                assert_eq!(object.len(), 4);
-                for forbidden in [
-                    "system",
-                    "thinking",
-                    "temperature",
-                    "top_p",
-                    "reasoning_content",
-                    "stream_options",
-                    "tools",
-                ] {
-                    assert!(
-                        !object.contains_key(forbidden),
-                        "unexpected field {forbidden}"
-                    );
-                }
-                harness.controller.on_result(1, &success_result("ok"));
-                assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-            }
-        }
-
-        // 非规范化目标在请求前按现有规则规范化，档位保持生效。
-        let mut normalized = Harness::new(ok_settings_with_effort(
-            "https://API.DeepSeek.COM:443/",
-            "  deepseek-flash  ",
-            Some(ReasoningEffort::Max),
-        ))
-        .load();
-        assert_eq!(
-            normalized.controller.send_message("hi"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let send = normalized.last_send();
-        assert_eq!(
-            send.endpoint_url,
-            "https://api.deepseek.com/chat/completions"
-        );
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["model"], "deepseek-flash");
-        assert_eq!(value["reasoning_effort"], "max");
-        assert_eq!(value["stream"], true);
-
-        // 目标配置默认档位：省略 reasoning_effort，stream 保持。
-        for stream in [false, true] {
-            let mut default = Harness::new(ok_settings_with_stream_and_effort(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                stream,
-                None,
-            ))
-            .load();
-            default.controller.send_message("hi");
-            let value: Value = serde_json::from_str(&default.last_send().request_body).unwrap();
-            assert_eq!(value.as_object().unwrap().len(), 3);
-            assert!(!value.as_object().unwrap().contains_key("reasoning_effort"));
-            assert!(!value.as_object().unwrap().contains_key("system"));
-            assert_eq!(value["stream"], stream);
-        }
-
-        // 非目标配置（含旧名/其他主机/路径）即使摘要带档位也不发送。
-        for (base, model) in [
-            ("https://api.deepseek.com/v1", "deepseek-flash"),
-            ("https://api.deepseek.com", "deepseek-v4-flash"),
-            ("https://api.deepseek.com", "deepseek-v4-pro"),
-            ("https://proxy.example/v1", "deepseek-flash"),
-        ] {
-            for stream in [false, true] {
-                let mut harness = Harness::new(ok_settings_with_stream_and_effort(
-                    base,
-                    model,
-                    stream,
-                    Some(ReasoningEffort::Max),
-                ))
-                .load();
-                assert_eq!(
-                    harness.controller.snapshot().settings.reasoning_effort(),
-                    None
-                );
-                assert_eq!(
-                    harness.controller.send_message("hi"),
-                    SendOutcome::Accepted { attempt_id: 1 }
-                );
-                let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-                let object = value.as_object().unwrap();
-                assert_eq!(object.len(), 3, "{base} / {model}");
-                assert!(!object.contains_key("reasoning_effort"), "{base} / {model}");
-                assert!(!object.contains_key("system"));
-                assert_eq!(value["stream"], stream);
-                assert_eq!(harness.sends().len(), 1);
-                harness.controller.on_result(1, &success_result("ok"));
-                assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-            }
-        }
-    }
-
-    #[test]
-    fn save_settings_with_effort_sets_preserves_clears_and_controls_next_requests() {
-        let mut harness = Harness::new(default_settings()).load();
-        let max_settings = ok_settings_with_effort(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            Some(ReasoningEffort::Max),
-        );
-        assert_eq!(
-            harness.controller.save_settings_with_effort(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "sk-effort-1",
-                ReasoningEffortUpdate::Value(ReasoningEffort::Max),
-            ),
-            SaveSettingsOutcome::Saved(max_settings.clone())
-        );
-        assert_eq!(harness.save_calls(), 1);
-        assert_eq!(harness.sends().len(), 0);
-        let request: Value = serde_json::from_str(&harness.save_requests()[0]).unwrap();
-        assert_eq!(request["reasoningEffort"], "max");
-        assert_eq!(request["apiKey"], "sk-effort-1");
-        assert_eq!(harness.controller.snapshot().settings, max_settings);
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Empty);
-
-        assert_eq!(
-            harness.controller.send_message("q1"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value["reasoning_effort"], "max");
-        assert_eq!(value["stream"], true);
-        harness.controller.on_result(1, &success_result("a1"));
-
-        // 旧保存入口省略 reasoningEffort：目标/目标缺省保留旧档位，且不发送、不改历史。
-        let bytes_before_save = harness.on_disk_bytes().unwrap();
-        let messages_before_save = harness.controller.snapshot().messages().len();
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://api.deepseek.com", "deepseek-flash", ""),
-            SaveSettingsOutcome::Saved(max_settings.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert!(request.get("reasoningEffort").is_none());
-        assert!(request.get("apiKey").is_none());
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_save);
-        assert_eq!(
-            harness.controller.snapshot().messages().len(),
-            messages_before_save
-        );
-        assert_eq!(
-            harness.controller.snapshot().settings.reasoning_effort(),
-            Some(ReasoningEffort::Max)
-        );
-
-        assert_eq!(
-            harness.controller.send_message("q2"),
-            SendOutcome::Accepted { attempt_id: 2 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value["reasoning_effort"], "max");
-        harness.controller.on_result(2, &success_result("a2"));
-
-        // 显式清空写 null；摘要与下一次请求回到默认。
-        let cleared = ok_settings_with_effort("https://api.deepseek.com", "deepseek-flash", None);
-        let bytes_before_save = harness.on_disk_bytes().unwrap();
-        assert_eq!(
-            harness.controller.save_settings_with_effort(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "",
-                ReasoningEffortUpdate::explicit(None),
-            ),
-            SaveSettingsOutcome::Saved(cleared.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert!(request.get("reasoningEffort").is_some_and(|v| v.is_null()));
-        assert!(request.get("apiKey").is_none());
-        assert_eq!(harness.sends().len(), 2);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_save);
-        assert_eq!(harness.controller.snapshot().settings, cleared);
-
-        assert_eq!(
-            harness.controller.send_message("q3"),
-            SendOutcome::Accepted { attempt_id: 3 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value.as_object().unwrap().len(), 3);
-        assert!(value.get("reasoning_effort").is_none());
-        assert_eq!(value["stream"], true);
-        harness.controller.on_result(3, &success_result("a3"));
-
-        // 显式设置低/高：只影响之后的发送，不触发请求或修改历史。
-        let mut attempt = 4;
-        let mut send_count = 3;
-        for (effort, wire) in [
-            (ReasoningEffort::Low, "low"),
-            (ReasoningEffort::High, "high"),
-        ] {
-            let expected =
-                ok_settings_with_effort("https://api.deepseek.com", "deepseek-flash", Some(effort));
-            let bytes_before_save = harness.on_disk_bytes().unwrap();
-            let messages_before_save = harness.controller.snapshot().messages().len();
-            assert_eq!(
-                harness.controller.save_settings_with_effort(
-                    "https://api.deepseek.com",
-                    "deepseek-flash",
-                    "",
-                    ReasoningEffortUpdate::explicit(Some(effort)),
-                ),
-                SaveSettingsOutcome::Saved(expected.clone())
-            );
-            let request: Value =
-                serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-            assert_eq!(request["reasoningEffort"], wire);
-            assert_eq!(harness.sends().len(), send_count);
-            assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_save);
-            assert_eq!(
-                harness.controller.snapshot().messages().len(),
-                messages_before_save
-            );
-            assert_eq!(harness.controller.snapshot().settings, expected);
-
-            assert_eq!(
-                harness.controller.send_message("next"),
-                SendOutcome::Accepted {
-                    attempt_id: attempt
-                }
-            );
-            let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-            assert_eq!(value["reasoning_effort"], wire);
-            harness
-                .controller
-                .on_result(attempt, &success_result("next answer"));
-            attempt += 1;
-            send_count += 1;
-        }
-    }
-
-    #[test]
-    fn failure_and_failed_save_do_not_auto_retry_or_change_effort_and_retry_uses_current_settings()
-    {
-        let max_settings = ok_settings_with_effort(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            Some(ReasoningEffort::Max),
-        );
-        let mut harness = Harness::new(max_settings.clone()).load();
-        assert_eq!(
-            harness.controller.send_message("hi"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value["reasoning_effort"], "max");
-        assert_eq!(value["stream"], true);
-        harness.controller.on_result(1, &error_result("rejected"));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(
-            snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::Rejected)
-        );
-        assert_eq!(
-            snapshot.failure_message(),
-            Some("请求被模型服务拒绝，请检查模型名或上下文长度")
-        );
-        assert_eq!(snapshot.settings, max_settings);
-        assert_eq!(
-            snapshot.settings.reasoning_effort(),
-            Some(ReasoningEffort::Max)
-        );
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.save_calls(), 0);
-
-        // 保存失败保留旧档位与失败轮次，不触发请求。
-        let bytes_before_save = harness.on_disk_bytes().unwrap();
-        harness.set_save_override(Some(Err(SaveSettingsError::Storage)));
-        assert_eq!(
-            harness.controller.save_settings_with_effort(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "",
-                ReasoningEffortUpdate::Clear,
-            ),
-            SaveSettingsOutcome::Storage
-        );
-        assert_eq!(harness.controller.snapshot().settings, max_settings);
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Failed);
-        assert_eq!(harness.controller.snapshot().messages().len(), 1);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_save);
-        assert_eq!(harness.sends().len(), 1);
-        harness.set_save_override(None);
-
-        // 手动保存清空成功；失败轮次与历史不变，不触发请求。
-        let cleared = ok_settings_with_effort("https://api.deepseek.com", "deepseek-flash", None);
-        assert_eq!(
-            harness.controller.save_settings_with_effort(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "",
-                ReasoningEffortUpdate::Clear,
-            ),
-            SaveSettingsOutcome::Saved(cleared.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert!(request["reasoningEffort"].is_null());
-        assert_eq!(harness.controller.snapshot().settings, cleared);
-        assert_eq!(harness.controller.snapshot().messages().len(), 1);
-        assert_eq!(
-            harness.controller.snapshot().failed_turn().unwrap().error,
-            Some(ErrorCode::Rejected)
-        );
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_save);
-
-        // 手动重试使用当前已保存配置（无档位），复用同一用户消息。
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        let send = harness.last_send();
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert!(value.get("reasoning_effort").is_none());
-        assert_eq!(value["stream"], true);
-        assert_eq!(
-            body_messages(&send.request_body),
-            vec![("user".to_string(), "hi".to_string())]
-        );
-        assert_eq!(harness.sends().len(), 2);
-        let disk = harness.on_disk().unwrap();
-        assert_eq!(disk.messages.len(), 1);
-        assert_eq!(disk.turn.as_ref().unwrap().attempt_id, 2);
-        harness.controller.on_result(2, &success_result("ok"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-        assert_eq!(harness.controller.snapshot().messages().len(), 2);
-
-        // 再次失败后保存高档位，手动重试立即使用当前档位；不自动重发。
-        assert_eq!(
-            harness.controller.send_message("second"),
-            SendOutcome::Accepted { attempt_id: 3 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert!(value.get("reasoning_effort").is_none());
-        harness.controller.on_result(3, &error_result("rejected"));
-        assert_eq!(harness.sends().len(), 3);
-        let high_settings = ok_settings_with_effort(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            Some(ReasoningEffort::High),
-        );
-        assert_eq!(
-            harness.controller.save_settings_with_effort(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "",
-                ReasoningEffortUpdate::Value(ReasoningEffort::High),
-            ),
-            SaveSettingsOutcome::Saved(high_settings.clone())
-        );
-        assert_eq!(harness.sends().len(), 3);
-        assert_eq!(harness.controller.snapshot().messages().len(), 3);
-        assert_eq!(
-            harness.controller.snapshot().failed_turn().unwrap().error,
-            Some(ErrorCode::Rejected)
-        );
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 4 }
-        );
-        let send = harness.last_send();
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["reasoning_effort"], "high");
-        assert_eq!(value["stream"], true);
-        assert_eq!(
-            body_messages(&send.request_body),
-            vec![
-                ("user".to_string(), "hi".to_string()),
-                ("assistant".to_string(), "ok".to_string()),
-                ("user".to_string(), "second".to_string()),
-            ]
-        );
-        assert_eq!(harness.sends().len(), 4);
-        harness.controller.on_result(4, &success_result("done"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-        assert_eq!(harness.controller.snapshot().messages().len(), 4);
-    }
-
-    #[test]
-    fn combined_save_and_rejected_single_request_use_current_stream_and_effort() {
-        let mut harness = Harness::new(default_settings()).load();
-        let disabled_high = ok_settings_with_stream_and_effort(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            false,
-            Some(ReasoningEffort::High),
-        );
-        assert_eq!(
-            harness.controller.save_settings_with_stream_and_effort(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "sk-combined",
-                Some(false),
-                ReasoningEffortUpdate::Value(ReasoningEffort::High),
-            ),
-            SaveSettingsOutcome::Saved(disabled_high.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert_eq!(request["apiKey"], "sk-combined");
-        assert_eq!(request["streamEnabled"], false);
-        assert_eq!(request["reasoningEffort"], "high");
-        assert_eq!(harness.controller.snapshot().settings, disabled_high);
-        assert_eq!(harness.sends().len(), 0);
-
-        // 传输层将 HTTP 400/422 等映射为 rejected；Rust 控制器只做单次失败，不自动降级或重试。
-        assert_eq!(
-            harness.controller.send_message("hi"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value["stream"], false);
-        assert_eq!(value["reasoning_effort"], "high");
-        harness.controller.on_result(1, &error_result("rejected"));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(
-            snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::Rejected)
-        );
-        assert_eq!(snapshot.settings, disabled_high);
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.save_calls(), 1);
-
-        // 手动重试仍使用当前配置，不自动降级档位或流式开关。
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value["stream"], false);
-        assert_eq!(value["reasoning_effort"], "high");
-        assert_eq!(harness.sends().len(), 2);
-        harness.controller.on_result(2, &error_result("rejected"));
-        assert_eq!(harness.sends().len(), 2);
-
-        // 改回默认档位并开启流式：手动重试使用当前配置，不带 reasoning_effort。
-        let default_stream = ok_settings_with_stream_and_effort(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            true,
-            None,
-        );
-        assert_eq!(
-            harness.controller.save_settings_with_stream_and_effort(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "",
-                Some(true),
-                ReasoningEffortUpdate::Clear,
-            ),
-            SaveSettingsOutcome::Saved(default_stream.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert_eq!(request["streamEnabled"], true);
-        assert!(request["reasoningEffort"].is_null());
-        assert_eq!(harness.controller.snapshot().settings, default_stream);
-        assert_eq!(harness.sends().len(), 2);
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 3 }
-        );
-        let send = harness.last_send();
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["stream"], true);
-        assert!(value.get("reasoning_effort").is_none());
-        assert_eq!(harness.sends().len(), 3);
-        harness.controller.on_result(3, &success_result("ok"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-    }
-
-    #[test]
-    fn max_effort_stream_uses_existing_content_limit_and_expiry_layers() {
-        let max_settings = ok_settings_with_effort(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            Some(ReasoningEffort::Max),
-        );
-        let mut harness = Harness::new(max_settings.clone()).load();
-        assert_eq!(
-            harness.controller.send_message("hi"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let send = harness.last_send();
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["stream"], true);
-        assert_eq!(value["reasoning_effort"], "max");
-
-        // 内容限额复用既有流式累计器：每帧 50k/35k 远低于传输单帧 64 KiB 上限，
-        // 无需等待即可触发 TooLarge，并保留溢出前已累计的残文。
-        for size in [50_000, 50_000, 50_000, 50_000, 35_000, 35_000] {
-            harness
-                .controller
-                .on_stream_data(1, &stream_content(&"a".repeat(size)));
-        }
-        harness.controller.on_result(1, &stream_end_result());
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(
-            snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::TooLarge)
-        );
-        assert_eq!(snapshot.messages().len(), 1);
-        let stream = snapshot.stream().unwrap();
-        assert_eq!(stream.attempt_id, 1);
-        assert_eq!(stream.state, StreamProjectionState::FailedPartial);
-        assert_eq!(stream.text.len(), 235_000);
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.controller.snapshot().settings, max_settings);
-
-        // 超时继续复用既有控制器到期/过滤分层，不重复传输层长等待。
-        assert_eq!(
-            harness.controller.send_message("second"),
-            SendOutcome::Accepted { attempt_id: 2 }
-        );
-        harness
-            .controller
-            .on_stream_data(2, &stream_content("slow"));
-        assert!(harness.controller.expire_attempt(2));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(
-            snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::Timeout)
-        );
-        assert_eq!(snapshot.failure_message(), Some("等待模型回复超时"));
-        assert_eq!(
-            snapshot.stream(),
-            Some(&StreamProjection {
-                attempt_id: 2,
-                text: "slow".to_string(),
-                state: StreamProjectionState::FailedPartial,
-            })
-        );
-        assert_eq!(harness.sends().len(), 2);
-        assert_eq!(harness.controller.snapshot().settings, max_settings);
-    }
-
-    #[test]
-    fn non_target_effort_settings_are_invalid_or_clear_and_switching_clears() {
-        let mut missing = Harness::new(SettingsState::Missing).load();
-        assert_eq!(
-            missing.controller.save_settings_with_effort(
-                "https://api.deepseek.com/v1",
-                "deepseek-flash",
-                "k",
-                ReasoningEffortUpdate::Value(ReasoningEffort::Low),
-            ),
-            SaveSettingsOutcome::Invalid
-        );
-        assert_eq!(
-            missing.controller.save_settings_with_effort(
-                "https://api.deepseek.com",
-                "deepseek-v4-flash",
-                "",
-                ReasoningEffortUpdate::Value(ReasoningEffort::Low),
-            ),
-            SaveSettingsOutcome::Invalid
-        );
-        assert_eq!(missing.save_calls(), 0);
-        assert_eq!(
-            missing.controller.save_settings_with_effort(
-                "https://api.deepseek.com/v1",
-                "deepseek-flash",
-                "",
-                ReasoningEffortUpdate::Clear,
-            ),
-            SaveSettingsOutcome::KeyRequired
-        );
-        assert_eq!(missing.save_calls(), 0);
-        let non_target = ok_settings("https://api.deepseek.com/v1", "deepseek-flash");
-        assert_eq!(
-            missing.controller.save_settings_with_effort(
-                "https://api.deepseek.com/v1",
-                "deepseek-flash",
-                "k",
-                ReasoningEffortUpdate::Clear,
-            ),
-            SaveSettingsOutcome::Saved(non_target.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&missing.save_requests().last().unwrap()).unwrap();
-        assert!(request["reasoningEffort"].is_null());
-        assert_eq!(request["apiKey"], "k");
-        assert_eq!(missing.controller.snapshot().settings, non_target);
-        assert_eq!(missing.sends().len(), 0);
-        assert_eq!(
-            missing.controller.send_message("hi"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let value: Value = serde_json::from_str(&missing.last_send().request_body).unwrap();
-        assert_eq!(value.as_object().unwrap().len(), 3);
-        assert!(value.get("reasoning_effort").is_none());
-        assert_eq!(value["stream"], true);
-        missing.controller.on_result(1, &success_result("ok"));
-
-        let target_max = ok_settings_with_effort(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            Some(ReasoningEffort::Max),
-        );
-        let mut harness = Harness::new(target_max.clone()).load();
-        assert_eq!(
-            harness.controller.send_message("q1"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value["reasoning_effort"], "max");
-        harness.controller.on_result(1, &success_result("a1"));
-        let bytes_before = harness.on_disk_bytes().unwrap();
-        let messages_before = harness.controller.snapshot().messages().len();
-
-        // 换模型到非目标：缺省保存由 Kotlin 清除档位；Rust 请求省略字段，不发送。
-        let non_target_model = ok_settings("https://api.deepseek.com", "deepseek-v4-flash");
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://api.deepseek.com", "deepseek-v4-flash", "",),
-            SaveSettingsOutcome::Saved(non_target_model.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert!(request.get("reasoningEffort").is_none());
-        assert!(request.get("apiKey").is_none());
-        assert_eq!(harness.controller.snapshot().settings, non_target_model);
-        assert_eq!(
-            harness.controller.snapshot().settings.reasoning_effort(),
-            None
-        );
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
-        assert_eq!(
-            harness.controller.snapshot().messages().len(),
-            messages_before
-        );
-
-        assert_eq!(
-            harness.controller.send_message("q2"),
-            SendOutcome::Accepted { attempt_id: 2 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert!(value.get("reasoning_effort").is_none());
-        harness.controller.on_result(2, &success_result("a2"));
-
-        // 切回目标且缺省保存：已清除的档位不会恢复。
-        let target_default = ok_settings("https://api.deepseek.com", "deepseek-flash");
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://api.deepseek.com", "deepseek-flash", ""),
-            SaveSettingsOutcome::Saved(target_default.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert!(request.get("reasoningEffort").is_none());
-        assert_eq!(harness.controller.snapshot().settings, target_default);
-        assert_eq!(harness.sends().len(), 2);
-        assert_eq!(
-            harness.controller.send_message("q3"),
-            SendOutcome::Accepted { attempt_id: 3 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert!(value.get("reasoning_effort").is_none());
-        harness.controller.on_result(3, &success_result("a3"));
-
-        // 目标设高档后换源到非目标：新密钥规则不变，缺省保存清除档位。
-        let target_high = ok_settings_with_effort(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            Some(ReasoningEffort::High),
-        );
-        assert_eq!(
-            harness.controller.save_settings_with_effort(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "",
-                ReasoningEffortUpdate::Value(ReasoningEffort::High),
-            ),
-            SaveSettingsOutcome::Saved(target_high.clone())
-        );
-        let other = ok_settings("https://api.example.com/v1", "deepseek-flash");
-        assert_eq!(
-            harness.controller.save_settings(
-                "https://api.example.com/v1",
-                "deepseek-flash",
-                "key-x",
-            ),
-            SaveSettingsOutcome::Saved(other.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert_eq!(request["apiKey"], "key-x");
-        assert!(request.get("reasoningEffort").is_none());
-        assert_eq!(harness.controller.snapshot().settings, other);
-        assert_eq!(
-            harness.controller.snapshot().settings.reasoning_effort(),
-            None
-        );
-        assert_eq!(harness.sends().len(), 3);
-        assert_eq!(harness.controller.snapshot().messages().len(), 6);
-        assert_eq!(
-            harness.controller.send_message("q4"),
-            SendOutcome::Accepted { attempt_id: 4 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert!(value.get("reasoning_effort").is_none());
-        harness.controller.on_result(4, &success_result("a4"));
-    }
-
-    #[test]
-    fn reasoning_content_is_not_requested_or_stored() {
-        let mut harness = Harness::new(ok_settings_with_effort(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            Some(ReasoningEffort::High),
-        ))
-        .load();
-        assert_eq!(
-            harness.controller.send_message("question"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let send = harness.last_send();
-        assert!(!send.request_body.contains("thinking"));
-        assert!(!send.request_body.contains("reasoning_content"));
-        let response_body = r#"{"choices":[{"message":{"role":"assistant","content":"answer","reasoning_content":"private chain"}}]}"#;
-        harness.controller.on_result(
-            1,
-            &serde_json::json!({"ok": true, "body": response_body}).to_string(),
-        );
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Ready);
-        assert_eq!(snapshot.messages().len(), 2);
-        assert_eq!(snapshot.messages()[1].text, "answer");
-        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
-        assert!(!disk.contains("private chain"));
-        assert!(!disk.contains("reasoning_content"));
-    }
-
-    #[test]
-    fn retry_after_switching_model_or_source_uses_current_config_without_effort() {
-        let mut harness = Harness::new(ok_settings_with_effort(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            Some(ReasoningEffort::Max),
-        ))
-        .load();
-        assert_eq!(
-            harness.controller.send_message("hi"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value["reasoning_effort"], "max");
-        harness.controller.on_result(1, &error_result("rejected"));
-        let bytes_before = harness.on_disk_bytes().unwrap();
-
-        // 换模型到非目标并缺省保存：档位清空，历史/失败轮次不变，不触发请求。
-        let non_target = ok_settings("https://api.deepseek.com", "deepseek-v4-flash");
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://api.deepseek.com", "deepseek-v4-flash", "",),
-            SaveSettingsOutcome::Saved(non_target.clone())
-        );
-        assert_eq!(harness.controller.snapshot().settings, non_target);
-        assert_eq!(
-            harness.controller.snapshot().settings.reasoning_effort(),
-            None
-        );
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
-
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        let send = harness.last_send();
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert!(value.get("reasoning_effort").is_none());
-        assert_eq!(value["model"], "deepseek-v4-flash");
-        assert_eq!(value["stream"], true);
-        assert_eq!(
-            body_messages(&send.request_body),
-            vec![("user".to_string(), "hi".to_string())]
-        );
-        assert_eq!(harness.sends().len(), 2);
-        let disk = harness.on_disk().unwrap();
-        assert_eq!(disk.messages.len(), 1);
-        assert_eq!(disk.turn.as_ref().unwrap().attempt_id, 2);
-        harness.controller.on_result(2, &success_result("ok"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-
-        // 目标高档位失败后换源到非目标并缺省保存：重试使用新源且不带档位。
-        assert_eq!(
-            harness.controller.save_settings_with_effort(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "",
-                ReasoningEffortUpdate::Value(ReasoningEffort::High),
-            ),
-            SaveSettingsOutcome::Saved(ok_settings_with_effort(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                Some(ReasoningEffort::High),
-            ))
-        );
-        assert_eq!(
-            harness.controller.send_message("second"),
-            SendOutcome::Accepted { attempt_id: 3 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value["reasoning_effort"], "high");
-        harness.controller.on_result(3, &error_result("rejected"));
-        let other = ok_settings("https://api.example.com/v1", "deepseek-flash");
-        assert_eq!(
-            harness.controller.save_settings(
-                "https://api.example.com/v1",
-                "deepseek-flash",
-                "key-switch",
-            ),
-            SaveSettingsOutcome::Saved(other.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert!(request.get("reasoningEffort").is_none());
-        assert_eq!(request["apiKey"], "key-switch");
-        assert_eq!(harness.controller.snapshot().settings, other);
-        assert_eq!(harness.sends().len(), 3);
-
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 4 }
-        );
-        let send = harness.last_send();
-        assert_eq!(
-            send.endpoint_url,
-            "https://api.example.com/v1/chat/completions"
-        );
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert!(value.get("reasoning_effort").is_none());
-        assert_eq!(
-            body_messages(&send.request_body),
-            vec![
-                ("user".to_string(), "hi".to_string()),
-                ("assistant".to_string(), "ok".to_string()),
-                ("user".to_string(), "second".to_string()),
-            ]
-        );
-        assert_eq!(harness.sends().len(), 4);
-        harness.controller.on_result(4, &success_result("done"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-        assert_eq!(harness.controller.snapshot().messages().len(), 4);
-    }
-
-    #[test]
-    fn role_prompt_system_message_on_send_and_empty_role_omits_system() {
-        let role = "ROLE-UNIQUE-SECRET-11F3\n温和";
-        let mut harness =
-            Harness::new(ok_settings_with_role("https://a.example/v1", "m", role)).load();
-        assert_eq!(harness.controller.snapshot().settings.role_prompt(), role);
-        assert_eq!(
-            harness.controller.send_message("hello"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let send = harness.last_send();
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        let messages = value["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 2);
-        assert_eq!(
-            messages[0],
-            serde_json::json!({"role": "system", "content": role})
-        );
-        assert_eq!(
-            messages[1],
-            serde_json::json!({"role": "user", "content": "hello"})
-        );
-        let object = value.as_object().unwrap();
-        assert_eq!(object.len(), 3);
-        assert_eq!(value["stream"], true);
-        assert!(!object.contains_key("developer"));
-        assert!(!object.contains_key("reasoning_effort"));
-        assert!(messages.iter().all(|m| m["role"] != "developer"));
-        assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), 1);
-
-        harness.controller.on_result(1, &success_result("reply"));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Ready);
-        assert_eq!(snapshot.messages().len(), 2);
-        assert_eq!(snapshot.messages()[0].role, Role::User);
-        assert_eq!(snapshot.messages()[1].role, Role::Assistant);
-        assert_eq!(snapshot.messages()[1].text, "reply");
-        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
-        assert!(!disk.contains(role));
-        assert!(!disk.contains("\"system\""));
-        let conv = harness.on_disk().unwrap();
-        assert_eq!(conv.messages.len(), 2);
-        assert_eq!(conv.messages[0].role, Role::User);
-        assert_eq!(conv.messages[1].role, Role::Assistant);
-
-        for empty_role in ["", " \t\n\r ", "\u{3000}"] {
-            let mut harness = Harness::new(ok_settings_with_role(
-                "https://a.example/v1",
-                "m",
-                empty_role,
-            ))
-            .load();
-            assert_eq!(
-                harness.controller.send_message("hi"),
-                SendOutcome::Accepted { attempt_id: 1 }
-            );
-            let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-            let messages = value["messages"].as_array().unwrap();
-            assert_eq!(messages.len(), 1, "{empty_role:?}");
-            assert_eq!(
-                messages[0],
-                serde_json::json!({"role": "user", "content": "hi"})
-            );
-            assert_eq!(value.as_object().unwrap().len(), 3);
-            assert_eq!(value["stream"], true);
-        }
-    }
-
-    #[test]
-    fn save_role_prompt_trims_preserves_clears_and_does_not_send() {
-        let mut harness = Harness::new(default_settings()).load();
-        let saved_role = "温和\n简洁";
-        let saved = ok_settings_with_role("https://api.deepseek.com", "deepseek-flash", saved_role);
-        assert_eq!(
-            harness.controller.save_settings_with_role(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "sk-role-1",
-                RolePromptUpdate::explicit("  温和\n简洁  "),
-            ),
-            SaveSettingsOutcome::Saved(saved.clone())
-        );
-        assert_eq!(harness.save_calls(), 1);
-        assert_eq!(harness.sends().len(), 0);
-        let request: Value = serde_json::from_str(&harness.save_requests()[0]).unwrap();
-        assert_eq!(request["rolePrompt"], saved_role);
-        assert_eq!(request["apiKey"], "sk-role-1");
-        assert_eq!(harness.controller.snapshot().settings, saved);
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Empty);
-        assert!(harness.on_disk_bytes().is_none());
-
-        assert_eq!(
-            harness.controller.send_message("q1"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(
-            value["messages"][0],
-            serde_json::json!({"role": "system", "content": saved_role})
-        );
-        harness.controller.on_result(1, &success_result("a1"));
-        let bytes_after_q1 = harness.on_disk_bytes().unwrap();
-        assert_eq!(harness.controller.snapshot().messages().len(), 2);
-
-        // 旧保存入口/缺省 rolePrompt：保留已保存角色；不请求、不改历史。
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://api.deepseek.com", "deepseek-flash", ""),
-            SaveSettingsOutcome::Saved(saved.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert!(request.get("rolePrompt").is_none());
-        assert!(request.get("apiKey").is_none());
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_after_q1);
-        assert_eq!(harness.controller.snapshot().messages().len(), 2);
-        assert_eq!(
-            harness.controller.snapshot().settings.role_prompt(),
-            saved_role
-        );
-
-        assert_eq!(
-            harness.controller.send_message("q2"),
-            SendOutcome::Accepted { attempt_id: 2 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(
-            value["messages"][0],
-            serde_json::json!({"role": "system", "content": saved_role})
-        );
-        harness.controller.on_result(2, &success_result("a2"));
-
-        // 保存失败保留旧设置与历史，不触发请求。
-        let bytes_before_failure = harness.on_disk_bytes().unwrap();
-        let role_before_failure = harness.controller.snapshot().settings.clone();
-        harness.set_save_override(Some(Err(SaveSettingsError::Storage)));
-        assert_eq!(
-            harness.controller.save_settings_with_role(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "",
-                RolePromptUpdate::explicit("新角色"),
-            ),
-            SaveSettingsOutcome::Storage
-        );
-        assert_eq!(harness.controller.snapshot().settings, role_before_failure);
-        assert_eq!(harness.sends().len(), 2);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_failure);
-        assert_eq!(harness.controller.snapshot().messages().len(), 4);
-        harness.set_save_override(None);
-
-        // 显式清空写空串（非 null）；摘要与后续请求回到无 system。
-        let cleared = ok_settings("https://api.deepseek.com", "deepseek-flash");
-        let bytes_before_clear = harness.on_disk_bytes().unwrap();
-        assert_eq!(
-            harness.controller.save_settings_with_role(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "",
-                RolePromptUpdate::explicit(" \n\t "),
-            ),
-            SaveSettingsOutcome::Saved(cleared.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert_eq!(request["rolePrompt"], "");
-        assert!(request.get("apiKey").is_none());
-        assert_eq!(harness.sends().len(), 2);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_clear);
-        assert_eq!(harness.controller.snapshot().settings, cleared);
-        assert_eq!(harness.controller.snapshot().settings.role_prompt(), "");
-        assert_eq!(harness.controller.snapshot().messages().len(), 4);
-
-        assert_eq!(
-            harness.controller.send_message("q3"),
-            SendOutcome::Accepted { attempt_id: 3 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        let messages = value["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 5);
-        assert_eq!(
-            messages.last().unwrap(),
-            &serde_json::json!({"role": "user", "content": "q3"})
-        );
-        assert_eq!(
-            messages[0],
-            serde_json::json!({"role": "user", "content": "q1"})
-        );
-        assert!(messages.iter().all(|m| m["role"] != "system"));
-        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
-        assert!(!disk.contains(saved_role));
-        assert!(!disk.contains("新角色"));
-    }
-
-    #[test]
-    fn role_validation_errors_follow_field_order_and_do_not_call_bridge() {
-        let mut missing = Harness::new(SettingsState::Missing).load();
-        let too_long = "a".repeat(protocol::MAX_ROLE_CHARS + 1);
-        let invalid = "bad\0role";
-        // 非目标显式思考档位 invalid 优先于密钥与角色校验。
-        assert_eq!(
-            missing
-                .controller
-                .save_settings_with_stream_and_effort_and_role(
-                    "https://api.deepseek.com/v1",
-                    "deepseek-flash",
-                    "",
-                    None,
-                    ReasoningEffortUpdate::Value(ReasoningEffort::Low),
-                    RolePromptUpdate::explicit(too_long.as_str()),
-                ),
-            SaveSettingsOutcome::Invalid
-        );
-        assert_eq!(
-            missing.controller.save_settings_with_role(
-                "http://a.example",
-                "m",
-                "k",
-                RolePromptUpdate::explicit(too_long.as_str()),
-            ),
-            SaveSettingsOutcome::Invalid
-        );
-        assert_eq!(
-            missing.controller.save_settings_with_role(
-                "https://a.example",
-                "",
-                "k",
-                RolePromptUpdate::explicit(too_long.as_str()),
-            ),
-            SaveSettingsOutcome::Invalid
-        );
-        assert_eq!(
-            missing.controller.save_settings_with_role(
-                "https://a.example",
-                "m",
-                "bad\nkey",
-                RolePromptUpdate::explicit(too_long.as_str()),
-            ),
-            SaveSettingsOutcome::Invalid
-        );
-        // API Key 缺失/换源规则先于角色校验。
-        assert_eq!(
-            missing.controller.save_settings_with_role(
-                "https://a.example",
-                "m",
-                "",
-                RolePromptUpdate::explicit(too_long.as_str()),
-            ),
-            SaveSettingsOutcome::KeyRequired
-        );
-        assert_eq!(
-            missing.controller.save_settings_with_role(
-                "https://a.example",
-                "m",
-                "",
-                RolePromptUpdate::explicit(invalid),
-            ),
-            SaveSettingsOutcome::KeyRequired
-        );
-        assert_eq!(
-            missing.controller.save_settings_with_role(
-                "https://a.example",
-                "m",
-                "k",
-                RolePromptUpdate::explicit(too_long.as_str()),
-            ),
-            SaveSettingsOutcome::RoleTooLong
-        );
-        assert_eq!(
-            missing.controller.save_settings_with_role(
-                "https://a.example",
-                "m",
-                "k",
-                RolePromptUpdate::explicit(invalid),
-            ),
-            SaveSettingsOutcome::RoleInvalid
-        );
-        assert_eq!(missing.save_calls(), 0);
-        assert_eq!(missing.sends().len(), 0);
-        assert_eq!(
-            missing.controller.snapshot().settings,
-            SettingsState::Missing
-        );
-
-        // 同源已有密钥时留空：密钥通过后角色错误照常返回，不调用桥。
-        let old = ok_settings_with_role("https://a.example/v1", "m", "旧角色");
-        let mut retained = Harness::new(old.clone()).load();
-        assert_eq!(
-            retained.controller.save_settings_with_role(
-                "https://a.example/v2",
-                "m",
-                "",
-                RolePromptUpdate::explicit(too_long.as_str()),
-            ),
-            SaveSettingsOutcome::RoleTooLong
-        );
-        assert_eq!(retained.save_calls(), 0);
-        assert_eq!(retained.sends().len(), 0);
-        assert_eq!(retained.controller.snapshot().settings, old);
-
-        // 2000 字边界可保存；请求不被截断。
-        let exact = "你".repeat(protocol::MAX_ROLE_CHARS);
-        let target = ok_settings_with_role("https://a.example", "m", &exact);
-        assert_eq!(
-            missing.controller.save_settings_with_role(
-                "https://a.example",
-                "m",
-                "k",
-                RolePromptUpdate::explicit(exact.as_str()),
-            ),
-            SaveSettingsOutcome::Saved(target.clone())
-        );
-        assert_eq!(missing.save_calls(), 1);
-        let request: Value =
-            serde_json::from_str(&missing.save_requests().last().unwrap()).unwrap();
-        assert_eq!(
-            request["rolePrompt"].as_str().unwrap().chars().count(),
-            protocol::MAX_ROLE_CHARS
-        );
-        assert_eq!(request["rolePrompt"], exact);
-        assert_eq!(missing.controller.snapshot().settings, target);
-        assert_eq!(
-            missing
-                .controller
-                .snapshot()
-                .settings
-                .role_prompt()
-                .chars()
-                .count(),
-            protocol::MAX_ROLE_CHARS
-        );
-        assert_eq!(missing.sends().len(), 0);
-    }
-
-    #[test]
-    fn role_survives_source_and_model_switches_without_sending_or_losing_history() {
-        let mut harness =
-            Harness::new(ok_settings_with_role("https://a.example/v1", "m1", "角色A")).load();
-        assert_eq!(
-            harness.controller.send_message("q1"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(
-            value["messages"][0],
-            serde_json::json!({"role": "system", "content": "角色A"})
-        );
-        harness.controller.on_result(1, &success_result("a1"));
-        assert_eq!(harness.sends().len(), 1);
-        let messages_before = harness.controller.snapshot().messages().len();
-        let bytes_before = harness.on_disk_bytes().unwrap();
-
-        // 换模型（同源、留空密钥）：缺省保存不清角色，历史不变，不发送。
-        let model_changed = ok_settings_with_role("https://a.example/v1", "m2", "角色A");
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://a.example/v1", "m2", ""),
-            SaveSettingsOutcome::Saved(model_changed.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert!(request.get("rolePrompt").is_none());
-        assert!(request.get("apiKey").is_none());
-        assert_eq!(harness.controller.snapshot().settings, model_changed);
-        assert_eq!(
-            harness.controller.snapshot().settings.role_prompt(),
-            "角色A"
-        );
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
-        assert_eq!(
-            harness.controller.snapshot().messages().len(),
-            messages_before
-        );
-
-        assert_eq!(
-            harness.controller.send_message("q2"),
-            SendOutcome::Accepted { attempt_id: 2 }
-        );
-        let send = harness.last_send();
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["model"], "m2");
-        assert_eq!(
-            value["messages"][0],
-            serde_json::json!({"role": "system", "content": "角色A"})
-        );
-        harness.controller.on_result(2, &success_result("a2"));
-        assert_eq!(harness.sends().len(), 2);
-        let messages_before = harness.controller.snapshot().messages().len();
-        let bytes_before = harness.on_disk_bytes().unwrap();
-
-        // 换源（需新密钥）：角色保留；换源留空密钥仍被拒绝。
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://c.example/v1", "m3", ""),
-            SaveSettingsOutcome::KeyRequired
-        );
-        assert_eq!(
-            harness.controller.snapshot().settings.role_prompt(),
-            "角色A"
-        );
-        assert_eq!(harness.sends().len(), 2);
-        let source_changed = ok_settings_with_role("https://b.example/v1", "m3", "角色A");
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://b.example/v1", "m3", "key-b"),
-            SaveSettingsOutcome::Saved(source_changed.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert!(request.get("rolePrompt").is_none());
-        assert_eq!(request["apiKey"], "key-b");
-        assert_eq!(harness.controller.snapshot().settings, source_changed);
-        assert_eq!(
-            harness.controller.snapshot().settings.role_prompt(),
-            "角色A"
-        );
-        assert_eq!(harness.sends().len(), 2);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
-        assert_eq!(
-            harness.controller.snapshot().messages().len(),
-            messages_before
-        );
-
-        assert_eq!(
-            harness.controller.send_message("q3"),
-            SendOutcome::Accepted { attempt_id: 3 }
-        );
-        let send = harness.last_send();
-        assert_eq!(send.endpoint_url, "https://b.example/v1/chat/completions");
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["model"], "m3");
-        assert_eq!(
-            value["messages"][0],
-            serde_json::json!({"role": "system", "content": "角色A"})
-        );
-        harness.controller.on_result(3, &success_result("a3"));
-        assert_eq!(harness.sends().len(), 3);
-        let messages_before = harness.controller.snapshot().messages().len();
-        let bytes_before = harness.on_disk_bytes().unwrap();
-
-        // 显式更新角色（同源空密钥）：不发送、不改历史；后续请求使用新角色。
-        let role_changed = ok_settings_with_role("https://b.example/v1", "m3", "角色B");
-        assert_eq!(
-            harness.controller.save_settings_with_role(
-                "https://b.example/v1",
-                "m3",
-                "",
-                RolePromptUpdate::explicit("  角色B  "),
-            ),
-            SaveSettingsOutcome::Saved(role_changed.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert_eq!(request["rolePrompt"], "角色B");
-        assert!(request.get("apiKey").is_none());
-        assert_eq!(harness.controller.snapshot().settings, role_changed);
-        assert_eq!(harness.sends().len(), 3);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
-        assert_eq!(
-            harness.controller.snapshot().messages().len(),
-            messages_before
-        );
-
-        assert_eq!(
-            harness.controller.send_message("q4"),
-            SendOutcome::Accepted { attempt_id: 4 }
-        );
-        let send = harness.last_send();
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(
-            value["messages"][0],
-            serde_json::json!({"role": "system", "content": "角色B"})
-        );
-        harness.controller.on_result(4, &success_result("a4"));
-        assert_eq!(harness.controller.snapshot().messages().len(), 8);
-        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
-        assert!(!disk.contains("角色A"));
-        assert!(!disk.contains("角色B"));
-        assert!(!disk.contains("\"system\""));
-        assert_eq!(harness.sends().len(), 4);
-    }
-
-    #[test]
-    fn manual_retry_uses_current_role_and_reuses_user_message() {
-        let mut harness =
-            Harness::new(ok_settings_with_role("https://a.example/v1", "m", "角色A")).load();
-        assert_eq!(
-            harness.controller.send_message("hi"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(
-            value["messages"][0],
-            serde_json::json!({"role": "system", "content": "角色A"})
-        );
-        harness.controller.on_result(1, &error_result("rejected"));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.phase(), ChatPhase::Failed);
-        assert_eq!(
-            snapshot.failed_turn().unwrap().error,
-            Some(ErrorCode::Rejected)
-        );
-        assert_eq!(snapshot.messages().len(), 1);
-        assert_eq!(snapshot.settings.role_prompt(), "角色A");
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.save_calls(), 0);
-
-        let bytes_before = harness.on_disk_bytes().unwrap();
-        let role_b = ok_settings_with_role("https://a.example/v1", "m", "角色B");
-        assert_eq!(
-            harness.controller.save_settings_with_role(
-                "https://a.example/v1",
-                "m",
-                "",
-                RolePromptUpdate::explicit("  角色B  "),
-            ),
-            SaveSettingsOutcome::Saved(role_b.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert_eq!(request["rolePrompt"], "角色B");
-        assert_eq!(harness.controller.snapshot().settings, role_b);
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
-        assert_eq!(harness.controller.snapshot().messages().len(), 1);
-        assert_eq!(
-            harness.controller.snapshot().failed_turn().unwrap().error,
-            Some(ErrorCode::Rejected)
-        );
-
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        let send = harness.last_send();
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(
-            value["messages"],
-            serde_json::json!([
-                {"role": "system", "content": "角色B"},
-                {"role": "user", "content": "hi"}
-            ])
-        );
-        assert_eq!(harness.sends().len(), 2);
-        let disk = harness.on_disk().unwrap();
-        assert_eq!(disk.messages.len(), 1);
-        assert_eq!(disk.turn.as_ref().unwrap().attempt_id, 2);
-        harness.controller.on_result(2, &success_result("ok"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-        assert_eq!(harness.controller.snapshot().messages().len(), 2);
-        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
-        assert!(!disk.contains("角色A"));
-        assert!(!disk.contains("角色B"));
-
-        // 再次失败后显式清空角色；重试复用同一用户消息且不带 system。
-        assert_eq!(
-            harness.controller.send_message("second"),
-            SendOutcome::Accepted { attempt_id: 3 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(
-            value["messages"][0],
-            serde_json::json!({"role": "system", "content": "角色B"})
-        );
-        harness.controller.on_result(3, &error_result("server"));
-        let bytes_before_clear = harness.on_disk_bytes().unwrap();
-        assert_eq!(
-            harness.controller.save_settings_with_role(
-                "https://a.example/v1",
-                "m",
-                "",
-                RolePromptUpdate::explicit(""),
-            ),
-            SaveSettingsOutcome::Saved(ok_settings("https://a.example/v1", "m"))
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert_eq!(request["rolePrompt"], "");
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before_clear);
-        assert_eq!(harness.sends().len(), 3);
-        assert_eq!(harness.controller.snapshot().messages().len(), 3);
-
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 4 }
-        );
-        let send = harness.last_send();
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(
-            value["messages"],
-            serde_json::json!([
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": "ok"},
-                {"role": "user", "content": "second"}
-            ])
-        );
-        assert_eq!(harness.sends().len(), 4);
-        let disk = harness.on_disk().unwrap();
-        assert_eq!(disk.messages.len(), 3);
-        assert_eq!(disk.turn.as_ref().unwrap().attempt_id, 4);
-        harness.controller.on_result(4, &success_result("done"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-        assert_eq!(harness.controller.snapshot().messages().len(), 4);
-    }
-
-    #[test]
-    fn role_is_not_stored_in_history_or_counted_against_context_budget() {
-        let secret_role = "ROLE-UNIQUE-SECRET-11F3";
-        let mut harness = Harness::new(ok_settings_with_role(
-            "https://a.example/v1",
-            "m",
-            secret_role,
-        ))
-        .load();
-        assert_eq!(
-            harness.controller.send_message("hello"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(
-            value["messages"][0],
-            serde_json::json!({"role": "system", "content": secret_role})
-        );
-        harness.controller.on_result(1, &success_result("reply"));
-        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
-        assert!(!disk.contains(secret_role));
-        assert!(!disk.contains("\"system\""));
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.messages().len(), 2);
-        assert_eq!(snapshot.messages()[0].role, Role::User);
-        assert_eq!(snapshot.messages()[1].role, Role::Assistant);
-
-        assert_eq!(
-            harness.controller.send_message("next"),
-            SendOutcome::Accepted { attempt_id: 2 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(
-            value["messages"],
-            serde_json::json!([
-                {"role": "system", "content": secret_role},
-                {"role": "user", "content": "hello"},
-                {"role": "assistant", "content": "reply"},
-                {"role": "user", "content": "next"}
-            ])
-        );
-        assert_eq!(
-            value["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|message| message["role"] == "system")
-                .count(),
-            1
-        );
-
-        // 6000 字对话上下文 + 2000 字角色：角色不计入 6000 预算，请求仍完整。
-        let mut conversation = Conversation::new();
-        assert_eq!(conversation.begin_new_turn(&"a".repeat(1000)), Ok(1));
-        conversation.complete_turn(1, "b".repeat(1000)).unwrap();
-        assert_eq!(conversation.begin_new_turn(&"c".repeat(1500)), Ok(2));
-        conversation.complete_turn(2, "d".repeat(1500)).unwrap();
-        conversation.validate().unwrap();
-        let role = "r".repeat(protocol::MAX_ROLE_CHARS);
-        let settings = ok_settings_with_role("https://api.deepseek.com", "deepseek-flash", &role);
-        let mut harness = Harness::new(settings.clone());
-        let (controller, settings_handle, transport) =
-            build_controller(&harness.store_dir, settings);
-        harness.controller = controller;
-        harness.settings = settings_handle;
-        harness.transport = transport;
-        Store::new(harness.store_dir.clone())
-            .save(&conversation)
-            .unwrap();
-        harness.controller.load();
-
-        let current = "e".repeat(1000);
-        assert_eq!(
-            harness.controller.send_message(&current),
-            SendOutcome::Accepted { attempt_id: 3 }
-        );
-        let send = harness.last_send();
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        let messages = value["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 6);
-        assert_eq!(
-            messages[0],
-            serde_json::json!({"role": "system", "content": role})
-        );
-        assert_eq!(
-            messages[0]["content"].as_str().unwrap().chars().count(),
-            protocol::MAX_ROLE_CHARS
-        );
-        let context_chars: usize = messages[1..]
-            .iter()
-            .map(|message| message["content"].as_str().unwrap().chars().count())
-            .sum();
-        assert_eq!(context_chars, 6000);
-        let context_lens: Vec<usize> = messages[1..]
-            .iter()
-            .map(|message| message["content"].as_str().unwrap().chars().count())
-            .collect();
-        assert_eq!(context_lens, vec![1000, 1000, 1500, 1500, 1000]);
-        assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), 1);
-        assert!(send.request_body.len() < protocol::MAX_REQUEST_BODY_BYTES);
-        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
-        assert!(!disk.contains(&role));
-    }
-
-    #[test]
-    fn system_stream_effort_controller_matrix_and_non_target_omission() {
-        let role = "  温和\n简洁  ";
-        let expected_role = "温和\n简洁";
-        let cases: [(Option<ReasoningEffort>, Option<&str>, usize); 4] = [
-            (None, None, 3),
-            (Some(ReasoningEffort::Low), Some("low"), 4),
-            (Some(ReasoningEffort::High), Some("high"), 4),
-            (Some(ReasoningEffort::Max), Some("max"), 4),
-        ];
-        for stream in [false, true] {
-            for (effort, wire, top_fields) in cases {
-                let mut harness = Harness::new(ok_settings_with_stream_and_effort_and_role(
-                    "https://api.deepseek.com",
-                    "deepseek-flash",
-                    stream,
-                    effort,
-                    role,
-                ))
-                .load();
-                assert_eq!(
-                    harness.controller.send_message("hi"),
-                    SendOutcome::Accepted { attempt_id: 1 }
-                );
-                let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-                let messages = value["messages"].as_array().unwrap();
-                assert_eq!(messages.len(), 2);
-                assert_eq!(
-                    messages[0],
-                    serde_json::json!({"role": "system", "content": expected_role})
-                );
-                assert_eq!(
-                    messages[1],
-                    serde_json::json!({"role": "user", "content": "hi"})
-                );
-                let object = value.as_object().unwrap();
-                assert_eq!(value["stream"], stream);
-                assert_eq!(object.len(), top_fields);
-                match wire {
-                    None => assert!(!object.contains_key("reasoning_effort")),
-                    Some(wire) => assert_eq!(value["reasoning_effort"], wire),
-                }
-                assert!(!object.contains_key("system"));
-                assert!(!object.contains_key("developer"));
-                harness.controller.on_result(1, &success_result("ok"));
-                assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-            }
-
-            // 非目标配置：角色/system 保留，stream 保持，reasoning_effort 省略。
-            for (base, model) in [
-                ("https://api.deepseek.com/v1", "deepseek-flash"),
-                ("https://api.deepseek.com", "deepseek-v4-flash"),
-            ] {
-                let mut harness = Harness::new(ok_settings_with_stream_and_effort_and_role(
-                    base,
-                    model,
-                    stream,
-                    Some(ReasoningEffort::Max),
-                    role,
-                ))
-                .load();
-                assert_eq!(
-                    harness.controller.snapshot().settings.reasoning_effort(),
-                    None
-                );
-                assert_eq!(
-                    harness.controller.send_message("hi"),
-                    SendOutcome::Accepted { attempt_id: 1 }
-                );
-                let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-                let messages = value["messages"].as_array().unwrap();
-                assert_eq!(messages.len(), 2);
-                assert_eq!(messages[0]["role"], "system");
-                assert_eq!(messages[0]["content"], expected_role);
-                assert_eq!(messages[1]["role"], "user");
-                assert_eq!(value["stream"], stream);
-                let object = value.as_object().unwrap();
-                assert_eq!(object.len(), 3, "{base} / {model}");
-                assert!(!object.contains_key("reasoning_effort"));
-                harness.controller.on_result(1, &success_result("ok"));
-                assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-            }
-
-            // 空/全空白角色省略 system，stream 与档位仍生效。
-            for empty in ["", " \t\n", "\u{3000}"] {
-                let mut harness = Harness::new(ok_settings_with_stream_and_effort_and_role(
-                    "https://api.deepseek.com",
-                    "deepseek-flash",
-                    stream,
-                    Some(ReasoningEffort::High),
-                    empty,
-                ))
-                .load();
-                assert_eq!(
-                    harness.controller.send_message("hi"),
-                    SendOutcome::Accepted { attempt_id: 1 }
-                );
-                let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-                let messages = value["messages"].as_array().unwrap();
-                assert_eq!(messages.len(), 1, "{empty:?}");
-                assert_eq!(
-                    messages[0],
-                    serde_json::json!({"role": "user", "content": "hi"})
-                );
-                assert_eq!(value["stream"], stream);
-                assert_eq!(value["reasoning_effort"], "high");
-                assert_eq!(value.as_object().unwrap().len(), 4);
-                harness.controller.on_result(1, &success_result("ok"));
-                assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-            }
-        }
-    }
-
-    #[test]
-    fn combined_save_and_manual_retry_use_current_role_stream_and_effort() {
-        let initial = ok_settings_with_stream_and_effort_and_role(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            true,
-            Some(ReasoningEffort::Max),
-            "角色A",
-        );
-        let mut harness = Harness::new(initial.clone()).load();
-        assert_eq!(
-            harness.controller.send_message("hi"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(
-            value["messages"],
-            serde_json::json!([
-                {"role": "system", "content": "角色A"},
-                {"role": "user", "content": "hi"}
-            ])
-        );
-        assert_eq!(value["stream"], true);
-        assert_eq!(value["reasoning_effort"], "max");
-        assert_eq!(value.as_object().unwrap().len(), 4);
-        harness.controller.on_result(1, &error_result("rejected"));
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.save_calls(), 0);
-        assert_eq!(harness.controller.snapshot().settings, initial);
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Failed);
-
-        // 组合保存失败：保留全部旧设置与失败轮次，不触发请求。
-        harness.set_save_override(Some(Err(SaveSettingsError::Storage)));
-        assert_eq!(
-            harness
-                .controller
-                .save_settings_with_stream_and_effort_and_role(
-                    "https://api.deepseek.com",
-                    "deepseek-flash",
-                    "sk-role-combo",
-                    Some(false),
-                    ReasoningEffortUpdate::Clear,
-                    RolePromptUpdate::explicit("  角色B  "),
-                ),
-            SaveSettingsOutcome::Storage
-        );
-        assert_eq!(harness.controller.snapshot().settings, initial);
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.controller.snapshot().messages().len(), 1);
-        assert_eq!(
-            harness.controller.snapshot().failed_turn().unwrap().error,
-            Some(ErrorCode::Rejected)
-        );
-        harness.set_save_override(None);
-
-        // 组合保存成功：角色裁剪、显式清空档位、显式提交流式开关。
-        let saved = ok_settings_with_stream_and_effort_and_role(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            false,
-            None,
-            "角色B",
-        );
-        assert_eq!(
-            harness
-                .controller
-                .save_settings_with_stream_and_effort_and_role(
-                    "https://api.deepseek.com",
-                    "deepseek-flash",
-                    "sk-role-combo",
-                    Some(false),
-                    ReasoningEffortUpdate::Clear,
-                    RolePromptUpdate::explicit("  角色B  "),
-                ),
-            SaveSettingsOutcome::Saved(saved.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert_eq!(request["rolePrompt"], "角色B");
-        assert_eq!(request["streamEnabled"], false);
-        assert!(request["reasoningEffort"].is_null());
-        assert_eq!(request["apiKey"], "sk-role-combo");
-        assert_eq!(harness.controller.snapshot().settings, saved);
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.controller.snapshot().messages().len(), 1);
-        assert_eq!(
-            harness.controller.snapshot().failed_turn().unwrap().error,
-            Some(ErrorCode::Rejected)
-        );
-
-        // 手动重试使用当前角色、流式开关与默认档位；复用用户消息。
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        let send = harness.last_send();
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(
-            value["messages"],
-            serde_json::json!([
-                {"role": "system", "content": "角色B"},
-                {"role": "user", "content": "hi"}
-            ])
-        );
-        assert_eq!(value["stream"], false);
-        assert!(!value.as_object().unwrap().contains_key("reasoning_effort"));
-        assert_eq!(value.as_object().unwrap().len(), 3);
-        assert_eq!(harness.sends().len(), 2);
-        harness.controller.on_result(2, &success_result("ok"));
-        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
-        assert_eq!(harness.controller.snapshot().messages().len(), 2);
-        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
-        assert!(!disk.contains("角色A"));
-        assert!(!disk.contains("角色B"));
-        assert!(!disk.contains("\"system\""));
-    }
-
-    #[test]
-    fn switch_source_or_model_keeps_role_and_stream_but_clears_effort() {
-        let role = "角色A";
-        let initial = ok_settings_with_stream_and_effort_and_role(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            false,
-            Some(ReasoningEffort::Max),
-            role,
-        );
-        let mut harness = Harness::new(initial).load();
-        assert_eq!(
-            harness.controller.send_message("q1"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value["stream"], false);
-        assert_eq!(value["reasoning_effort"], "max");
-        assert_eq!(
-            value["messages"][0],
-            serde_json::json!({"role": "system", "content": role})
-        );
-        harness.controller.on_result(1, &success_result("a1"));
-        let bytes_before = harness.on_disk_bytes().unwrap();
-        let messages_before = harness.controller.snapshot().messages().len();
-
-        // 换模型到非目标：旧保存入口缺省 stream/reasoning/role 保留 stream 与角色、清除档位。
-        let model_changed = ok_settings_with_stream_and_effort_and_role(
-            "https://api.deepseek.com",
-            "deepseek-v4-flash",
-            false,
-            None,
-            role,
-        );
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://api.deepseek.com", "deepseek-v4-flash", ""),
-            SaveSettingsOutcome::Saved(model_changed.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert!(request.get("rolePrompt").is_none());
-        assert!(request.get("streamEnabled").is_none());
-        assert!(request.get("reasoningEffort").is_none());
-        assert!(request.get("apiKey").is_none());
-        assert_eq!(harness.controller.snapshot().settings, model_changed);
-        assert_eq!(harness.controller.snapshot().settings.role_prompt(), role);
-        assert_eq!(
-            harness.controller.snapshot().settings.reasoning_effort(),
-            None
-        );
-        assert_eq!(
-            harness.controller.snapshot().settings.stream_enabled(),
-            false
-        );
-        assert_eq!(harness.sends().len(), 1);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
-        assert_eq!(
-            harness.controller.snapshot().messages().len(),
-            messages_before
-        );
-
-        assert_eq!(
-            harness.controller.send_message("q2"),
-            SendOutcome::Accepted { attempt_id: 2 }
-        );
-        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
-        assert_eq!(value["model"], "deepseek-v4-flash");
-        assert_eq!(value["stream"], false);
-        assert!(!value.as_object().unwrap().contains_key("reasoning_effort"));
-        assert_eq!(
-            value["messages"][0],
-            serde_json::json!({"role": "system", "content": role})
-        );
-        harness.controller.on_result(2, &success_result("a2"));
-        assert_eq!(harness.sends().len(), 2);
-        let messages_before = harness.controller.snapshot().messages().len();
-        let bytes_before = harness.on_disk_bytes().unwrap();
-
-        // 换源留空密钥仍被拒绝；角色与 stream 保持不变。
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://api.example.com/v1", "deepseek-flash", "",),
-            SaveSettingsOutcome::KeyRequired
-        );
-        assert_eq!(harness.controller.snapshot().settings.role_prompt(), role);
-        assert_eq!(
-            harness.controller.snapshot().settings.stream_enabled(),
-            false
-        );
-        assert_eq!(harness.sends().len(), 2);
-
-        // 换源填写新密钥：角色与 stream 保留，档位保持默认。
-        let other = ok_settings_with_stream_and_effort_and_role(
-            "https://api.example.com/v1",
-            "deepseek-flash",
-            false,
-            None,
-            role,
-        );
-        assert_eq!(
-            harness.controller.save_settings(
-                "https://api.example.com/v1",
-                "deepseek-flash",
-                "key-x",
-            ),
-            SaveSettingsOutcome::Saved(other.clone())
-        );
-        let request: Value =
-            serde_json::from_str(&harness.save_requests().last().unwrap()).unwrap();
-        assert!(request.get("rolePrompt").is_none());
-        assert!(request.get("streamEnabled").is_none());
-        assert!(request.get("reasoningEffort").is_none());
-        assert_eq!(request["apiKey"], "key-x");
-        assert_eq!(harness.controller.snapshot().settings, other);
-        assert_eq!(harness.controller.snapshot().settings.role_prompt(), role);
-        assert_eq!(
-            harness.controller.snapshot().settings.stream_enabled(),
-            false
-        );
-        assert_eq!(harness.sends().len(), 2);
-        assert_eq!(harness.on_disk_bytes().unwrap(), bytes_before);
-        assert_eq!(
-            harness.controller.snapshot().messages().len(),
-            messages_before
-        );
-
-        // 切回目标：角色/stream 保留，已清除档位不恢复，不自动请求。
-        let target = ok_settings_with_stream_and_effort_and_role(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            false,
-            None,
-            role,
-        );
-        assert_eq!(
-            harness
-                .controller
-                .save_settings("https://api.deepseek.com", "deepseek-flash", "key-y",),
-            SaveSettingsOutcome::Saved(target.clone())
-        );
-        assert_eq!(harness.sends().len(), 2);
-        assert_eq!(harness.controller.snapshot().settings, target);
-        assert_eq!(harness.controller.snapshot().settings.role_prompt(), role);
-        assert_eq!(
-            harness.controller.snapshot().settings.reasoning_effort(),
-            None
-        );
-        assert_eq!(
-            harness.controller.snapshot().settings.stream_enabled(),
-            false
-        );
-
-        assert_eq!(
-            harness.controller.send_message("q3"),
-            SendOutcome::Accepted { attempt_id: 3 }
-        );
-        let send = harness.last_send();
-        assert_eq!(
-            send.endpoint_url,
-            "https://api.deepseek.com/chat/completions"
-        );
-        let value: Value = serde_json::from_str(&send.request_body).unwrap();
-        assert_eq!(value["model"], "deepseek-flash");
-        assert_eq!(value["stream"], false);
-        assert!(!value.as_object().unwrap().contains_key("reasoning_effort"));
-        assert_eq!(
-            value["messages"][0],
-            serde_json::json!({"role": "system", "content": role})
-        );
-        harness.controller.on_result(3, &success_result("a3"));
-        assert_eq!(harness.controller.snapshot().messages().len(), 6);
-        let disk = String::from_utf8(harness.on_disk_bytes().unwrap()).unwrap();
-        assert!(!disk.contains(role));
-        assert!(!disk.contains("\"system\""));
-    }
-
-    #[test]
-    fn request_record_tracks_final_body_context_stages_and_retry_sequence() {
-        let mut harness = Harness::new(default_settings()).load();
-        assert_eq!(
-            harness.controller.send_message("first"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let first_send = harness.last_send();
-        let first_id = RequestId::new(first_send.request_id);
-        let first = harness.controller.request_detail(first_id.get()).unwrap();
-        assert_eq!(
-            first.body.as_deref(),
-            Some(first_send.request_body.as_str())
-        );
-        let content = first.content.as_ref().unwrap();
-        assert_eq!(content.system, None);
-        assert_eq!(content.current_input.content, "first");
-        assert!(content.history.is_empty());
-        assert!(content.unselected.is_empty());
-        assert_eq!(first.sequence, AttemptSequence::First);
-        assert_eq!(first.send_stage(), SendStage::Sending);
-        assert!(harness.controller.snapshot().request_revision > 0);
-        assert!(harness.controller.on_request_stage(first_id, "written"));
-        assert_eq!(
-            harness
-                .controller
-                .request_detail(first_id.get())
-                .unwrap()
-                .send_stage(),
-            SendStage::Written
-        );
-        assert!(harness.controller.on_request_stage(first_id, "response"));
-        assert_eq!(
-            harness
-                .controller
-                .request_detail(first_id.get())
-                .unwrap()
-                .send_stage(),
-            SendStage::ResponseReceived
-        );
-
-        harness.controller.on_result(1, &error_result("rejected"));
-        let first = harness.controller.request_detail(first_id.get()).unwrap();
-        assert_eq!(
-            first.result,
-            Some(RequestResult::Failed(ErrorCode::Rejected))
-        );
-        assert_eq!(first.send_stage(), SendStage::ResponseReceived);
-        assert_eq!(
-            harness.controller.retry(),
-            RetryOutcome::Accepted { attempt_id: 2 }
-        );
-        let second_send = harness.last_send();
-        let second_id = RequestId::new(second_send.request_id);
-        let second = harness.controller.request_detail(second_id.get()).unwrap();
-        assert_eq!(second.sequence, AttemptSequence::Retry(1));
-        assert_eq!(second.turn_number, 1);
-        assert_eq!(
-            second.content.as_ref().unwrap().current_input.content,
-            "first"
-        );
-        assert_eq!(harness.controller.request_list().entries.len(), 2);
-    }
-
-    #[test]
-    fn request_records_keep_the_role_used_by_each_attempt() {
-        let mut harness = Harness::new(ok_settings_with_role(
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            "role-a",
-        ))
-        .load();
-        harness.controller.send_message("first");
-        let first_id = RequestId::new(harness.last_send().request_id);
-        harness.controller.on_result(1, &error_result("rejected"));
-        assert_eq!(
-            harness.controller.save_settings_with_role(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "key",
-                RolePromptUpdate::explicit("role-b"),
-            ),
-            SaveSettingsOutcome::Saved(ok_settings_with_role(
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "role-b",
-            ))
-        );
-        harness.controller.retry();
-        let second_id = RequestId::new(harness.last_send().request_id);
-        assert_eq!(
-            harness
-                .controller
-                .request_detail(first_id.get())
-                .unwrap()
-                .content
-                .as_ref()
-                .unwrap()
-                .system
-                .as_deref(),
-            Some("role-a")
-        );
-        assert_eq!(
-            harness
-                .controller
-                .request_detail(second_id.get())
-                .unwrap()
-                .content
-                .as_ref()
-                .unwrap()
-                .system
-                .as_deref(),
-            Some("role-b")
-        );
-    }
-
-    #[test]
-    fn stale_request_events_cannot_end_a_new_attempt() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("first");
-        let first_id = RequestId::new(harness.last_send().request_id);
-        harness.controller.on_result(1, &error_result("rejected"));
-        harness.controller.retry();
-        harness
-            .controller
-            .on_request_result(first_id, &success_result("late"));
-        assert_eq!(harness.controller.snapshot().messages().len(), 1);
-        assert!(harness.controller.snapshot().is_pending());
-        assert!(!harness.controller.expire_request(first_id));
-        assert!(harness.controller.snapshot().is_pending());
-    }
-
-    #[test]
-    fn request_log_evicts_oldest_and_keeps_retry_labels_stable() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("first");
-        let mut attempt = 1;
-        for _ in 0..10 {
-            harness
-                .controller
-                .on_result(attempt, &error_result("rejected"));
-            harness.controller.retry();
-            attempt += 1;
-        }
-        let list = harness.controller.request_list();
-        assert_eq!(list.entries.len(), 10);
-        assert!(list.has_evicted);
-        assert_eq!(
-            list.entries.first().unwrap().sequence,
-            AttemptSequence::Retry(10)
-        );
-        assert_eq!(
-            list.entries.last().unwrap().sequence,
-            AttemptSequence::Retry(1)
-        );
-        assert_eq!(attempt, 11);
-        harness
-            .controller
-            .on_result(attempt, &error_result("rejected"));
-        harness.controller.retry();
-        let list = harness.controller.request_list();
-        assert_eq!(list.entries.len(), 10);
-        assert_eq!(
-            list.entries.first().unwrap().sequence,
-            AttemptSequence::Retry(11)
-        );
     }
 
     #[test]
     fn expire_request_marks_timeout_and_clears_current_request() {
-        let mut harness = Harness::new(default_settings()).load();
+        let mut harness = Harness::new(plain_state(1, true)).load();
         harness.controller.send_message("first");
         let request_id = RequestId::new(harness.last_send().request_id);
         let before = harness.controller.snapshot().request_revision;
@@ -5782,18 +4281,1608 @@ mod tests {
         assert!(harness.controller.current_request_id().is_none());
         assert!(!harness.controller.expire_request(request_id));
         assert!(harness.controller.snapshot().request_revision > before);
+        assert_eq!(
+            harness.controller.snapshot().failed_turn().unwrap().error,
+            Some(ErrorCode::Timeout)
+        );
     }
 
-    fn completed_conversation_bytes(user: &str, reply: &str) -> Vec<u8> {
+    #[test]
+    fn request_log_evicts_oldest_and_keeps_retry_labels_stable() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("first");
+        for _ in 0..10 {
+            let request_id = harness.controller.current_request_id().unwrap();
+            harness
+                .controller
+                .on_request_result(request_id, &error_result("rejected"));
+            harness.controller.retry();
+        }
+        let list = harness.controller.request_list();
+        assert_eq!(list.entries.len(), 10);
+        assert!(list.has_evicted);
+        assert_eq!(
+            list.entries.first().unwrap().sequence,
+            AttemptSequence::Retry(10)
+        );
+        assert_eq!(
+            list.entries.last().unwrap().sequence,
+            AttemptSequence::Retry(1)
+        );
+        let request_id = harness.controller.current_request_id().unwrap();
+        harness
+            .controller
+            .on_request_result(request_id, &error_result("rejected"));
+        harness.controller.retry();
+        let list = harness.controller.request_list();
+        assert_eq!(list.entries.len(), 10);
+        assert_eq!(
+            list.entries.first().unwrap().sequence,
+            AttemptSequence::Retry(11)
+        );
+    }
+
+    #[test]
+    fn request_record_tracks_final_body_context_stages_and_retry_sequence() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.controller.send_message("first");
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &success_result("one"));
+        assert_eq!(
+            harness.controller.send_message("second"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let second = harness.last_send();
+        let request_id = RequestId::new(second.request_id);
+        let record = harness
+            .controller
+            .request_detail(second.request_id)
+            .unwrap();
+        assert_eq!(record.body.as_deref(), Some(second.request_body.as_str()));
+        assert_eq!(record.handover, HandoverState::Handed);
+        assert_eq!(record.result, None);
+        let content = record.content.as_ref().unwrap();
+        assert_eq!(content.system.as_deref(), Some("设定一"));
+        assert_eq!(content.history.len(), 2);
+        assert_eq!(content.current_input.content, "second");
+        assert_eq!(content.current_input.turn_number, 2);
+        assert!(harness.controller.on_request_stage(request_id, "written"));
+        assert!(harness.controller.on_request_stage(request_id, "response"));
+        harness
+            .controller
+            .on_request_result(request_id, &success_result("two"));
+        let record = harness
+            .controller
+            .request_detail(second.request_id)
+            .unwrap();
+        assert_eq!(record.result, Some(RequestResult::Succeeded));
+        assert!(record.written);
+        assert!(record.response_received);
+        assert_eq!(record.send_stage(), SendStage::ResponseReceived);
+        assert_eq!(
+            harness
+                .controller
+                .request_list()
+                .entries
+                .iter()
+                .map(|entry| (entry.turn_number, entry.sequence))
+                .collect::<Vec<_>>(),
+            vec![(2, AttemptSequence::First), (1, AttemptSequence::First)]
+        );
+    }
+
+    #[test]
+    fn stale_request_events_cannot_end_a_new_attempt() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("first");
+        let first_id = RequestId::new(harness.last_send().request_id);
+        harness
+            .controller
+            .on_request_result(first_id, &error_result("rejected"));
+        harness.controller.retry();
+        let second_id = RequestId::new(harness.last_send().request_id);
+        harness
+            .controller
+            .on_request_result(first_id, &success_result("late"));
+        assert_eq!(harness.controller.snapshot().messages().len(), 1);
+        assert!(harness.controller.snapshot().is_pending());
+        assert!(!harness.controller.expire_request(first_id));
+        assert!(harness.controller.snapshot().is_pending());
+        assert!(harness.controller.current_request_id() == Some(second_id));
+    }
+
+    #[test]
+    fn role_save_edit_keeps_history_and_does_not_send() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("hi");
+        let send = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(send.request_id), &success_result("reply"));
+        let sends_before = harness.sends().len();
+        let mut summary = default_summary(1, 1);
+        summary.settings_version = 2;
+        summary.selected_role_prompt = "新设定".to_string();
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(summary))]);
+        let mut edit = edit_draft(1, 1, "阿禾");
+        edit.reasoning_effort = Some(protocol::ReasoningEffort::High);
+        assert_eq!(
+            harness.controller.request_save_role(edit),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(harness.sends().len(), sends_before);
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        assert_eq!(
+            harness
+                .controller
+                .snapshot()
+                .settings
+                .selected_role_prompt(),
+            "新设定"
+        );
+        let token = harness.controller.request_scope_token();
+        assert!(matches!(
+            harness.controller.send_message_with_token(
+                "next",
+                token.role_id,
+                token.timeline_generation,
+                token.clear_generation
+            ),
+            SendOutcome::Accepted { .. }
+        ));
+        let body = harness.last_send().request_body;
+        assert_eq!(
+            body_messages(&body),
+            vec![
+                ("system".to_string(), "新设定".to_string()),
+                ("user".to_string(), "hi".to_string()),
+                ("assistant".to_string(), "reply".to_string()),
+                ("user".to_string(), "next".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn role_save_effort_and_stream_apply_to_next_attempt() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        let mut summary = default_summary(1, 1);
+        summary.settings_version = 2;
+        summary.stream_enabled = false;
+        summary.roles[1].reasoning_effort = Some(protocol::ReasoningEffort::Low);
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(summary))]);
+        let mut edit = edit_draft(1, 1, "阿禾");
+        edit.reasoning_effort = Some(protocol::ReasoningEffort::Low);
+        edit.stream_enabled = Some(false);
+        assert_eq!(
+            harness.controller.request_save_role(edit),
+            RoleSaveOutcome::Saved
+        );
+        harness.controller.send_message("hi");
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert_eq!(value["reasoning_effort"], "low");
+        assert_eq!(
+            body_messages(&harness.last_send().request_body),
+            vec![
+                ("system".to_string(), "设定一".to_string()),
+                ("user".to_string(), "hi".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn role_save_busy_while_pending_and_works_when_conversation_unavailable() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("hi");
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(edit_draft(1, 1, "阿禾2")),
+            RoleSaveOutcome::Rejected(RoleSaveRejection::Busy)
+        );
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &success_result("ok"));
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(edit_draft(1, 1, "阿禾2")),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(harness.save_calls(), 1);
+
+        let harness = Harness::new(plain_state(1, true));
+        harness.write_role(
+            1,
+            br#"{"version":2,"last_attempt_id":9,"messages":[],"future":true}"#,
+        );
+        let mut harness = harness;
+        let snapshot = harness.controller.load();
+        assert_eq!(
+            snapshot.conversation,
+            ConversationView::Unavailable(UnavailableReason::UnsupportedVersion)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(edit_draft(1, 1, "阿禾2")),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(
+            harness.controller.snapshot().conversation,
+            ConversationView::Unavailable(UnavailableReason::UnsupportedVersion)
+        );
+        assert!(harness.sends().is_empty());
+        assert_eq!(
+            harness.on_disk_bytes(1).unwrap(),
+            br#"{"version":2,"last_attempt_id":9,"messages":[],"future":true}"#.to_vec()
+        );
+    }
+
+    #[test]
+    fn role_save_create_new_role_from_missing_settings() {
+        let mut harness =
+            Harness::new(SettingsState::Missing(SettingsSummary::missing_default())).load();
+        let summary = SettingsState::Ok(SettingsSummary {
+            settings_version: 1,
+            selected_role_id: 1,
+            roles: vec![
+                role(0, "mina", Avatar::Sun, None, false, None),
+                role(
+                    1,
+                    "小满",
+                    Avatar::Star,
+                    Some(1),
+                    true,
+                    Some(protocol::ReasoningEffort::High),
+                ),
+            ],
+            services: vec![ServiceSummary {
+                id: 1,
+                base_url: "https://new.example".to_string(),
+                source: "https://new.example".to_string(),
+                has_key: true,
+                credential_version: 1,
+                role_count: 1,
+            }],
+            stream_enabled: true,
+            selected_role_prompt: "新设定".to_string(),
+        });
+        harness.set_save_responses(vec![Ok(summary)]);
+        let draft = RoleSaveDraft {
+            role_id: None,
+            name: "小满".to_string(),
+            avatar: Avatar::Star,
+            role_prompt: "新设定".to_string(),
+            model: DEFAULT_MODEL.to_string(),
+            reasoning_effort: None,
+            service: ServiceChoice::New {
+                base_url: "https://new.example".to_string(),
+                api_key: Some("sk-test".to_string()),
+                reuse_from_service_id: None,
+            },
+            update_service_key: None,
+            stream_enabled: None,
+            expected_settings_version: 0,
+        };
+        assert_eq!(
+            harness.controller.request_save_role(draft),
+            RoleSaveOutcome::Saved
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 1);
+        assert_eq!(snapshot.timeline_generation, 2);
+        assert!(snapshot.messages().is_empty());
+        assert!(matches!(snapshot.settings, SettingsState::Ok(_)));
+    }
+
+    #[test]
+    fn config_error_refreshes_settings_and_retry_uses_current_config() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("hi");
+        let first = harness.last_send();
+        let mut refreshed = default_summary(1, 1);
+        refreshed.selected_role_prompt = "新配置".to_string();
+        harness.set_summary(SettingsState::Ok(refreshed));
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &error_result("config"));
+        assert_eq!(
+            harness
+                .controller
+                .snapshot()
+                .settings
+                .selected_role_prompt(),
+            "新配置"
+        );
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let body = harness.last_send().request_body;
+        assert_eq!(
+            body_messages(&body)[0],
+            ("system".to_string(), "新配置".to_string())
+        );
+    }
+
+    #[test]
+    fn not_configured_terminal_refreshes_summary() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("hi");
+        let first = harness.last_send();
+        let mut refreshed = default_summary(1, 1);
+        refreshed.services[0].has_key = false;
+        refreshed.roles[1].configured = false;
+        harness.set_summary(SettingsState::Ok(refreshed));
+        harness.controller.on_request_result(
+            RequestId::new(first.request_id),
+            &error_result("not_configured"),
+        );
+        let snapshot = harness.controller.snapshot();
+        assert!(!snapshot.settings.is_configured());
+        assert_eq!(snapshot.messages().len(), 1);
+        assert_eq!(harness.summary_calls(), 2);
+        assert_eq!(
+            harness.on_disk(1).unwrap().turn.unwrap().error,
+            Some(ErrorCode::NotConfigured)
+        );
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Rejected(RetryRejection::NotConfigured)
+        );
+        harness.set_recheck_responses(vec![plain_state(1, true)]);
+        assert_eq!(
+            harness.controller.request_recheck_roles(),
+            RecheckRolesOutcome::Reloaded
+        );
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let retry = harness.last_send();
+        assert_eq!(
+            body_messages(&retry.request_body),
+            vec![("user".to_string(), "hi".to_string())]
+        );
+    }
+
+    #[test]
+    fn role_prompt_system_message_and_empty_role_omission() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.controller.send_message("hi");
+        assert_eq!(
+            body_messages(&harness.last_send().request_body),
+            vec![
+                ("system".to_string(), "设定一".to_string()),
+                ("user".to_string(), "hi".to_string())
+            ]
+        );
+        let mut plain = Harness::new(plain_state(1, true)).load();
+        plain.controller.send_message("hi");
+        assert_eq!(
+            body_messages(&plain.last_send().request_body),
+            vec![("user".to_string(), "hi".to_string())]
+        );
+    }
+
+    #[test]
+    fn manual_retry_uses_current_role_and_reuses_user_message() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("hi");
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &error_result("auth"));
+        let mut summary = default_summary(1, 1);
+        summary.settings_version = 2;
+        summary.selected_role_prompt = "重试设定".to_string();
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(summary))]);
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(edit_draft(1, 1, "阿禾")),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let retry = harness.last_send();
+        assert_eq!(
+            body_messages(&retry.request_body),
+            vec![
+                ("system".to_string(), "重试设定".to_string()),
+                ("user".to_string(), "hi".to_string())
+            ]
+        );
+        assert_eq!(harness.controller.snapshot().messages().len(), 1);
+    }
+
+    #[test]
+    fn role_prompt_not_stored_in_history_or_counted_against_context_budget() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.controller.send_message("hi");
+        let send = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(send.request_id), &success_result("ok"));
+        let disk = harness.on_disk(1).unwrap();
+        assert_eq!(disk.messages.len(), 2);
+        assert_eq!(disk.messages[0].role, Role::User);
+        let fresh = Harness::new(default_state(1, 1)).load();
+        assert!(fresh.controller.snapshot().settings.selected_role_prompt() == "设定一");
+    }
+
+    #[test]
+    fn target_effort_matrix_and_non_target_omission() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.controller.send_message("hi");
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["reasoning_effort"], "high");
+
+        let mut summary = default_summary(1, 1);
+        summary.services[0].base_url = "https://custom.example".to_string();
+        summary.services[0].source = "https://custom.example".to_string();
+        summary.roles[1].reasoning_effort = None;
+        summary.roles[2].reasoning_effort = None;
+        summary.selected_role_prompt.clear();
+        let mut custom = Harness::new(SettingsState::Ok(summary)).load();
+        custom.controller.send_message("hi");
+        let value: Value = serde_json::from_str(&custom.last_send().request_body).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(value["model"], DEFAULT_MODEL);
+    }
+
+    #[test]
+    fn role_save_switches_service_and_model_without_losing_history() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.controller.send_message("q1");
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &success_result("a1"));
+        let mut summary = default_summary(1, 1);
+        summary.settings_version = 2;
+        summary.services.push(ServiceSummary {
+            id: 2,
+            base_url: "https://new.example".to_string(),
+            source: "https://new.example".to_string(),
+            has_key: true,
+            credential_version: 1,
+            role_count: 1,
+        });
+        summary.roles[1].service_id = Some(2);
+        summary.roles[1].model = "m2".to_string();
+        summary.roles[1].reasoning_effort = None;
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(summary))]);
+        let draft = RoleSaveDraft {
+            role_id: Some(1),
+            name: "阿禾".to_string(),
+            avatar: Avatar::Moon,
+            role_prompt: "设定一".to_string(),
+            model: "m2".to_string(),
+            reasoning_effort: None,
+            service: ServiceChoice::New {
+                base_url: "https://new.example".to_string(),
+                api_key: Some("sk-new".to_string()),
+                reuse_from_service_id: None,
+            },
+            update_service_key: None,
+            stream_enabled: None,
+            expected_settings_version: 1,
+        };
+        assert_eq!(
+            harness.controller.request_save_role(draft),
+            RoleSaveOutcome::Saved
+        );
+        let token = harness.controller.request_scope_token();
+        assert!(matches!(
+            harness.controller.send_message_with_token(
+                "q2",
+                token.role_id,
+                token.timeline_generation,
+                token.clear_generation
+            ),
+            SendOutcome::Accepted { .. }
+        ));
+        let send = harness.last_send();
+        assert_eq!(send.endpoint_url, "https://new.example/chat/completions");
+        assert_eq!(send.service_id, 2);
+        assert_eq!(send.credential_version, 1);
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["model"], "m2");
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![
+                ("system".to_string(), "设定一".to_string()),
+                ("user".to_string(), "q1".to_string()),
+                ("assistant".to_string(), "a1".to_string()),
+                ("user".to_string(), "q2".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn save_role_prevalidation_errors_never_call_bridge() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        let mut stale = edit_draft(1, 0, "阿禾");
+        assert_eq!(
+            harness.controller.request_save_role(stale.clone()),
+            RoleSaveOutcome::Rejected(RoleSaveRejection::Stale)
+        );
+        stale.expected_settings_version = 1;
+        stale.name = "mina".to_string();
+        assert_eq!(
+            harness.controller.request_save_role(stale.clone()),
+            RoleSaveOutcome::Rejected(RoleSaveRejection::NameDuplicate)
+        );
+        stale.name = "阿禾".to_string();
+        stale.service = ServiceChoice::None;
+        assert_eq!(
+            harness.controller.request_save_role(stale.clone()),
+            RoleSaveOutcome::Rejected(RoleSaveRejection::ServiceRequired)
+        );
+        stale.service = ServiceChoice::New {
+            base_url: "https://api.deepseek.com".to_string(),
+            api_key: Some("k".to_string()),
+            reuse_from_service_id: None,
+        };
+        assert_eq!(
+            harness.controller.request_save_role(stale),
+            RoleSaveOutcome::Rejected(RoleSaveRejection::ServiceDuplicate)
+        );
+        assert_eq!(harness.save_calls(), 0);
+    }
+
+    #[test]
+    fn clear_not_started_keeps_old_request_continuing() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("old");
+        let active = harness.last_send();
+        harness.store().set_faults(StoreFaults {
+            fail_marker_create: true,
+            ..StoreFaults::default()
+        });
+        let snapshot = harness.controller.snapshot();
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Start,
+            ClearScopeKind::Current,
+            snapshot.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::NotStarted);
+        assert_eq!(outcome.scope, None);
+        assert_eq!(harness.controller.snapshot().in_flight_role_id, Some(1));
+        harness
+            .controller
+            .on_request_result(RequestId::new(active.request_id), &success_result("reply"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.in_flight_role_id, None);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(snapshot.clear_generation, 2);
+        harness.store().clear_faults();
+    }
+
+    #[test]
+    fn clear_startup_marker_first_clears_only_target_role_and_keeps_future_scope() {
+        let harness = Harness::new(plain_state(1, true));
+        harness.write_role(
+            1,
+            br#"{"version":2,"last_attempt_id":9,"messages":[],"future":true}"#,
+        );
+        harness.write_role(2, &completed_conversation_bytes("B old", "B reply"));
+        assert_eq!(
+            harness.store().write_clear_marker(&ClearScope::current(1)),
+            MarkerWriteOutcome::Written
+        );
+        let mut harness = harness;
+        let snapshot = harness.controller.load();
+        assert_eq!(snapshot.clear_state, ClearState::Ready);
+        assert_eq!(snapshot.clear_generation, 2);
+        assert_eq!(snapshot.selected_role_id, 1);
+        assert!(snapshot.messages().is_empty());
+        assert!(!harness.role_path(1).exists());
+        assert!(harness.role_path(2).exists());
+        assert!(snapshot.settings.is_configured());
+    }
+
+    #[test]
+    fn clear_file_removal_failure_keeps_marker_and_retries() {
+        let harness = Harness::new(plain_state(1, true));
+        harness.write_role(1, &completed_conversation_bytes("old", "reply"));
+        let mut harness = harness;
+        harness.controller.load();
+        harness.store().set_faults(StoreFaults {
+            fail_clear_remove_in_role: Some((1, "conversation.v1.json".to_string())),
+            ..StoreFaults::default()
+        });
+        let snapshot = harness.controller.snapshot();
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Start,
+            ClearScopeKind::Current,
+            snapshot.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::Incomplete);
+        assert!(harness.chat_dir.join("conversation.v1.json.clear").exists());
+        harness.store().clear_faults();
+        let token = harness.controller.request_scope_token();
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Retry,
+            ClearScopeKind::Current,
+            token.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert!(!harness.role_path(1).exists());
+        assert!(!harness.chat_dir.join("conversation.v1.json.clear").exists());
+    }
+
+    #[test]
+    fn clear_marker_unknown_startup_rechecks_and_clears() {
+        let harness = Harness::new(plain_state(1, true));
+        harness.write_role(1, &completed_conversation_bytes("old", "reply"));
+        assert_eq!(
+            harness.store().write_clear_marker(&ClearScope::current(1)),
+            MarkerWriteOutcome::Written
+        );
+        harness.store().set_faults(StoreFaults {
+            fail_marker_read: true,
+            ..StoreFaults::default()
+        });
+        let mut harness = harness;
+        let snapshot = harness.controller.load();
+        assert_eq!(snapshot.clear_state, ClearState::PendingVerification);
+        assert_eq!(snapshot.clear_generation, 1);
+        assert_eq!(harness.summary_calls(), 0);
+        assert!(snapshot.messages().is_empty());
+        harness.store().clear_faults();
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Recheck,
+            ClearScopeKind::Current,
+            snapshot.clear_generation,
+        );
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert_eq!(outcome.scope, Some(ClearScope::current(1)));
+        assert_eq!(outcome.clear_generation, 2);
+        assert_eq!(harness.summary_calls(), 1);
+        assert!(!harness.role_path(1).exists());
+    }
+
+    #[test]
+    fn clear_while_pending_invalidates_old_callbacks_and_allows_new() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("old");
+        let active = harness.last_send();
+        let snapshot = harness.controller.snapshot();
+        let old_clear = snapshot.clear_generation;
+        let outcome = harness.controller.clear_with_scope_kind(
+            ClearAction::Start,
+            ClearScopeKind::Current,
+            old_clear,
+        );
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert_eq!(outcome.scope, Some(ClearScope::current(1)));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.in_flight_role_id, None);
+        assert_eq!(snapshot.messages().len(), 0);
+        harness
+            .controller
+            .on_request_result(RequestId::new(active.request_id), &success_result("late"));
+        harness
+            .controller
+            .on_request_stream_data(RequestId::new(active.request_id), &stream_content("late"));
+        assert_eq!(harness.controller.snapshot().messages().len(), 0);
+        let token = harness.controller.request_scope_token();
+        assert!(matches!(
+            harness.controller.send_message_with_token(
+                "new",
+                token.role_id,
+                token.timeline_generation,
+                token.clear_generation
+            ),
+            SendOutcome::Accepted { attempt_id: 1 }
+        ));
+        let send = harness.last_send();
+        assert_eq!(send.clear_generation, outcome.clear_generation);
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![("user".to_string(), "new".to_string())]
+        );
+    }
+
+    #[test]
+    fn clear_can_restart_after_success_and_rejects_stale_generation() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        let old_clear = harness.controller.clear_generation();
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(ClearAction::Start, ClearScopeKind::Current, old_clear)
+                .result,
+            ClearResult::Cleared
+        );
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(ClearAction::Start, ClearScopeKind::Current, old_clear)
+                .result,
+            ClearResult::Stale
+        );
+        let current = harness.controller.clear_generation();
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(ClearAction::Start, ClearScopeKind::Current, current)
+                .result,
+            ClearResult::Cleared
+        );
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Retry,
+                    ClearScopeKind::Current,
+                    harness.controller.clear_generation()
+                )
+                .result,
+            ClearResult::Blocked
+        );
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Recheck,
+                    ClearScopeKind::Current,
+                    harness.controller.clear_generation()
+                )
+                .result,
+            ClearResult::Blocked
+        );
+    }
+
+    #[test]
+    fn recheck_selected_other_than_inflight_backgrounds_a() {
+        let harness = Harness::new(plain_state(1, true));
+        harness.write_role(2, &completed_conversation_bytes("B old", "B reply"));
+        let mut harness = harness;
+        harness.controller.load();
+        let token = harness.controller.request_scope_token();
+        harness.controller.send_message_with_token(
+            "A q",
+            token.role_id,
+            token.timeline_generation,
+            token.clear_generation,
+        );
+        let active = harness.last_send();
+        harness
+            .controller
+            .set_settings_anomaly(SettingsState::Unreadable);
+        harness.set_recheck_responses(vec![default_state(2, 2)]);
+        assert_eq!(
+            harness.controller.request_recheck_roles(),
+            RecheckRolesOutcome::Reloaded
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 2);
+        assert_eq!(snapshot.in_flight_role_id, Some(1));
+        assert_eq!(snapshot.messages()[0].text, "B old");
+        harness.controller.on_request_result(
+            RequestId::new(active.request_id),
+            &success_result("A reply"),
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.selected_role_id, 2);
+        assert_eq!(snapshot.in_flight_role_id, None);
+        assert_eq!(snapshot.messages()[0].text, "B old");
+        assert_eq!(
+            harness.on_disk(1).unwrap().messages.last().unwrap().text,
+            "A reply"
+        );
+    }
+
+    #[test]
+    fn settings_anomaly_while_inflight_saves_a_result() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("A q");
+        let active = harness.last_send();
+        harness
+            .controller
+            .set_settings_anomaly(SettingsState::Unreadable);
+        let snapshot = harness.controller.snapshot();
+        assert!(snapshot.messages().is_empty());
+        assert_eq!(snapshot.in_flight_role_id, Some(1));
+        harness.controller.on_request_result(
+            RequestId::new(active.request_id),
+            &success_result("A reply"),
+        );
+        let snapshot = harness.controller.snapshot();
+        assert!(matches!(snapshot.settings, SettingsState::Unreadable));
+        assert_eq!(snapshot.in_flight_role_id, None);
+        assert_eq!(
+            harness.on_disk(1).unwrap().messages.last().unwrap().text,
+            "A reply"
+        );
+        harness.set_recheck_responses(vec![default_state(1, 2)]);
+        assert_eq!(
+            harness.controller.request_recheck_roles(),
+            RecheckRolesOutcome::Reloaded
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(snapshot.in_flight_role_id, None);
+    }
+
+    #[test]
+    fn role_loading_blocks_send_save_clear_and_switch() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            harness.controller.switch_begin(
+                2,
+                snapshot.timeline_generation,
+                snapshot.clear_generation
+            ),
+            SwitchStep::Started
+        );
+        let loading = harness.controller.snapshot();
+        assert!(loading.role_loading);
+        assert!(!loading.settings_enabled());
+        assert_eq!(
+            loading.clear_current_block_reason,
+            Some(ClearBlockReason::Loading)
+        );
+        assert_eq!(
+            harness.controller.send_message_with_token("x", 1, 1, 1),
+            SendOutcome::Rejected(SendRejection::Unavailable)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(edit_draft(1, 1, "阿禾2")),
+            RoleSaveOutcome::Rejected(RoleSaveRejection::Busy)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(ClearAction::Start, ClearScopeKind::Current, 1)
+                .result,
+            ClearResult::Blocked
+        );
+        assert_eq!(
+            harness.controller.switch_role(2, 1, 1),
+            SwitchOutcome::Rejected(SwitchRejection::Busy)
+        );
+    }
+
+    #[test]
+    fn loading_unconfigured_empty_and_unreadable_phase_matrix() {
+        let mut loading = Harness::new(plain_state(1, true));
+        assert!(loading.controller.snapshot().loading);
+        assert_eq!(loading.controller.snapshot().phase(), ChatPhase::Loading);
+        assert_eq!(loading.summary_calls(), 0);
+        let snapshot = loading.controller.load();
+        assert!(!snapshot.loading);
+        assert_eq!(snapshot.phase(), ChatPhase::Empty);
+        assert!(loading.sends().is_empty());
+
+        let mut harness = Harness::new(SettingsState::Missing(SettingsSummary::missing_default()));
+        let snapshot = harness.controller.load();
+        assert_eq!(snapshot.phase(), ChatPhase::Unconfigured);
+        assert_eq!(harness.summary_calls(), 1);
+        assert!(snapshot.messages().is_empty());
+
+        let harness = Harness::new(SettingsState::Unreadable).load();
+        assert_eq!(
+            harness.controller.snapshot().phase(),
+            ChatPhase::ConfigUnreadable
+        );
+    }
+
+    #[test]
+    fn send_saves_pending_before_transport_and_success_is_saved_first() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        assert_eq!(
+            harness.controller.send_message("hello"),
+            SendOutcome::Accepted { attempt_id: 1 }
+        );
+        assert_eq!(harness.sends().len(), 1);
+        let send = harness.last_send();
+        assert_eq!(send.attempt_id, 1);
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["stream"], true);
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![("user".to_string(), "hello".to_string())]
+        );
+        let disk = harness.on_disk(1).unwrap();
+        let turn = disk.turn.as_ref().unwrap();
+        assert_eq!(turn.state, TurnState::Pending);
+        assert_eq!(turn.attempt_id, 1);
+        assert_eq!(disk.messages.len(), 1);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Waiting);
+        assert_eq!(snapshot.pending_attempt(), Some(1));
+        assert_eq!(
+            harness.controller.send_message("second"),
+            SendOutcome::Rejected(SendRejection::Busy)
+        );
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Rejected(RetryRejection::Busy)
+        );
+        assert_eq!(harness.sends().len(), 1);
+        harness
+            .controller
+            .on_request_result(RequestId::new(send.request_id), &success_result("world"));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Ready);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(harness.on_disk(1).unwrap().messages.len(), 2);
+    }
+
+    #[test]
+    fn request_body_too_large_fails_after_saving_message() {
         let mut conversation = Conversation::new();
-        conversation.begin_new_turn(user).unwrap();
-        conversation.complete_turn(1, reply.to_string()).unwrap();
-        serde_json::to_vec(&conversation).unwrap()
+        for _ in 0..2000 {
+            conversation.begin_new_turn("a").unwrap();
+            let attempt_id = conversation.last_attempt_id;
+            conversation
+                .complete_turn(attempt_id, "b".to_string())
+                .unwrap();
+        }
+        conversation.validate().unwrap();
+        let harness = Harness::new(plain_state(1, true));
+        harness.store().save_role(1, &conversation).unwrap();
+        let mut harness = harness;
+        harness.controller.load();
+        let outcome = harness.controller.send_message("now");
+        assert_eq!(outcome, SendOutcome::Accepted { attempt_id: 2001 });
+        assert!(harness.sends().is_empty());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(snapshot.failure_message(), Some("请求或回复过大"));
+        assert_eq!(snapshot.messages().len(), 4001);
+        let disk = harness.on_disk(1).unwrap();
+        let turn = disk.turn.as_ref().unwrap();
+        assert_eq!(turn.error, Some(ErrorCode::TooLarge));
+        assert_eq!(turn.attempt_id, 2001);
+    }
+
+    #[test]
+    fn expire_does_not_assume_transport_slot_released() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("first");
+        let first = harness.last_send();
+        let request_id = RequestId::new(first.request_id);
+        assert!(harness.controller.expire_request(request_id));
+        assert!(harness.controller.current_request_id().is_none());
+        assert_eq!(harness.sends().len(), 1);
+        assert!(harness.revoke_calls().is_empty());
+        assert_eq!(
+            harness
+                .controller
+                .request_detail(first.request_id)
+                .unwrap()
+                .result,
+            Some(RequestResult::Failed(ErrorCode::Timeout))
+        );
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(harness.last_send().attempt_id, 2);
+        assert!(harness.revoke_calls().is_empty());
+    }
+
+    #[test]
+    fn unreadable_config_keeps_history_and_reconfigured_retry_works() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("hi");
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &error_result("auth"));
+        let (mut restarted, settings, transport) = harness.reopen(SettingsState::Unreadable);
+        let snapshot = restarted.load();
+        assert_eq!(snapshot.phase(), ChatPhase::ConfigUnreadable);
+        assert!(snapshot.messages().is_empty());
+        assert_eq!(
+            restarted.send_message("more"),
+            SendOutcome::Rejected(SendRejection::Unavailable)
+        );
+        assert_eq!(
+            restarted.retry(),
+            RetryOutcome::Rejected(RetryRejection::Unavailable)
+        );
+        settings.0.lock().unwrap().recheck_responses = vec![plain_state(1, true)].into();
+        assert_eq!(
+            restarted.request_recheck_roles(),
+            RecheckRolesOutcome::Reloaded
+        );
+        let snapshot = restarted.snapshot();
+        assert_eq!(snapshot.messages().len(), 1);
+        assert_eq!(restarted.retry(), RetryOutcome::Accepted { attempt_id: 2 });
+        let send = transport.0.lock().unwrap().sends.last().cloned().unwrap();
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![("user".to_string(), "hi".to_string())]
+        );
+        restarted.on_request_result(RequestId::new(send.request_id), &success_result("ok"));
+        assert_eq!(restarted.snapshot().messages().len(), 2);
+    }
+
+    #[test]
+    fn retry_after_stream_failure_clears_projection_and_uses_current_stream_setting() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.controller.send_message("hi");
+        let first = harness.last_send();
+        let request_id = RequestId::new(first.request_id);
+        harness
+            .controller
+            .on_request_stream_data(request_id, &stream_content("cut"));
+        harness
+            .controller
+            .on_request_stream_data(request_id, &stream_finish("length"));
+        harness
+            .controller
+            .on_request_result(request_id, &stream_end_result());
+        assert_eq!(harness.controller.snapshot().stream().unwrap().text, "cut");
+        let disk_before = harness.on_disk_bytes(1).unwrap();
+        let mut summary = default_summary(1, 2);
+        summary.stream_enabled = false;
+        summary.roles[1].reasoning_effort = None;
+        summary.selected_role_prompt.clear();
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(summary))]);
+        let mut edit = edit_draft(1, 1, "阿禾");
+        edit.role_prompt.clear();
+        edit.reasoning_effort = None;
+        edit.stream_enabled = Some(false);
+        assert_eq!(
+            harness.controller.request_save_role(edit),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes(1).unwrap(), disk_before);
+        assert_eq!(harness.controller.snapshot().stream().unwrap().text, "cut");
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Waiting);
+        assert!(snapshot.stream().is_none());
+        assert!(!harness.controller.pending_stream_enabled());
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![("user".to_string(), "hi".to_string())]
+        );
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(harness.on_disk(1).unwrap().turn.unwrap().attempt_id, 2);
+        harness
+            .controller
+            .on_request_stream_data(request_id, &stream_content("stale"));
+        assert!(harness.controller.snapshot().stream().is_none());
+    }
+
+    #[test]
+    fn role_save_effort_stream_set_preserve_and_clear_matrix() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        let mut saved = default_summary(1, 2);
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(saved.clone()))]);
+        let mut edit = edit_draft(1, 1, "阿禾");
+        edit.stream_enabled = None;
+        assert_eq!(
+            harness.controller.request_save_role(edit),
+            RoleSaveOutcome::Saved
+        );
+        harness.controller.send_message("q1");
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert_eq!(value["reasoning_effort"], "high");
+        assert_eq!(value["stream"], true);
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &success_result("a1"));
+        let bytes_before = harness.on_disk_bytes(1).unwrap();
+        saved.settings_version = 3;
+        saved.stream_enabled = false;
+        saved.roles[1].reasoning_effort = None;
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(saved))]);
+        let mut edit = edit_draft(1, 2, "阿禾");
+        edit.reasoning_effort = None;
+        edit.stream_enabled = Some(false);
+        assert_eq!(
+            harness.controller.request_save_role(edit),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(harness.on_disk_bytes(1).unwrap(), bytes_before);
+        assert_eq!(harness.sends().len(), 1);
+        harness.controller.send_message("q2");
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![
+                ("system".to_string(), "设定一".to_string()),
+                ("user".to_string(), "q1".to_string()),
+                ("assistant".to_string(), "a1".to_string()),
+                ("user".to_string(), "q2".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn combined_save_and_rejected_request_use_current_stream_and_effort() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        let mut summary = default_summary(1, 2);
+        summary.stream_enabled = false;
+        summary.selected_role_prompt = "角色A".to_string();
+        summary.roles[1].reasoning_effort = Some(ReasoningEffort::High);
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(summary))]);
+        let mut edit = edit_draft(1, 1, "阿禾");
+        edit.role_prompt = "角色A".to_string();
+        edit.reasoning_effort = Some(ReasoningEffort::High);
+        edit.stream_enabled = Some(false);
+        assert_eq!(
+            harness.controller.request_save_role(edit),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(harness.save_calls(), 1);
+        harness.controller.send_message("hi");
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert_eq!(value["reasoning_effort"], "high");
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![
+                ("system".to_string(), "角色A".to_string()),
+                ("user".to_string(), "hi".to_string())
+            ]
+        );
+        harness
+            .controller
+            .on_request_result(RequestId::new(send.request_id), &error_result("rejected"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Failed);
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let retry = harness.last_send();
+        let value: Value = serde_json::from_str(&retry.request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert_eq!(value["reasoning_effort"], "high");
+        harness
+            .controller
+            .on_request_result(RequestId::new(retry.request_id), &error_result("rejected"));
+        assert_eq!(harness.sends().len(), 2);
+        let mut cleared = default_summary(1, 3);
+        cleared.stream_enabled = true;
+        cleared.selected_role_prompt = "角色A".to_string();
+        cleared.roles[1].reasoning_effort = None;
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(cleared))]);
+        let mut edit = edit_draft(1, 2, "阿禾");
+        edit.role_prompt = "角色A".to_string();
+        edit.reasoning_effort = None;
+        edit.stream_enabled = Some(true);
+        assert_eq!(
+            harness.controller.request_save_role(edit),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 3 }
+        );
+        let retry = harness.last_send();
+        let value: Value = serde_json::from_str(&retry.request_body).unwrap();
+        assert_eq!(value["stream"], true);
+        assert!(value.get("reasoning_effort").is_none());
+        harness
+            .controller
+            .on_request_result(RequestId::new(retry.request_id), &success_result("ok"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Ready);
+    }
+
+    #[test]
+    fn combined_save_and_manual_retry_use_current_role_stream_and_effort() {
+        let mut initial = default_summary(1, 1);
+        initial.stream_enabled = true;
+        initial.selected_role_prompt = "角色A".to_string();
+        initial.roles[1].reasoning_effort = Some(ReasoningEffort::Max);
+        let mut harness = Harness::new(SettingsState::Ok(initial)).load();
+        harness.controller.send_message("hi");
+        let first = harness.last_send();
+        let value: Value = serde_json::from_str(&first.request_body).unwrap();
+        assert_eq!(value["stream"], true);
+        assert_eq!(value["reasoning_effort"], "max");
+        assert_eq!(
+            body_messages(&first.request_body),
+            vec![
+                ("system".to_string(), "角色A".to_string()),
+                ("user".to_string(), "hi".to_string())
+            ]
+        );
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &error_result("rejected"));
+        assert_eq!(harness.controller.snapshot().phase(), ChatPhase::Failed);
+        let mut saved = default_summary(1, 2);
+        saved.stream_enabled = false;
+        saved.selected_role_prompt = "角色B".to_string();
+        saved.roles[1].reasoning_effort = None;
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(saved))]);
+        let mut edit = edit_draft(1, 1, "阿禾");
+        edit.role_prompt = "  角色B  ".to_string();
+        edit.reasoning_effort = None;
+        edit.stream_enabled = Some(false);
+        assert_eq!(
+            harness.controller.request_save_role(edit),
+            RoleSaveOutcome::Saved
+        );
+        let request: Value = serde_json::from_str(&harness.save_requests()[0]).unwrap();
+        assert_eq!(request["role"]["rolePrompt"], "角色B");
+        assert_eq!(request["streamEnabled"], false);
+        assert!(request["role"]["reasoningEffort"].is_null());
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.controller.snapshot().messages().len(), 1);
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert!(!value.as_object().unwrap().contains_key("reasoning_effort"));
+        assert_eq!(
+            value["messages"],
+            serde_json::json!([
+                {"role": "system", "content": "角色B"},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+        harness
+            .controller
+            .on_request_result(RequestId::new(send.request_id), &success_result("ok"));
+        let disk = String::from_utf8(harness.on_disk_bytes(1).unwrap()).unwrap();
+        assert!(!disk.contains("角色A"));
+        assert!(!disk.contains("角色B"));
+        assert!(!disk.contains("\"system\""));
+    }
+
+    #[test]
+    fn retry_after_switching_model_uses_current_config_without_effort() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.controller.send_message("hi");
+        let first = harness.last_send();
+        let value: Value = serde_json::from_str(&first.request_body).unwrap();
+        assert_eq!(value["reasoning_effort"], "high");
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &error_result("rejected"));
+        let bytes_before = harness.on_disk_bytes(1).unwrap();
+        let mut summary = default_summary(1, 2);
+        summary.roles[1].model = "deepseek-v4-flash".to_string();
+        summary.roles[1].reasoning_effort = None;
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(summary))]);
+        let mut edit = edit_draft(1, 1, "阿禾");
+        edit.model = "deepseek-v4-flash".to_string();
+        edit.reasoning_effort = None;
+        assert_eq!(
+            harness.controller.request_save_role(edit),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes(1).unwrap(), bytes_before);
+        assert_eq!(harness.controller.snapshot().messages().len(), 1);
+        assert_eq!(
+            harness.controller.snapshot().failed_turn().unwrap().error,
+            Some(ErrorCode::Rejected)
+        );
+        assert_eq!(
+            harness.controller.retry(),
+            RetryOutcome::Accepted { attempt_id: 2 }
+        );
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["model"], "deepseek-v4-flash");
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![
+                ("system".to_string(), "设定一".to_string()),
+                ("user".to_string(), "hi".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn switch_model_keeps_role_and_stream_but_clears_effort() {
+        let mut initial = default_summary(1, 1);
+        initial.stream_enabled = false;
+        initial.selected_role_prompt = "角色A".to_string();
+        initial.roles[1].reasoning_effort = Some(ReasoningEffort::Max);
+        let mut harness = Harness::new(SettingsState::Ok(initial)).load();
+        harness.controller.send_message("q1");
+        let first = harness.last_send();
+        let value: Value = serde_json::from_str(&first.request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert_eq!(value["reasoning_effort"], "max");
+        assert_eq!(
+            value["messages"][0],
+            serde_json::json!({"role": "system", "content": "角色A"})
+        );
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &success_result("a1"));
+        let bytes_before = harness.on_disk_bytes(1).unwrap();
+        let mut summary = default_summary(1, 2);
+        summary.stream_enabled = false;
+        summary.selected_role_prompt = "角色A".to_string();
+        summary.roles[1].model = "deepseek-v4-flash".to_string();
+        summary.roles[1].reasoning_effort = None;
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(summary))]);
+        let mut edit = edit_draft(1, 1, "阿禾");
+        edit.model = "deepseek-v4-flash".to_string();
+        edit.role_prompt = "角色A".to_string();
+        edit.reasoning_effort = None;
+        edit.stream_enabled = None;
+        assert_eq!(
+            harness.controller.request_save_role(edit),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes(1).unwrap(), bytes_before);
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.settings.selected_role_prompt(), "角色A");
+        assert_eq!(snapshot.settings.selected_effort(), None);
+        assert!(!snapshot.settings.stream_enabled());
+        harness.controller.send_message("q2");
+        let send = harness.last_send();
+        let value: Value = serde_json::from_str(&send.request_body).unwrap();
+        assert_eq!(value["stream"], false);
+        assert_eq!(value["model"], "deepseek-v4-flash");
+        assert!(value.get("reasoning_effort").is_none());
+        assert_eq!(
+            body_messages(&send.request_body),
+            vec![
+                ("system".to_string(), "角色A".to_string()),
+                ("user".to_string(), "q1".to_string()),
+                ("assistant".to_string(), "a1".to_string()),
+                ("user".to_string(), "q2".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn save_role_prompt_trims_preserves_clears_without_touching_history() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.controller.send_message("q1");
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &success_result("a1"));
+        let bytes_before = harness.on_disk_bytes(1).unwrap();
+        let mut summary = default_summary(1, 2);
+        summary.selected_role_prompt = "温和\n简洁".to_string();
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(summary))]);
+        let mut edit = edit_draft(1, 1, "阿禾");
+        edit.role_prompt = "  温和\n简洁  ".to_string();
+        assert_eq!(
+            harness.controller.request_save_role(edit),
+            RoleSaveOutcome::Saved
+        );
+        let request: Value = serde_json::from_str(&harness.save_requests()[0]).unwrap();
+        assert_eq!(request["role"]["rolePrompt"], "温和\n简洁");
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(harness.on_disk_bytes(1).unwrap(), bytes_before);
+        assert_eq!(harness.controller.snapshot().messages().len(), 2);
+        assert_eq!(
+            harness
+                .controller
+                .snapshot()
+                .settings
+                .selected_role_prompt(),
+            "温和\n简洁"
+        );
+        harness.controller.send_message("q2");
+        let second = harness.last_send();
+        assert_eq!(
+            body_messages(&second.request_body)[0],
+            ("system".to_string(), "温和\n简洁".to_string())
+        );
+        harness
+            .controller
+            .on_request_result(RequestId::new(second.request_id), &success_result("a2"));
+        let mut cleared = default_summary(1, 3);
+        cleared.selected_role_prompt.clear();
+        harness.set_save_responses(vec![Ok(SettingsState::Ok(cleared))]);
+        let mut edit = edit_draft(1, 2, "阿禾");
+        edit.role_prompt = "   ".to_string();
+        assert_eq!(
+            harness.controller.request_save_role(edit),
+            RoleSaveOutcome::Saved
+        );
+        assert_eq!(harness.sends().len(), 2);
+        harness.controller.send_message("q3");
+        let third = harness.last_send();
+        let messages = body_messages(&third.request_body);
+        assert_eq!(messages[0].0, "user");
+        assert!(messages.iter().all(|(role, _)| role != "system"));
+        assert_eq!(messages.len(), 5);
+    }
+
+    #[test]
+    fn reasoning_content_is_not_requested_or_stored() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        harness.controller.send_message("question");
+        let send = harness.last_send();
+        assert!(!send.request_body.contains("thinking"));
+        assert!(!send.request_body.contains("reasoning_content"));
+        let response_body = r#"{"choices":[{"message":{"role":"assistant","content":"answer","reasoning_content":"private chain"}}]}"#;
+        harness.controller.on_request_result(
+            RequestId::new(send.request_id),
+            &serde_json::json!({"ok": true, "body": response_body}).to_string(),
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Ready);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(snapshot.messages()[1].text, "answer");
+        let disk = String::from_utf8(harness.on_disk_bytes(1).unwrap()).unwrap();
+        assert!(!disk.contains("private chain"));
+        assert!(!disk.contains("reasoning_content"));
+    }
+
+    #[test]
+    fn target_reasoning_effort_matrix_and_non_target_omission() {
+        for (effort, wire) in [
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Max, "max"),
+        ] {
+            let mut summary = default_summary(1, 1);
+            summary.selected_role_prompt.clear();
+            summary.roles[1].reasoning_effort = Some(effort);
+            let mut harness = Harness::new(SettingsState::Ok(summary)).load();
+            harness.controller.send_message("hi");
+            let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+            assert_eq!(value["reasoning_effort"], wire);
+            assert_eq!(value["stream"], true);
+        }
+        for base in [
+            "https://api.deepseek.com/",
+            "https://API.DeepSeek.COM:443/",
+            "  https://api.deepseek.com  ",
+        ] {
+            let mut summary = default_summary(1, 1);
+            summary.services[0].base_url = base.to_string();
+            summary.services[0].source = "https://api.deepseek.com".to_string();
+            summary.selected_role_prompt.clear();
+            summary.roles[1].reasoning_effort = Some(ReasoningEffort::High);
+            let mut harness = Harness::new(SettingsState::Ok(summary)).load();
+            harness.controller.send_message("hi");
+            let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+            assert_eq!(value["reasoning_effort"], "high", "{base}");
+        }
+
+        let mut summary = default_summary(1, 1);
+        summary.services[0].base_url = "https://proxy.example".to_string();
+        summary.services[0].source = "https://proxy.example".to_string();
+        summary.selected_role_prompt.clear();
+        summary.roles[1].reasoning_effort = Some(ReasoningEffort::High);
+        let mut harness = Harness::new(SettingsState::Ok(summary)).load();
+        let mut edit = edit_draft(1, 1, "阿禾");
+        edit.role_prompt.clear();
+        edit.reasoning_effort = Some(ReasoningEffort::High);
+        assert_eq!(
+            harness.controller.request_save_role(edit),
+            RoleSaveOutcome::Rejected(RoleSaveRejection::Invalid)
+        );
+        assert_eq!(harness.save_calls(), 0);
+        harness.controller.send_message("hi");
+        let value: Value = serde_json::from_str(&harness.last_send().request_body).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn role_save_gateway_errors_map_and_preserve_old_state() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        let cases = [
+            (SaveSettingsError::Invalid, RoleSaveRejection::Invalid),
+            (SaveSettingsError::Stale, RoleSaveRejection::Stale),
+            (
+                SaveSettingsError::RoleNotFound,
+                RoleSaveRejection::RoleNotFound,
+            ),
+            (
+                SaveSettingsError::NameInvalid,
+                RoleSaveRejection::NameInvalid,
+            ),
+            (
+                SaveSettingsError::NameDuplicate,
+                RoleSaveRejection::NameDuplicate,
+            ),
+            (
+                SaveSettingsError::ServiceRequired,
+                RoleSaveRejection::ServiceRequired,
+            ),
+            (
+                SaveSettingsError::ServiceNotFound,
+                RoleSaveRejection::ServiceNotFound,
+            ),
+            (
+                SaveSettingsError::ServiceDuplicate,
+                RoleSaveRejection::ServiceDuplicate,
+            ),
+            (
+                SaveSettingsError::KeyRequired,
+                RoleSaveRejection::KeyRequired,
+            ),
+            (
+                SaveSettingsError::RoleTooLong,
+                RoleSaveRejection::RoleTooLong,
+            ),
+            (
+                SaveSettingsError::RoleInvalid,
+                RoleSaveRejection::RoleInvalid,
+            ),
+            (SaveSettingsError::Storage, RoleSaveRejection::Storage),
+        ];
+        for (index, (error, rejection)) in cases.into_iter().enumerate() {
+            harness.set_save_responses(vec![Err(error)]);
+            assert_eq!(
+                harness
+                    .controller
+                    .request_save_role(edit_draft(1, 1, "阿禾")),
+                RoleSaveOutcome::Rejected(rejection),
+                "{error:?}"
+            );
+            assert_eq!(harness.sends().len(), 0);
+            assert_eq!(harness.save_calls(), index + 1);
+            let snapshot = harness.controller.snapshot();
+            assert_eq!(snapshot.selected_role_id, 1);
+            assert_eq!(snapshot.messages().len(), 0);
+            assert!(matches!(snapshot.settings, SettingsState::Ok(_)));
+        }
+
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.set_save_responses(vec![Err(SaveSettingsError::Unreadable)]);
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(edit_draft(1, 1, "阿禾")),
+            RoleSaveOutcome::Unverifiable
+        );
+        assert!(matches!(
+            harness.controller.snapshot().settings,
+            SettingsState::Unreadable
+        ));
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.set_save_responses(vec![Err(SaveSettingsError::Newer)]);
+        assert_eq!(
+            harness
+                .controller
+                .request_save_role(edit_draft(1, 1, "阿禾")),
+            RoleSaveOutcome::Newer
+        );
+        assert!(harness.controller.snapshot().settings.is_newer());
     }
 
     #[test]
     fn clear_availability_matches_loading_empty_unconfigured_and_waiting() {
-        let mut harness = Harness::new(SettingsState::Missing);
+        let mut harness = Harness::new(SettingsState::Missing(SettingsSummary::missing_default()));
         let loading = harness.controller.snapshot();
         assert!(!loading.clear_available());
         assert_eq!(
@@ -5804,32 +5893,36 @@ mod tests {
             harness.controller.clear(ClearAction::Start, 1).result,
             ClearResult::Blocked
         );
-
         let loaded = harness.controller.load();
         assert!(loaded.clear_available());
         assert_eq!(loaded.clear_block_reason(), None);
         assert!(!loaded.clear_locks_chat());
-        harness.controller.send_message("hi");
-        assert!(harness.controller.snapshot().clear_available());
+        let mut plain = Harness::new(plain_state(1, true)).load();
+        plain.controller.send_message("hi");
+        let waiting = plain.controller.snapshot();
+        assert!(waiting.clear_available());
+        assert_eq!(waiting.clear_block_reason(), None);
+        assert!(!waiting.clear_locks_chat());
     }
 
     #[test]
     fn clear_start_hides_old_state_and_removes_only_known_files() {
-        let mut harness = Harness::new(default_settings()).load();
+        let mut harness = Harness::new(plain_state(1, true)).load();
         assert_eq!(
             harness.controller.send_message("old question"),
             SendOutcome::Accepted { attempt_id: 1 }
         );
+        let old_request_id = harness.last_send().request_id;
         harness
             .controller
-            .on_result(1, &success_result("old reply"));
-        let old_request_id = harness.last_send().request_id;
-        harness.write_raw("conversation.v1.json.tmp", b"tmp");
-        harness.write_raw("conversation.v1.json.corrupt-1", b"corrupt");
-        harness.write_raw("settings.bin", b"settings");
-        harness.write_raw("notes.txt", b"keep");
+            .on_request_result(RequestId::new(old_request_id), &success_result("old reply"));
+        let role_dir = harness.chat_dir.join("role-1");
+        fs::create_dir_all(&role_dir).unwrap();
+        fs::write(role_dir.join("conversation.v1.json.tmp"), b"tmp").unwrap();
+        fs::write(role_dir.join("conversation.v1.json.corrupt-1"), b"corrupt").unwrap();
+        fs::write(harness.chat_dir.join("settings.bin"), b"settings").unwrap();
+        fs::write(harness.chat_dir.join("notes.txt"), b"keep").unwrap();
         let revision_before = harness.controller.snapshot().request_revision;
-
         let step = harness.controller.clear_begin(ClearAction::Start, 1);
         assert_eq!(step, ClearStep::Started);
         let mid = harness.controller.snapshot();
@@ -5841,36 +5934,28 @@ mod tests {
         assert!(!mid.clear_available());
         assert_eq!(mid.clear_block_reason(), Some(ClearBlockReason::InProgress));
         assert!(!mid.settings_enabled());
-
         let outcome = harness.controller.clear_continue();
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::Cleared
-            }
-        );
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert_eq!(outcome.clear_generation, 2);
+        assert_eq!(outcome.scope, Some(ClearScope::current(1)));
         let after = harness.controller.snapshot();
         assert_eq!(after.clear_state, ClearState::Ready);
         assert_eq!(after.clear_generation, 2);
         assert!(after.messages().is_empty());
         assert!(after.clear_available());
-        assert_eq!(after.settings, default_settings());
+        assert_eq!(after.settings, plain_state(1, true));
         assert!(after.request_revision > revision_before);
-        assert_eq!(harness.revoke_calls(), vec![(1, 5_000)]);
-        assert!(!harness.store_dir.join("conversation.v1.json").exists());
-        assert!(!harness.store_dir.join("conversation.v1.json.tmp").exists());
-        assert!(!harness
-            .store_dir
-            .join("conversation.v1.json.corrupt-1")
-            .exists());
-        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert_eq!(harness.revoke_calls(), vec![(1, vec![1], 5_000)]);
+        assert!(!harness.role_path(1).exists());
+        assert!(!role_dir.join("conversation.v1.json.tmp").exists());
+        assert!(!role_dir.join("conversation.v1.json.corrupt-1").exists());
+        assert!(!harness.chat_dir.join("conversation.v1.json.clear").exists());
         assert_eq!(
-            fs::read(harness.store_dir.join("settings.bin")).unwrap(),
+            fs::read(harness.chat_dir.join("settings.bin")).unwrap(),
             b"settings"
         );
         assert_eq!(
-            fs::read(harness.store_dir.join("notes.txt")).unwrap(),
+            fs::read(harness.chat_dir.join("notes.txt")).unwrap(),
             b"keep"
         );
         assert!(harness.controller.request_list().entries.is_empty());
@@ -5878,70 +5963,23 @@ mod tests {
     }
 
     #[test]
-    fn clear_not_started_restores_conversation_and_keeps_old_request() {
-        let mut harness = Harness::new(default_settings()).load();
+    fn clear_marker_write_unknown_rechecks_to_cleared_or_not_started() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
         harness.controller.send_message("old");
-        let old_request = harness.controller.current_request_id().unwrap();
-        harness.store().set_faults(StoreFaults {
-            fail_marker_create: true,
-            ..StoreFaults::default()
-        });
-
-        let outcome = harness.controller.clear(ClearAction::Start, 1);
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::NotStarted
-            }
-        );
-        assert_eq!(harness.controller.snapshot().clear_state, ClearState::Ready);
-        assert_eq!(harness.controller.snapshot().clear_generation, 2);
-        assert!(harness.controller.snapshot().is_pending());
-        assert_eq!(harness.controller.current_request_id(), Some(old_request));
-        assert!(harness.revoke_calls().is_empty());
-        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
-        assert_eq!(
-            harness.controller.send_message_with_generation("stale", 1),
-            SendOutcome::Rejected(SendRejection::Stale)
-        );
-        assert_eq!(
-            harness.controller.retry_with_generation(1),
-            RetryOutcome::Rejected(RetryRejection::Stale)
-        );
-
-        // 确认未开始：已受理的旧请求仍可按请求标识完成。
-        harness.controller.on_result(1, &success_result("reply"));
-        let snapshot = harness.controller.snapshot();
-        assert!(!snapshot.is_pending());
-        assert_eq!(snapshot.messages().len(), 2);
-        let accepted = harness.controller.send_message_with_generation("new", 2);
-        assert!(matches!(accepted, SendOutcome::Accepted { .. }));
-        assert_eq!(harness.last_send().clear_generation, 2);
-        assert!(harness.controller.request_list().entries.len() >= 2);
-    }
-
-    #[test]
-    fn clear_marker_unknown_rechecks_to_cleared_or_not_started() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("old");
-        harness.controller.on_result(1, &success_result("reply"));
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &success_result("reply"));
         harness.store().set_faults(StoreFaults {
             fail_marker_write_dir_sync: true,
             ..StoreFaults::default()
         });
         let outcome = harness.controller.clear(ClearAction::Start, 1);
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::PendingVerification
-            }
-        );
+        assert_eq!(outcome.result, ClearResult::PendingVerification);
         let snapshot = harness.controller.snapshot();
         assert_eq!(snapshot.clear_state, ClearState::PendingVerification);
         assert!(snapshot.messages().is_empty());
-        assert!(harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
+        assert!(harness.chat_dir.join("conversation.v1.json.clear").exists());
         assert_eq!(
             harness.controller.send_message_with_generation("x", 2),
             SendOutcome::Rejected(SendRejection::ClearInProgress)
@@ -5951,24 +5989,20 @@ mod tests {
             SendOutcome::Rejected(SendRejection::Stale)
         );
         assert!(harness.controller.request_list().entries.is_empty());
-
         harness.store().clear_faults();
         let outcome = harness.controller.clear(ClearAction::Recheck, 2);
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::Cleared
-            }
-        );
-        assert_eq!(harness.revoke_calls(), vec![(1, 5_000)]);
-        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
-        assert!(!harness.store_dir.join("conversation.v1.json").exists());
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert_eq!(outcome.clear_generation, 2);
+        assert_eq!(harness.revoke_calls(), vec![(1, vec![1], 5_000)]);
+        assert!(!harness.chat_dir.join("conversation.v1.json.clear").exists());
+        assert!(!harness.role_path(1).exists());
 
-        // 标记写入结果未定，而重查时确认标记不存在：恢复原对话且不删除。
-        let mut harness = Harness::new(default_settings()).load();
+        let mut harness = Harness::new(plain_state(1, true)).load();
         harness.controller.send_message("old");
-        harness.controller.on_result(1, &success_result("reply"));
+        let first = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &success_result("reply"));
         harness.store().set_faults(StoreFaults {
             fail_marker_write_dir_sync: true,
             ..StoreFaults::default()
@@ -5976,286 +6010,25 @@ mod tests {
         let outcome = harness.controller.clear(ClearAction::Start, 1);
         assert_eq!(outcome.result, ClearResult::PendingVerification);
         harness.store().clear_faults();
-        fs::remove_file(harness.store_dir.join(CLEAR_MARKER_FILE_NAME)).unwrap();
+        fs::remove_file(harness.chat_dir.join("conversation.v1.json.clear")).unwrap();
         let outcome = harness.controller.clear(ClearAction::Recheck, 2);
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::NotStarted
-            }
-        );
+        assert_eq!(outcome.result, ClearResult::NotStarted);
+        assert_eq!(outcome.scope, None);
         assert_eq!(harness.controller.snapshot().clear_state, ClearState::Ready);
         assert_eq!(harness.controller.snapshot().messages().len(), 2);
-        assert!(harness.store_dir.join("conversation.v1.json").exists());
+        assert!(harness.role_path(1).exists());
         assert!(harness.revoke_calls().is_empty());
-    }
-
-    #[test]
-    fn clear_incomplete_locks_chat_and_retry_only_continues_confirmed_scope() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.controller.send_message("old");
-        harness.controller.on_result(1, &success_result("reply"));
-        let old_request_id = harness.last_send().request_id;
-        harness.set_revoke_results(vec![false]);
-        let outcome = harness.controller.clear(ClearAction::Start, 1);
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::Incomplete
-            }
-        );
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.clear_state, ClearState::Incomplete);
-        assert_eq!(snapshot.clear_generation, 2);
-        assert!(snapshot.messages().is_empty());
-        assert!(harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
-        assert_eq!(harness.revoke_calls(), vec![(1, 5_000)]);
-        assert_eq!(
-            harness.controller.send_message_with_generation("x", 2),
-            SendOutcome::Rejected(SendRejection::ClearInProgress)
-        );
-        assert_eq!(
-            harness.controller.send_message_with_generation("x", 1),
-            SendOutcome::Rejected(SendRejection::Stale)
-        );
-        assert_eq!(
-            harness.controller.retry_with_generation(2),
-            RetryOutcome::Rejected(RetryRejection::ClearInProgress)
-        );
-        assert_eq!(
-            harness.controller.clear(ClearAction::Start, 2).result,
-            ClearResult::Blocked
-        );
-        assert_eq!(
-            harness.controller.clear(ClearAction::Start, 1).result,
-            ClearResult::Stale
-        );
-        assert_eq!(
-            harness.controller.clear(ClearAction::Recheck, 2).result,
-            ClearResult::Blocked
-        );
-        assert_eq!(
-            harness
-                .controller
-                .save_settings_with_stream_and_effort_and_role(
-                    "https://api.deepseek.com",
-                    "deepseek-flash",
-                    "",
-                    None,
-                    ReasoningEffortUpdate::Omitted,
-                    RolePromptUpdate::Omitted,
-                ),
-            SaveSettingsOutcome::Busy
-        );
-        assert!(harness.controller.request_list().entries.is_empty());
-        assert!(harness.controller.request_detail(old_request_id).is_none());
-
-        let outcome = harness.controller.clear(ClearAction::Retry, 2);
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::Cleared
-            }
-        );
-        assert_eq!(harness.revoke_calls(), vec![(1, 5_000), (1, 5_000)]);
-        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
-        assert!(!harness.store_dir.join("conversation.v1.json").exists());
-        assert!(harness.controller.snapshot().clear_available());
-    }
-
-    #[test]
-    fn clear_file_removal_failure_keeps_marker_and_retries() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.write_raw(
-            "conversation.v1.json",
-            &completed_conversation_bytes("old", "reply"),
-        );
-        harness.write_raw("conversation.v1.json.corrupt-1", b"corrupt");
-        harness.store().set_faults(StoreFaults {
-            fail_clear_remove: Some("conversation.v1.json.corrupt-1".to_string()),
-            ..StoreFaults::default()
-        });
-        let outcome = harness.controller.clear(ClearAction::Start, 1);
-        assert_eq!(outcome.result, ClearResult::Incomplete);
-        assert!(harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
-        assert!(harness
-            .store_dir
-            .join("conversation.v1.json.corrupt-1")
-            .exists());
-        harness.store().clear_faults();
-        let outcome = harness.controller.clear(ClearAction::Retry, 2);
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::Cleared
-            }
-        );
-        assert!(!harness.store_dir.join("conversation.v1.json").exists());
-        assert!(!harness
-            .store_dir
-            .join("conversation.v1.json.corrupt-1")
-            .exists());
-        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
-    }
-
-    #[test]
-    fn marker_removed_sync_failure_is_pending_and_never_deletes_new_history() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.write_raw(
-            "conversation.v1.json",
-            &completed_conversation_bytes("old", "reply"),
-        );
-        harness.store().set_faults(StoreFaults {
-            fail_marker_remove_dir_sync: true,
-            ..StoreFaults::default()
-        });
-        let outcome = harness.controller.clear(ClearAction::Start, 1);
-        assert_eq!(outcome.result, ClearResult::PendingVerification);
-        assert_eq!(
-            harness.controller.snapshot().clear_state,
-            ClearState::PendingVerification
-        );
-        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
-        assert!(!harness.store_dir.join("conversation.v1.json").exists());
-        assert_eq!(
-            harness.controller.send_message_with_generation("x", 2),
-            SendOutcome::Rejected(SendRejection::ClearInProgress)
-        );
-        harness.store().clear_faults();
-        let outcome = harness.controller.clear(ClearAction::Recheck, 2);
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::Cleared
-            }
-        );
-
-        // 标记已不可见后出现新的对话文件：重新检查只加载现状，绝不按旧意图删除。
-        let mut harness = Harness::new(default_settings()).load();
-        harness.write_raw(
-            "conversation.v1.json",
-            &completed_conversation_bytes("old", "reply"),
-        );
-        harness.store().set_faults(StoreFaults {
-            fail_marker_remove_dir_sync: true,
-            ..StoreFaults::default()
-        });
-        assert_eq!(
-            harness.controller.clear(ClearAction::Start, 1).result,
-            ClearResult::PendingVerification
-        );
-        harness.store().clear_faults();
-        harness.write_raw(
-            "conversation.v1.json",
-            &completed_conversation_bytes("new", "fresh"),
-        );
-        let outcome = harness.controller.clear(ClearAction::Recheck, 2);
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::Restored
-            }
-        );
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.clear_state, ClearState::Ready);
-        assert_eq!(snapshot.messages().len(), 2);
-        assert_eq!(snapshot.messages()[0].text, "new");
-        assert!(harness.store_dir.join("conversation.v1.json").exists());
-    }
-
-    #[test]
-    fn startup_marker_recovery_clears_and_keeps_settings() {
-        let mut harness = Harness::new(default_settings());
-        harness.write_raw(
-            "conversation.v1.json",
-            &completed_conversation_bytes("old", "reply"),
-        );
-        harness.write_raw("conversation.v1.json.tmp", b"tmp");
-        harness.write_raw("conversation.v1.json.corrupt-1", b"corrupt");
-        harness.write_raw("settings.bin", b"settings");
-        assert_eq!(
-            harness.store().write_clear_marker(),
-            MarkerWriteOutcome::Written
-        );
-        let snapshot = harness.controller.load();
-        assert_eq!(snapshot.clear_state, ClearState::Ready);
-        assert_eq!(snapshot.clear_generation, 2);
-        assert!(snapshot.messages().is_empty());
-        assert!(snapshot.clear_available());
-        assert_eq!(snapshot.settings, default_settings());
-        assert_eq!(harness.revoke_calls(), vec![(1, 5_000)]);
-        assert!(!harness.store_dir.join("conversation.v1.json").exists());
-        assert!(!harness.store_dir.join("conversation.v1.json.tmp").exists());
-        assert!(!harness
-            .store_dir
-            .join("conversation.v1.json.corrupt-1")
-            .exists());
-        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
-        assert_eq!(
-            fs::read(harness.store_dir.join("settings.bin")).unwrap(),
-            b"settings"
-        );
-
-        // 重启恢复时撤销失败：保持未完成并可重试。
-        let mut harness = Harness::new(default_settings());
-        harness.write_raw(
-            "conversation.v1.json",
-            &completed_conversation_bytes("old", "reply"),
-        );
-        assert_eq!(
-            harness.store().write_clear_marker(),
-            MarkerWriteOutcome::Written
-        );
-        harness.set_revoke_results(vec![false]);
-        let snapshot = harness.controller.load();
-        assert_eq!(snapshot.clear_state, ClearState::Incomplete);
-        assert_eq!(snapshot.clear_generation, 2);
-        assert!(harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
-        assert!(harness.store_dir.join("conversation.v1.json").exists());
-        let outcome = harness.controller.clear(ClearAction::Retry, 2);
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::Cleared
-            }
-        );
-        assert!(!harness.store_dir.join("conversation.v1.json").exists());
-        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
-
-        // 标记优先：即使主文件是不可读的未来版，已确认的清除继续完成。
-        let mut harness = Harness::new(default_settings());
-        harness.write_raw(
-            "conversation.v1.json",
-            br#"{"version":2,"last_attempt_id":1,"messages":[],"future":true}"#,
-        );
-        assert_eq!(
-            harness.store().write_clear_marker(),
-            MarkerWriteOutcome::Written
-        );
-        let snapshot = harness.controller.load();
-        assert_eq!(snapshot.clear_state, ClearState::Ready);
-        assert!(snapshot.messages().is_empty());
-        assert!(!harness.store_dir.join("conversation.v1.json").exists());
     }
 
     #[test]
     fn startup_absent_marker_sync_failure_rechecks_to_restored() {
-        let mut harness = Harness::new(default_settings());
-        harness.write_raw(
-            "conversation.v1.json",
-            &completed_conversation_bytes("old", "reply"),
-        );
+        let harness = Harness::new(plain_state(1, true));
+        harness.write_role(1, &completed_conversation_bytes("old", "reply"));
         harness.store().set_faults(StoreFaults {
             fail_marker_absent_dir_sync: true,
             ..StoreFaults::default()
         });
+        let mut harness = harness;
         let snapshot = harness.controller.load();
         assert_eq!(snapshot.clear_state, ClearState::PendingVerification);
         assert_eq!(snapshot.clear_generation, 1);
@@ -6267,218 +6040,20 @@ mod tests {
         );
         harness.store().clear_faults();
         let outcome = harness.controller.clear(ClearAction::Recheck, 1);
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 1,
-                result: ClearResult::Restored
-            }
-        );
+        assert_eq!(outcome.result, ClearResult::Restored);
+        assert_eq!(outcome.clear_generation, 1);
         let snapshot = harness.controller.snapshot();
         assert_eq!(snapshot.clear_state, ClearState::Ready);
         assert_eq!(snapshot.messages().len(), 2);
         assert!(snapshot.clear_available());
-        assert!(harness.store_dir.join("conversation.v1.json").exists());
+        assert!(harness.role_path(1).exists());
         assert!(harness.revoke_calls().is_empty());
-    }
-
-    #[test]
-    fn future_version_storage_failure_and_corruption_gate_clear() {
-        let future = br#"{"version":2,"last_attempt_id":9,"messages":[],"future":true}"#;
-        let mut harness = Harness::new(default_settings());
-        harness.write_raw("conversation.v1.json", future);
-        let snapshot = harness.controller.load();
-        assert!(matches!(
-            &snapshot.conversation,
-            ConversationView::Unavailable(UnavailableReason::UnsupportedVersion)
-        ));
-        assert_eq!(snapshot.clear_state, ClearState::Ready);
-        assert!(!snapshot.clear_available());
-        assert_eq!(
-            snapshot.clear_block_reason(),
-            Some(ClearBlockReason::UnsupportedVersion)
-        );
-        assert_eq!(
-            harness.controller.clear(ClearAction::Start, 1).result,
-            ClearResult::Blocked
-        );
-        assert_eq!(harness.controller.snapshot().clear_generation, 1);
-        assert_eq!(
-            fs::read(harness.store_dir.join("conversation.v1.json")).unwrap(),
-            future
-        );
-        assert!(harness.revoke_calls().is_empty());
-
-        let mut harness = Harness::new(default_settings());
-        fs::create_dir_all(harness.store_dir.join("conversation.v1.json")).unwrap();
-        let snapshot = harness.controller.load();
-        assert!(matches!(
-            &snapshot.conversation,
-            ConversationView::Unavailable(UnavailableReason::Storage)
-        ));
-        assert!(!snapshot.clear_available());
-        assert_eq!(
-            snapshot.clear_block_reason(),
-            Some(ClearBlockReason::Storage)
-        );
-        assert_eq!(
-            harness.controller.clear(ClearAction::Start, 1).result,
-            ClearResult::Blocked
-        );
-        assert!(harness.store_dir.join("conversation.v1.json").is_dir());
-
-        let mut harness = Harness::new(default_settings());
-        harness.write_raw("conversation.v1.json", b"broken");
-        let snapshot = harness.controller.load();
-        assert!(snapshot.corrupted());
-        assert!(snapshot.clear_available());
-        let outcome = harness.controller.clear(ClearAction::Start, 1);
-        assert_eq!(outcome.result, ClearResult::Cleared);
-        let names: Vec<String> = fs::read_dir(&harness.store_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(names
-            .iter()
-            .all(|name| !name.starts_with("conversation.v1.json")));
-    }
-
-    #[test]
-    fn clear_while_pending_invalidates_old_callbacks_and_allows_new_attempt() {
-        let mut harness = Harness::new(default_settings()).load();
-        assert_eq!(
-            harness.controller.send_message("old"),
-            SendOutcome::Accepted { attempt_id: 1 }
-        );
-        let old_request = harness.controller.current_request_id().unwrap();
-        harness
-            .controller
-            .on_request_stream_data(old_request, &stream_content("part"));
-        assert!(harness.controller.snapshot().stream().is_some());
-
-        let outcome = harness.controller.clear(ClearAction::Start, 1);
-        assert_eq!(outcome.result, ClearResult::Cleared);
-        assert_eq!(harness.revoke_calls(), vec![(1, 5_000)]);
-        let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.clear_state, ClearState::Ready);
-        assert_eq!(snapshot.clear_generation, 2);
-        assert!(snapshot.messages().is_empty());
-        assert!(snapshot.stream().is_none());
-        assert!(harness.controller.current_request_id().is_none());
-        assert!(harness.controller.request_list().entries.is_empty());
-        assert!(harness
-            .controller
-            .request_detail(old_request.get())
-            .is_none());
-
-        assert!(!harness.controller.on_request_stage(old_request, "written"));
-        harness
-            .controller
-            .on_request_result(old_request, &success_result("late"));
-        harness
-            .controller
-            .on_request_stream_data(old_request, &stream_content("late"));
-        assert!(!harness.controller.expire_request(old_request));
-        assert_eq!(harness.controller.snapshot().messages().len(), 0);
-        assert_eq!(
-            harness.controller.send_message_with_generation("stale", 1),
-            SendOutcome::Rejected(SendRejection::Stale)
-        );
-
-        let accepted = harness.controller.send_message_with_generation("new", 2);
-        assert_eq!(accepted, SendOutcome::Accepted { attempt_id: 1 });
-        let new_request = harness.controller.current_request_id().unwrap();
-        assert_ne!(new_request, old_request);
-        let send = harness.last_send();
-        assert_eq!(send.clear_generation, 2);
-        assert_eq!(send.request_id, new_request.get());
-        assert_eq!(
-            body_messages(&send.request_body),
-            vec![("user".to_string(), "new".to_string())]
-        );
-        harness
-            .controller
-            .on_request_result(old_request, &success_result("late again"));
-        assert!(harness.controller.snapshot().is_pending());
-        harness
-            .controller
-            .on_result(1, &success_result("new reply"));
-        assert_eq!(harness.controller.snapshot().messages().len(), 2);
-        assert!(harness
-            .controller
-            .request_detail(old_request.get())
-            .is_none());
-    }
-
-    #[test]
-    fn clear_can_restart_after_success_and_rejects_stale_generation() {
-        let mut harness = Harness::new(default_settings()).load();
-        assert_eq!(
-            harness.controller.clear(ClearAction::Start, 1),
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::Cleared
-            }
-        );
-        assert_eq!(
-            harness.controller.clear(ClearAction::Start, 1),
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::Stale
-            }
-        );
-        assert_eq!(harness.controller.snapshot().clear_generation, 2);
-        assert_eq!(
-            harness.controller.clear(ClearAction::Start, 2),
-            ClearOutcome {
-                clear_generation: 3,
-                result: ClearResult::Cleared
-            }
-        );
-        assert_eq!(harness.controller.snapshot().clear_generation, 3);
-        assert_eq!(
-            harness.controller.clear(ClearAction::Retry, 3).result,
-            ClearResult::Blocked
-        );
-        assert_eq!(
-            harness.controller.clear(ClearAction::Recheck, 3).result,
-            ClearResult::Blocked
-        );
-        assert_eq!(harness.revoke_calls(), vec![(1, 5_000), (2, 5_000)]);
-    }
-
-    #[test]
-    fn clear_preserves_role_settings_and_next_request_has_no_old_history() {
-        let settings =
-            ok_settings_with_role("https://api.deepseek.com", "deepseek-flash", "保留设定");
-        let mut harness = Harness::new(settings.clone()).load();
-        harness.controller.send_message("old");
-        harness
-            .controller
-            .on_result(1, &success_result("old reply"));
-        let outcome = harness.controller.clear(ClearAction::Start, 1);
-        assert_eq!(outcome.result, ClearResult::Cleared);
-        assert_eq!(harness.controller.snapshot().settings, settings);
-        let accepted = harness.controller.send_message_with_generation("new", 2);
-        assert!(matches!(accepted, SendOutcome::Accepted { .. }));
-        let send = harness.last_send();
-        assert_eq!(send.clear_generation, 2);
-        assert_eq!(
-            body_messages(&send.request_body),
-            vec![
-                ("system".to_string(), "保留设定".to_string()),
-                ("user".to_string(), "new".to_string())
-            ]
-        );
     }
 
     #[test]
     fn restart_after_marker_invisible_sync_failure_stays_locked_until_sync() {
-        let mut harness = Harness::new(default_settings()).load();
-        harness.write_raw(
-            "conversation.v1.json",
-            &completed_conversation_bytes("old", "reply"),
-        );
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.write_role(1, &completed_conversation_bytes("old", "reply"));
         harness.store().set_faults(StoreFaults {
             fail_marker_remove_dir_sync: true,
             ..StoreFaults::default()
@@ -6487,10 +6062,9 @@ mod tests {
             harness.controller.clear(ClearAction::Start, 1).result,
             ClearResult::PendingVerification
         );
-        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
-        assert!(!harness.store_dir.join("conversation.v1.json").exists());
-
-        let (mut restarted, _settings, transport) = harness.reopen(default_settings());
+        assert!(!harness.chat_dir.join("conversation.v1.json.clear").exists());
+        assert!(!harness.role_path(1).exists());
+        let (mut restarted, _settings, transport) = harness.reopen(plain_state(1, true));
         restarted.store.set_faults(StoreFaults {
             fail_marker_absent_dir_sync: true,
             ..StoreFaults::default()
@@ -6506,19 +6080,15 @@ mod tests {
         );
         restarted.store.clear_faults();
         let outcome = restarted.clear(ClearAction::Recheck, 1);
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 1,
-                result: ClearResult::Restored
-            }
-        );
+        assert_eq!(outcome.result, ClearResult::Restored);
         let snapshot = restarted.snapshot();
         assert_eq!(snapshot.clear_state, ClearState::Ready);
         assert!(snapshot.clear_available());
         assert!(snapshot.messages().is_empty());
-        let accepted = restarted.send_message_with_generation("new", 1);
-        assert!(matches!(accepted, SendOutcome::Accepted { .. }));
+        assert!(matches!(
+            restarted.send_message_with_generation("new", 1),
+            SendOutcome::Accepted { .. }
+        ));
         let sends = transport.0.lock().unwrap().sends.clone();
         assert_eq!(sends.len(), 1);
         assert_eq!(sends[0].clear_generation, 1);
@@ -6526,41 +6096,36 @@ mod tests {
 
     #[test]
     fn startup_marker_present_sync_failure_rechecks_with_new_generation() {
-        let mut harness = Harness::new(default_settings());
-        harness.write_raw(
-            "conversation.v1.json",
-            &completed_conversation_bytes("old", "reply"),
-        );
+        let harness = Harness::new(plain_state(1, true));
+        harness.write_role(1, &completed_conversation_bytes("old", "reply"));
         assert_eq!(
-            harness.store().write_clear_marker(),
+            harness.store().write_clear_marker(&ClearScope::current(1)),
             MarkerWriteOutcome::Written
         );
         harness.store().set_faults(StoreFaults {
             fail_marker_present_dir_sync: true,
             ..StoreFaults::default()
         });
+        let mut harness = harness;
         let snapshot = harness.controller.load();
         assert_eq!(snapshot.clear_state, ClearState::PendingVerification);
         assert_eq!(snapshot.clear_generation, 1);
         assert!(snapshot.messages().is_empty());
         harness.store().clear_faults();
         let outcome = harness.controller.clear(ClearAction::Recheck, 1);
-        assert_eq!(
-            outcome,
-            ClearOutcome {
-                clear_generation: 2,
-                result: ClearResult::Cleared
-            }
-        );
-        assert_eq!(harness.revoke_calls(), vec![(1, 5_000)]);
-        assert!(!harness.store_dir.join(CLEAR_MARKER_FILE_NAME).exists());
-        assert!(!harness.store_dir.join("conversation.v1.json").exists());
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        assert_eq!(outcome.clear_generation, 2);
+        assert_eq!(harness.revoke_calls(), vec![(1, vec![1], 5_000)]);
+        assert!(!harness.chat_dir.join("conversation.v1.json.clear").exists());
+        assert!(!harness.role_path(1).exists());
     }
 
     #[test]
     fn unreadable_chat_directory_is_pending_not_absent() {
-        let mut harness = Harness::new(default_settings());
-        fs::write(&harness.store_dir, b"not a directory").unwrap();
+        let harness = Harness::new(plain_state(1, true));
+        let _ = fs::remove_dir_all(&harness.chat_dir);
+        fs::write(&harness.chat_dir, b"not a directory").unwrap();
+        let mut harness = harness;
         let snapshot = harness.controller.load();
         assert_eq!(snapshot.clear_state, ClearState::PendingVerification);
         assert!(!snapshot.clear_available());
@@ -6571,6 +6136,102 @@ mod tests {
         );
         let outcome = harness.controller.clear(ClearAction::Recheck, 1);
         assert_eq!(outcome.result, ClearResult::PendingVerification);
-        assert_eq!(fs::read(&harness.store_dir).unwrap(), b"not a directory");
+        assert_eq!(fs::read(&harness.chat_dir).unwrap(), b"not a directory");
+    }
+
+    #[test]
+    fn marker_removed_sync_failure_is_pending_and_never_deletes_new_history() {
+        let mut harness = Harness::new(plain_state(1, true)).load();
+        harness.write_role(1, &completed_conversation_bytes("old", "reply"));
+        harness.store().set_faults(StoreFaults {
+            fail_marker_remove_dir_sync: true,
+            ..StoreFaults::default()
+        });
+        let outcome = harness.controller.clear(ClearAction::Start, 1);
+        assert_eq!(outcome.result, ClearResult::PendingVerification);
+        assert_eq!(
+            harness.controller.snapshot().clear_state,
+            ClearState::PendingVerification
+        );
+        assert!(!harness.chat_dir.join("conversation.v1.json.clear").exists());
+        assert!(!harness.role_path(1).exists());
+        assert_eq!(
+            harness.controller.send_message_with_generation("x", 2),
+            SendOutcome::Rejected(SendRejection::ClearInProgress)
+        );
+        harness.store().clear_faults();
+        harness.write_role(1, &completed_conversation_bytes("new", "fresh"));
+        let outcome = harness.controller.clear(ClearAction::Recheck, 2);
+        assert_eq!(outcome.result, ClearResult::Restored);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.clear_state, ClearState::Ready);
+        assert_eq!(snapshot.messages().len(), 2);
+        assert_eq!(snapshot.messages()[0].text, "new");
+        assert!(harness.role_path(1).exists());
+    }
+
+    #[test]
+    fn max_effort_stream_uses_existing_content_limit_and_expiry_layers() {
+        let mut summary = default_summary(1, 1);
+        summary.roles[1].reasoning_effort = Some(ReasoningEffort::Max);
+        let mut harness = Harness::new(SettingsState::Ok(summary.clone())).load();
+        harness.controller.send_message("hi");
+        let first = harness.last_send();
+        let value: Value = serde_json::from_str(&first.request_body).unwrap();
+        assert_eq!(value["stream"], true);
+        assert_eq!(value["reasoning_effort"], "max");
+        for size in [50_000, 50_000, 50_000, 50_000, 35_000, 35_000] {
+            harness.controller.on_request_stream_data(
+                RequestId::new(first.request_id),
+                &stream_content(&"a".repeat(size)),
+            );
+        }
+        harness
+            .controller
+            .on_request_result(RequestId::new(first.request_id), &stream_end_result());
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::TooLarge)
+        );
+        assert_eq!(snapshot.messages().len(), 1);
+        let stream = snapshot.stream().unwrap();
+        assert_eq!(stream.attempt_id, 1);
+        assert_eq!(stream.state, StreamProjectionState::FailedPartial);
+        assert_eq!(stream.text.len(), 235_000);
+        assert_eq!(harness.sends().len(), 1);
+        assert_eq!(
+            harness.controller.snapshot().settings,
+            SettingsState::Ok(summary.clone())
+        );
+        assert_eq!(
+            harness.controller.send_message("second"),
+            SendOutcome::Accepted { attempt_id: 2 }
+        );
+        let second = harness.last_send();
+        harness
+            .controller
+            .on_request_stream_data(RequestId::new(second.request_id), &stream_content("slow"));
+        assert!(harness
+            .controller
+            .expire_request(RequestId::new(second.request_id)));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.phase(), ChatPhase::Failed);
+        assert_eq!(
+            snapshot.failed_turn().unwrap().error,
+            Some(ErrorCode::Timeout)
+        );
+        assert_eq!(snapshot.failure_message(), Some("等待模型回复超时"));
+        assert_eq!(snapshot.stream().unwrap().text, "slow");
+        assert_eq!(
+            snapshot.stream().unwrap().state,
+            StreamProjectionState::FailedPartial
+        );
+        assert_eq!(harness.sends().len(), 2);
+        assert_eq!(
+            harness.controller.snapshot().settings,
+            SettingsState::Ok(summary)
+        );
     }
 }

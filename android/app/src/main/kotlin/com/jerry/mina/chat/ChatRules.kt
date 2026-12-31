@@ -13,9 +13,14 @@ internal object ChatRules {
     const val MAX_MODEL_LENGTH = 200
     const val MAX_API_KEY_LENGTH = 4096
     const val MAX_ROLE_CHARS = 2000
+    const val MAX_ROLE_NAME_SCALARS = 20
     const val ENDPOINT_SUFFIX = "/chat/completions"
     const val REASONING_EFFORT_BASE_URL = "https://api.deepseek.com"
     const val REASONING_EFFORT_MODEL = "deepseek-flash"
+    const val DEFAULT_ROLE_NAME = "mina"
+    const val DEFAULT_AVATAR = "sun"
+    const val DEFAULT_MODEL = "deepseek-flash"
+    val AVATARS = setOf("sun", "moon", "leaf", "star")
     private val REASONING_EFFORTS = setOf("low", "high", "max")
 
     data class BaseUrl(val canonical: String, val source: String)
@@ -41,6 +46,17 @@ internal object ChatRules {
     fun endpointFor(baseUrl: String): String? =
         parseBaseUrl(baseUrl)?.let { it.canonical + ENDPOINT_SUFFIX }
 
+    /** 端点 URL 的来源（scheme+规范主机+有效端口）；与基础地址解析不同，允许 `/chat/completions` 路径。 */
+    fun endpointSource(endpointUrl: String): String? =
+        parseHttps(
+            endpointUrl,
+            MAX_BASE_URL_LENGTH + ENDPOINT_SUFFIX.length,
+            stripTrailingSlashes = false,
+        )?.source
+
+    fun matchesEndpointSource(endpointUrl: String, source: String): Boolean =
+        endpointSource(endpointUrl) == source
+
     fun normalizeModel(raw: String): String? {
         val value = trimWhitespace(raw)
         if (value.isEmpty() || value.codePointCount(0, value.length) > MAX_MODEL_LENGTH) return null
@@ -54,6 +70,44 @@ internal object ChatRules {
         if (value.any { Character.isISOControl(it) }) return null
         return value
     }
+
+    sealed interface RoleNameResult {
+        data class Valid(val value: String) : RoleNameResult
+        data object Invalid : RoleNameResult
+    }
+
+    /**
+     * 角色名：裁剪首尾 Unicode 空白后 1–20 个 Unicode 标量；
+     * 拒绝换行、控制符（含 \n\r\t）及双向覆盖/嵌入/隔离符。
+     */
+    fun normalizeRoleName(raw: String): RoleNameResult {
+        val value = raw.trim { isRoleTrimWhitespace(it) }
+        if (value.isEmpty() || value.codePointCount(0, value.length) > MAX_ROLE_NAME_SCALARS) {
+            return RoleNameResult.Invalid
+        }
+        var index = 0
+        while (index < value.length) {
+            val codePoint = value.codePointAt(index)
+            if (Character.isISOControl(codePoint)) return RoleNameResult.Invalid
+            val type = Character.getType(codePoint)
+            if (type == Character.LINE_SEPARATOR.toInt() || type == Character.PARAGRAPH_SEPARATOR.toInt()) {
+                return RoleNameResult.Invalid
+            }
+            if (
+                codePoint in 0x202A..0x202E ||
+                codePoint in 0x2066..0x2069 ||
+                codePoint == 0x200E ||
+                codePoint == 0x200F ||
+                codePoint == 0x061C
+            ) {
+                return RoleNameResult.Invalid
+            }
+            index += Character.charCount(codePoint)
+        }
+        return RoleNameResult.Valid(value)
+    }
+
+    fun normalizeAvatar(raw: String): String? = raw.takeIf { it in AVATARS }
 
     sealed interface RolePromptResult {
         data class Valid(val value: String) : RolePromptResult

@@ -12,7 +12,7 @@ class ChatBridge(context: Context) {
         dir = File(context.applicationContext.noBackupFilesDir, "chat"),
         cipher = AndroidKeystoreCipher(),
     )
-    private val transport = ChatTransport(settingsSnapshot = { store.snapshot() })
+    private val transport = ChatTransport(settingsSnapshot = { serviceId -> store.serviceSnapshot(serviceId) })
 
     fun settingsSummary(): String = try {
         store.summary()
@@ -23,13 +23,28 @@ class ChatBridge(context: Context) {
     fun saveSettings(requestJson: String): String = try {
         store.save(requestJson)
     } catch (_: Throwable) {
-        "{\"ok\":false,\"error\":\"storage\"}"
+        "{\"ok\":false,\"error\":\"unknown\"}"
+    }
+
+    fun selectRole(roleId: Long, settingsVersion: Long): String = try {
+        store.selectRole(roleId, settingsVersion)
+    } catch (_: Throwable) {
+        "{\"ok\":false,\"error\":\"unknown\"}"
+    }
+
+    fun recheckSettings(): String = try {
+        store.recheckSettings()
+    } catch (_: Throwable) {
+        "{\"state\":\"unreadable\"}"
     }
 
     fun send(
         requestId: Long,
         attemptId: Long,
         clearGeneration: Long,
+        roleId: Long,
+        serviceId: Long,
+        credentialVersion: Long,
         endpointUrl: String,
         requestBody: String,
     ) {
@@ -37,6 +52,9 @@ class ChatBridge(context: Context) {
             requestId = requestId,
             attemptId = attemptId,
             clearGeneration = clearGeneration,
+            roleId = roleId,
+            serviceId = serviceId,
+            credentialVersion = credentialVersion,
             endpointUrl = endpointUrl,
             requestBody = requestBody,
             onStage = { id, stage ->
@@ -63,15 +81,27 @@ class ChatBridge(context: Context) {
         )
     }
 
-    /** 兼容旧调用：默认清除代次 1。 */
-    fun send(requestId: Long, attemptId: Long, endpointUrl: String, requestBody: String) {
-        send(requestId, attemptId, CHAT_DEFAULT_CLEAR_GENERATION, endpointUrl, requestBody)
+    fun revokeWrites(upToGeneration: Long, roleIdsCsv: String?, timeoutMs: Long): Boolean {
+        val roleIds = parseRoleIdsCsv(roleIdsCsv) ?: return false
+        return try {
+            transport.revokeWrites(upToGeneration, roleIds, timeoutMs)
+        } catch (_: Throwable) {
+            false
+        }
     }
-
-    fun revokeWrites(upToGeneration: Long, timeoutMs: Long): Boolean =
-        transport.revokeWrites(upToGeneration, timeoutMs)
 
     external fun nativeOnStage(requestId: Long, stage: String)
     external fun nativeOnStreamData(requestId: Long, data: String)
     external fun nativeOnResult(requestId: Long, resultJson: String)
+}
+
+/** 解析按角色撤销的逗号分隔十进制 ID；null、空串、空项、非数字或溢出返回 null。 */
+internal fun parseRoleIdsCsv(csv: String?): Set<Long>? {
+    if (csv == null || csv.isEmpty()) return null
+    val ids = LinkedHashSet<Long>()
+    for (part in csv.split(',')) {
+        if (part.isEmpty() || part.any { it !in '0'..'9' }) return null
+        ids += part.toLongOrNull() ?: return null
+    }
+    return ids
 }

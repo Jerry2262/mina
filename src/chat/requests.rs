@@ -35,6 +35,14 @@ impl Default for TimelineId {
     }
 }
 
+/// 最近请求查询/响应携带的角色时间线与清除代次令牌。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestScopeToken {
+    pub role_id: u64,
+    pub timeline_generation: u64,
+    pub clear_generation: u64,
+}
+
 /// 请求记录标识，同时作为原生回调的唯一匹配键；由 `RequestLog` 分配且不复用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RequestId(u64);
