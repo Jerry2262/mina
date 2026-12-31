@@ -14,7 +14,7 @@ approved_at: ""
 
 本设计定义一条用户主动的转交路径：当前角色把自己可独立理解的 Markdown 记忆条目，经用户逐条选择、预览核对后，复制给另一个角色；目标角色得到与源独立的副本。它建立在 [#29 角色隔离](issue-29-roles.md)、[#31 长期记忆](https://github.com/Jerry2262/mina/issues/31)、[#32 上下文引用](https://github.com/Jerry2262/mina/issues/32)、[#27 清除](issue-27-clear-history.md)、[#30 共享档案](https://github.com/Jerry2262/mina/issues/30) 与 [#26 请求回看](issue-26-request-context.md) 之上。
 
-并行设计 `docs/design/issue-31-role-memory.md`（PR #51，head `40469e45`，`in-review`，未批准；合并顺序 `#32 → #31 → #33`，#30 已合并）§6.2 已给出供 #32/#33 复用的稳定契约；本文引用其条目字段、`scope=transfer`、`transferable`、`title`/`tags`、`recorded_at`、`origin` 与完整 `chain` 语义。该文件不在本 PR 或 `main`，不是可批准依据；#31 尚未合入，条款仍可能变化，批准门禁见 §6.4。
+并行设计 `docs/design/issue-31-role-memory.md`（PR #51，head `b4bbbcdb`，`in-review`，未批准；合并顺序 `#32 → #31 → #33`，#30 已合并）§6.2 已给出供 #32/#33 复用的稳定契约；本文引用其条目字段、`scope=transfer`、`transferable`、`title`/`tags`、`recorded_at`、`origin` 与完整 `chain` 语义。该文件不在本 PR 或 `main`，不是可批准依据；#31 尚未合入，条款仍可能变化，批准门禁见 §6.4。
 
 术语：本文把用户发起的这次动作称为「转交」，把目标角色得到的独立副本称为「迁移副本」，把被选中的源记忆条目称为「转交条目」。示例中的源角色「小满」与目标角色「阿禾」均为虚构。
 
@@ -22,10 +22,10 @@ approved_at: ""
 
 | 类别 | 内容 |
 | --- | --- |
-| 已确认（Issue/用户） | 用户从当前角色可独立理解的 Markdown 记忆中主动选择条目，交给指定角色；确认前能核对范围，取消不改变双方数据；只复制所选内容；未选项不得经原句、标题、索引、来源链接或后续请求泄露；保留用户陈述、角色推断、共同经历的来源/参与者/时间；不把推断变为已证实事实，不把其他角色的经历变为新角色亲历；不自动写入 #30；迁移副本与源独立，不持续同步。用户已确认：迁移采用独立副本；清除源角色不删除目标已收到的副本，清除目标角色删除其副本，清除全部角色全部删除；源后续更正或删除不反向改写或删除副本；允许在应用内继续转交给第三个角色，每次继续转交仍需用户主动选择、预览、确认，不自动连续传播；不支持应用外导出、分享、剪贴板或跨设备传输。 |
-| 主负责人按用户常规设计授权决定 | 三类候选（用户陈述、角色推断、共同经历）；目标为已有其他角色且不在新建流程带入；目标整理不改写/删除副本；目标避开当前链全部角色；保留完整每跳链；不自动连续传播；迁移不触发模型请求、不写共享档案；自动提取未授权（依据见 §6.4）。 |
+| 已确认（Issue/用户） | 用户从当前角色可独立理解的 Markdown 记忆中主动选择条目，交给指定角色；确认前能核对范围，取消不改变双方数据；只复制所选内容；未选项不得经原句、标题、索引、来源链接或后续请求泄露；保留用户陈述、角色推断、共同经历的来源/参与者/时间；不把推断变为已证实事实，不把其他角色的经历变为新角色亲历；不自动写入 #30；迁移副本与源独立，不持续同步。用户已确认：迁移采用独立副本；清除源角色不删除目标已收到的副本，清除目标角色删除其副本，清除全部角色全部删除；源后续更正或删除不反向改写或删除副本；允许在应用内继续转交给第三个角色；不支持应用外导出、分享、剪贴板或跨设备传输。 |
+| 主负责人按用户常规设计授权决定 | 三类候选（用户陈述、角色推断、共同经历）；目标为已有其他角色且不在新建流程带入；目标整理不改写/删除副本；目标避开当前链全部角色；保留完整每跳链；每次继续转交需用户主动选择、预览、确认，不自动连续传播；迁移不触发模型请求、不写共享档案；自动提取未授权（依据见 §6.4）。 |
 | 本设计规则（已确认/主负责人决定，见 §6.4） | 三类有效条目（用户陈述、角色推断、共同经历）在 `current`/`past` 且 `transferable=true` 时可转交；不迁移 `retracted`/`removed`、原始对话、源索引摘要或纠正约束。副本保留源条目原始 `source.verified`（false 不变 true）；`source.verified=false` 的条目仍可转交，但预览显示来源不可确认，目标 #32 不把它当作事实。转交副本按与原生相同的 `transferable` 标准判断，满足条件时可继续转交；每次继续转交需用户重新选择、预览、确认，不自动连续传播。目标为已存在的其他角色，不在新建角色流程内自动带入或内嵌转交；目标不得为当前转交链上的任何角色（原始来源、中间角色与当前源角色）。目标自动维护不改写迁移副本，用户可更正或删除副本。 |
-| 对 #31/#32 的假设（未批准） | #31 §6.2 的条目字段（`id`、`version`、`title`、`body`、`kind`、`state`、`time`、`recorded_at`、`participants`、`source`、`tags`、`scope`、`transferable`、`origin`、`chain`）；目标角色的有效记忆视图包含 `scope=transfer` 的转交区副本，带 `title`/`tags` 供 #32 本地匹配；原生整理/维护只读写原生记忆、不读取转交区；组合记忆 revision 覆盖原生与转交区；#31 PR #51（head `40469e45`）已明确 `source.verified` 保留源值、`origin.original_source_verified`、`title`/`tags` 聚合纳入 `transferable`、`scope=transfer` 的 `transferable` 按同一标准判断/存储、`origin` 含 `original_role`/`original_role_ref`/`transferred_from`/`transferred_from_ref`/`chain`；#32 PR #50（head `9089dba`）已同步为不重算 `transferable`、允许再次转交、显示完整链；#31/#32 均未批准，不是批准依据。#32 只读目标角色当前有效记忆（含转交区），按相关性与预算选取；对 `source.verified=false` 或 `origin.original_source_verified=false` 的迁移副本不作事实选入、不进事实块；实际请求保留迁移条目的归属、类型、参与者、时间与完整链；原角色推断不作为事实，共同经历不写成目标亲历；#26 回看显示“来自原角色的记忆（迁移）”与完整链。#30 只由用户维护，转交不写入。 |
+| 对 #31/#32 的假设（未批准） | #31 §6.2 的条目字段（`id`、`version`、`title`、`body`、`kind`、`state`、`time`、`recorded_at`、`participants`、`source`、`tags`、`scope`、`transferable`、`origin`、`chain`）；目标角色的有效记忆视图包含 `scope=transfer` 的转交区副本，带 `title`/`tags` 供 #32 本地匹配；原生整理/维护只读写原生记忆、不读取转交区；组合记忆 revision 覆盖原生与转交区；#31 PR #51（head `b4bbbcdb`）已明确 `source.verified` 保留源值、`origin.original_source_verified`、`title`/`tags` 聚合纳入 `transferable`、`scope=transfer` 的 `transferable` 按同一标准判断/存储、`origin` 含 `original_role`/`original_role_ref`/`transferred_from`/`transferred_from_ref`/`chain`；#32 PR #50（head `5625803`）已同步为不重算 `transferable`、允许再次转交、显示完整链；#31/#32 均未批准，不是批准依据。#32 只读目标角色当前有效记忆（含转交区），按相关性与预算选取；对 `source.verified=false` 或 `origin.original_source_verified=false` 的迁移副本不作事实选入、不进事实块；实际请求保留迁移条目的归属、类型、参与者、时间与完整链；原角色推断不作为事实，共同经历不写成目标亲历；#26 回看显示“来自原角色的记忆（迁移）”与完整链。#30 只由用户维护，转交不写入。 |
 | 明确不做 | 应用外导出、分享或剪贴板；复制源聊天原文、源文件、目录结构、源索引或来源链接；自动同步、持续共享或后台转交；自动写入共享档案、角色设定或目标自己的记忆；目标角色回查源角色；在新建角色流程内嵌转交；转交时调用模型；修改 #31 的提取/更正规则、#32 的选取规则或 #27 的清除机制；自动连续传播；把未确认来源变可确认，或把未确认认知变成目标事实。 |
 
 ## 2. 目标、取舍与非目标
@@ -86,7 +86,7 @@ approved_at: ""
 
 ### 3.3 步骤
 
-1. **选择条目。** 列表显示原生条目（`scope=core`/`detail`）与转交副本（`scope=transfer`）中 `current`/`past` 且 `transferable=true` 的条目；`retracted`、`removed` 不进入候选。转交副本按与原生相同的 `transferable` 标准判断，满足条件时可继续转交；`scope=transfer` 不一律排除。`transferable=true` 由 #31 判定；#33 依赖其包含 `title`/`tags` 聚合（只描述同一事项，不含其他条目、未选内容、源文件/目录/索引标题），并在列表前额外做结构校验：`title`/`tags` 不含其他条目 ID、源路径、来源链接、源索引或目录标题；语义聚合以 #31 判定为准。每条显示标题、类型、状态、时间、参与者、来源可确认性；若为转交副本，另显示原始来源、直接来源与原转交时间。用户可多选。已选数量实时显示，至少选一条才能进入下一步。
+1. **选择条目。** 列表显示原生条目（`scope=core`/`detail`）与转交副本（`scope=transfer`）中 `current`/`past` 且 `transferable=true` 的条目；`retracted`、`removed` 不进入候选。转交副本按与原生相同的 `transferable` 标准判断，满足条件时可继续转交；`scope=transfer` 不一律排除。`transferable=true` 由 #31 判定，只检查内容字段 `title`/`tags`/`body`（自包含、不依赖其他条目/来源链接/上下文代词、不含内部 ID/源路径/源索引；`title`/`tags` 只描述同一事项，不含其他条目、未选内容、源文件/目录/索引标题）；`origin` 的 `*_role_ref`/`batch_id` 是合法内部元数据，不参与 `transferable` 判定，不得因存在这些元数据判 false。#33 依赖 #31 的判定，并在列表前额外做结构校验：`title`/`tags` 不含其他条目 ID、源路径、来源链接、源索引或目录标题；语义聚合以 #31 判定为准。继续转交只取当前有效版本：已被更新版本取代的旧 `past` 不进入候选（仍可查看/纠正/移除）；仅当“现在变了”未新建当前版本、旧副本仍是唯一/当前有效版本（`state=past`）时，才可按过去语义转交；新建当前版本后仅新 `current` 可转交；`retracted`/`removed` 不转交。每条显示标题、类型、状态、时间、参与者、来源可确认性；若为转交副本，另显示原始来源、直接来源、原转交时间与原形成时间。用户可多选。已选数量实时显示，至少选一条才能进入下一步。
 2. **选择目标角色。** 列出除当前源角色外、且不在当前转交链上的其他已存在角色（链式副本排除原始来源与中间转交角色）；单选、无默认选中；显示名称、头像与服务类别（官方 / 自定义 / 尚未配置）。目标尚未配置服务也可接收，确认页说明之后可能随请求发送。没有其他角色时显示空态；若其他角色全部在链上，显示「没有可用的转交目标」；不在流程内新建角色。
 3. **预览并确认。** 显示目标角色、条数与每条迁移副本的完整 Markdown，以及 §5.2 的说明。预览时固定批次标识与转交时间（`origin.transferred_at`），并计算目标转交区的去重结果。若源条目是转交副本，预览同时显示其原始来源、直接来源、原来源可确认性与原转交时间；新副本保留原始来源与可确认性，`origin.transferred_from` 为当前源角色名。来源不可确认的条目在预览中提示「来源不可确认；目标不会把它当作事实」，副本保留 `source.verified=false`。预览是确认时的范围快照；确认前按 §5.4 复核源条目、目标角色、目标服务类别与去重结果。默认焦点在「取消」；只有明确点按「确认交给阿禾」才写入。
 4. **确认写入。** 控制器串行受理；只读源记忆，把本次新副本与批次标识原子写入目标角色的独立转交区；已有相同副本不重写，保留原批次标识。写入期间锁定流程，禁用返回、取消和重复确认。转交不发网络请求、不触发 #31 的整理/提取/摘要/索引模型请求、不写共享档案、不改角色设定、不写目标原生记忆、不改源记忆或源索引。
@@ -128,21 +128,21 @@ flowchart TD
 | `title` | 源条目 `title` | 复制到副本 H1、预览与目标视图 `title`；只含所选条目；不取源文件、目录或索引标题；若标题含其他条目或未选内容，源条目不满足 `transferable=true`，不进入列表。 |
 | `body` | 源条目 `body` | 自包含 Markdown；不是原句；不含来源链接、消息 ID、路径、索引引用或内部 ID。 |
 | `kind` | 源条目 `kind` | `user_statement` / `role_inference` / `shared_experience`；不因迁移改变。 |
-| `state` | 源条目 `state` | 仅 `current`/`past`；显示标签：`current`→「当前」，`past`→「过去（已变化）」；共同经历 `state=current`，显示「共同经历」并带 `time` 的事件时间；「历史经历」只作可读呈现，不是 `state` 取值；`retracted`/`removed` 不迁移。 |
+| `state` | 源条目 `state` | 仅 `current`/`past`；显示标签：`current`→「当前」，`past`→「过去（已变化）」；继续转交只取当前有效版本，已被更新版本取代的旧 `past` 不进入候选；仅当未新建当前版本、旧副本仍是唯一/当前有效版本（`state=past`）时可按过去语义转交；新建当前版本后仅新 `current` 可转交；共同经历 `state=current`，显示「共同经历」并带 `time` 的事件时间；「历史经历」只作可读呈现，不是 `state` 取值；`retracted`/`removed` 不迁移。 |
 | `time` | 源条目 `time` | 语义时间（如「长期」「2026-12-22 的事件」）；过去/事件时间保留，不写成现在；不编造。 |
-| `recorded_at` | 源条目 `recorded_at` | 保留源条目的形成/记录时间，不改为转交时间；与 `time` 分开显示。 |
+| `recorded_at` | 本次源版本的形成时间 | 副本的 `recorded_at` 为本次源版本（可能经用户更正）的形成时间；目标对副本用户更正后改为更正版本形成时间；转交不改它；原始形成时间始终在 `origin.original_recorded_at`；与 `time`/`state` 分开显示。 |
 | `participants` | 源条目 `participants` | 原样复制，不自行增删；标签按 #31：用户写作「你」；角色推断含推断角色与「你」；共同经历含「你」与原角色。 |
 | `source` | 迁移来源对象 | `source.kind=transfer`；`source.refs` 为空；`source.verified` 保持原始来源可确认性（false 不变 true）；`source.label` 首次转交为「来自角色『小满』的记忆（迁移）」，继续转交为「来自角色『小满』的记忆（迁移；经角色『阿禾』转交）」；不复制源 `source.refs`。 |
 | `tags` | 源条目 `tags` | 原样复制；预览可见；仅用于本地匹配；不含未选内容。 |
 | `scope` | `transfer` | 目标有效记忆视图中的转交区条目；不并入原生记忆或原生索引。 |
-| `transferable` | #33 按 #31 同一标准判断并存储 | 在创建或用户更正副本后判断（自包含、无内部 ID/路径/索引/来源链接、`title`/`tags` 只描述同一事项且不含其他条目/未选内容/源文件/目录/索引标题）；满足时可继续转交；#31 有效记忆视图原样返回、不重算；不自动连续传播。 |
-| `origin` | 独立顶层字段：`original_role`/`original_role_ref`、`transferred_from`/`transferred_from_ref`、`origin.transferred_at`、`origin.original_source_verified`、`origin.chain` | 首次转交 `original_role=transferred_from=来源角色`；继续转交 `original_role` 保留最初来源、`transferred_from` 为本次直接来源、`original_source_verified` 保持原始值；`origin.chain` 按跳记录 `{from_role, from_role_ref, to_role, to_role_ref, transferred_at, batch_id, attribution: "transfer" | "corrected_transfer"}`；内部 `role_ref`/`batch_id` 仅用于防循环/重查，不展示、不进入模型请求；`transferred_at` 在预览时固定；原形成时间由保留的 `recorded_at` 表示；无源消息、路径或索引链接；不是 `source.origin`。 |
+| `transferable` | #33 按 #31 同一标准判断并存储 | 只检查内容字段 `title`/`tags`/`body`（自包含、不依赖其他条目/来源链接/上下文代词、不含内部 ID/源路径/源索引；`title`/`tags` 只描述同一事项且不含其他条目/未选内容/源文件/目录/索引标题）；`origin` 的 `*_role_ref`/`batch_id` 是合法内部元数据，不导致 false；在创建或用户更正副本后判断；满足时可继续转交；#31 有效记忆视图原样返回、不重算；不自动连续传播。 |
+| `origin` | 独立顶层字段：`original_role`/`original_role_ref`、`transferred_from`/`transferred_from_ref`、`origin.transferred_at`、`origin.original_source_verified`、`origin.original_recorded_at`、`origin.chain` | 首次转交 `original_role=transferred_from=来源角色`；继续转交 `original_role` 保留最初来源、`transferred_from` 为本次直接来源、`original_source_verified` 保持原始值；`origin.original_recorded_at` 是原始形成时间，不因更正或转交改写；`origin.chain` 按跳记录 `{from_role, from_role_ref, to_role, to_role_ref, transferred_at, batch_id, attribution: "transfer" | "corrected_transfer"}`；内部 `role_ref`/`batch_id` 仅用于防循环/重查，不展示、不进入模型请求；`transferred_at` 在预览时固定；无源消息、路径或索引链接；不是 `source.origin`。 |
 | `links` | 不复制 | 不保留源条目的取代/更正关系或锚点。 |
 | `transfer_batch_id` | 目标侧内部随机标识 | 用于重查与分组；不含源内容、路径或链接；不进入正文或模型请求。 |
 
 正文本身也要保留归属：角色推断写明推断者与“未经用户确认”，共同经历写明参与者，不能只靠外层元数据；即使后续请求采用精简呈现，也必须保留这些语义。
 
-同一条原文含多个独立事项时，#31 拆成多条独立条目；迁移只复制所选条目，不复制原句；无法拆分或不能自包含的原文不作为可迁移条目。候选包括原生条目（`scope=core`/`detail`）与转交副本（`scope=transfer`）；转交副本满足同一 `transferable` 标准时可继续转交，`scope=transfer` 不一律排除。`title` 与 `tags` 属于所选条目自身，预览可见；若其中包含其他条目或未选内容，该条目不满足 `transferable=true`。副本的 `source.verified` 保留源条目原始值（false 不变 true），`origin.original_source_verified` 为不可变快照且与副本一致；它表示来源可确认性，不表示内容为事实；#32 对 `verified=false` 不作事实；内容是否可作事实由 `kind`、`state` 与 `verified` 共同决定。原来源类别由 `kind` 与 `participants` 保留，迁移来源由 `source.label` 与 `origin` 表示。
+同一条原文含多个独立事项时，#31 拆成多条独立条目；迁移只复制所选条目，不复制原句；无法拆分或不能自包含的原文不作为可迁移条目。候选包括原生条目（`scope=core`/`detail`）与转交副本（`scope=transfer`）；转交副本满足同一 `transferable` 标准时可继续转交，`scope=transfer` 不一律排除。`title` 与 `tags` 属于所选条目自身，预览可见；若其中包含其他条目或未选内容，该条目不满足 `transferable=true`。副本的 `source.verified` 保留源条目原始值（false 不变 true），`origin.original_source_verified` 为不可变快照且与副本一致；它表示来源可确认性，不表示内容为事实；#32 对 `verified=false` 不作事实；内容是否可作事实由 `kind`、`state` 与 `verified` 共同决定。`recorded_at` 是当前版本形成时间（可能经更正），`origin.original_recorded_at` 是最初形成时间；目标页/#26 区分显示。原来源类别由 `kind` 与 `participants` 保留，迁移来源由 `source.label` 与 `origin` 表示。
 
 **不进入副本的内容：**
 
@@ -172,7 +172,7 @@ flowchart TD
 - 记录时间（recorded_at）：2026-12-20（源条目形成时间）
 - 状态（state）：current（当前）
 - 标签（tags）：饮食、健康
-- 来源归属（origin）：原角色 小满（转交时名称）；直接来源 小满；转交时间 2026-12-31；原来源可确认：是；转交链：小满 → 阿禾
+- 来源归属（origin）：原角色 小满（转交时名称）；直接来源 小满；转交时间 2026-12-31；原来源可确认：是；原形成时间（original_recorded_at）：2026-12-20；转交链：小满 → 阿禾
 
 你对花生过敏。
 
@@ -192,7 +192,7 @@ flowchart TD
 - 记录时间（recorded_at）：2026-12-21（源条目形成时间）
 - 状态（state）：current（当前）
 - 标签（tags）：作息、沟通
-- 来源归属（origin）：原角色 小满（转交时名称）；直接来源 小满；转交时间 2026-12-31；原来源可确认：是；转交链：小满 → 阿禾
+- 来源归属（origin）：原角色 小满（转交时名称）；直接来源 小满；转交时间 2026-12-31；原来源可确认：是；原形成时间（original_recorded_at）：2026-12-21；转交链：小满 → 阿禾
 
 小满根据最近的对话推断：你可能更喜欢在晚上聊天。
 
@@ -212,7 +212,7 @@ flowchart TD
 - 记录时间（recorded_at）：2026-12-22（源条目形成时间）
 - 状态（state）：current（当前）
 - 标签（tags）：周末、计划
-- 来源归属（origin）：原角色 小满（转交时名称）；直接来源 小满；转交时间 2026-12-31；原来源可确认：是；转交链：小满 → 阿禾
+- 来源归属（origin）：原角色 小满（转交时名称）；直接来源 小满；转交时间 2026-12-31；原来源可确认：是；原形成时间（original_recorded_at）：2026-12-22；转交链：小满 → 阿禾
 
 你和小满在 2026-12-22 一起规划了周末去公园。
 
@@ -221,7 +221,7 @@ flowchart TD
 
 若源条目为 `state=past`，副本 `state=past`，显示「过去（已变化）」，`time` 保留过去或结束语义，不能写成当前。共同经历 `state=current`，事件时间在 `time`，显示「共同经历」并带事件时间；「历史经历」只作可读呈现，不是 `state` 取值。`retracted`/`removed` 不进入迁移列表。若源条目原始 `source.verified=false`，副本保留「否」，预览显示「来源不可确认；目标不会把它当作事实」，#32 不把它作为事实。首次转交时 `origin.original_role` 与 `origin.transferred_from` 均为小满，示例简写为原角色与直接来源；继续转交时两者分别保留最初来源与本次直接来源。
 
-继续转交示例：阿禾把从角色小满收到的「花生过敏」副本再交给第三个角色阿星。新副本保留 `title`/`body`/`kind`/`state`/`time`/`recorded_at`/`participants`/`tags` 与原始 `source.verified`；`origin.original_role=小满`、`origin.transferred_from=阿禾`、`origin.transferred_at=新转交时间`、`origin.original_source_verified` 保持原始值；`origin.chain` 为 `小满 → 阿禾 → 阿星`（各跳含角色名快照、转交时间、批次标识与是否经更正）；`source.label` 为「来自角色『小满』的记忆（迁移；经角色『阿禾』转交）」；目标分配新 ID、`version` 从 1 起。每次继续转交都需要用户在阿禾的记忆页重新选择、预览、确认，不会自动从阿禾继续传播到阿星。若阿禾在转交前对副本做过用户更正，阿星得到阿禾当前版本，`origin.chain` 的 `阿禾 → 阿星` 跳标「经阿禾更正并转交」，`source.label` 标「经角色『阿禾』更正并转交」；`source.verified` 与 `origin.original_source_verified` 仍保持原始值，不因更正或转交升级。若阿星再转交给阿远，继续保留最初来源小满与完整链，不把阿禾或阿星写成内容的亲历者/推断者。
+继续转交示例：阿禾把从角色小满收到的「花生过敏」副本再交给第三个角色阿星。新副本保留 `title`/`body`/`kind`/`state`/`time`/`participants`/`tags` 与原始 `source.verified`；`origin.original_role=小满`、`origin.transferred_from=阿禾`、`origin.transferred_at=新转交时间`、`origin.original_source_verified` 保持原始值；`origin.original_recorded_at=2026-12-20`（最初形成时间），副本 `recorded_at` 取阿禾当前版本的形成时间（若阿禾未更正则为 2026-12-20；若阿禾更正过则为阿禾更正版本的形成时间）；`origin.chain` 为 `小满 → 阿禾 → 阿星`（各跳含角色名快照、转交时间、批次标识与是否经更正）；`source.label` 为「来自角色『小满』的记忆（迁移；经角色『阿禾』转交）」；目标分配新 ID、`version` 从 1 起。每次继续转交都需要用户在阿禾的记忆页重新选择、预览、确认，不会自动从阿禾继续传播到阿星。若阿禾在转交前对副本做过用户更正，阿星得到阿禾当前版本，`origin.chain` 的 `阿禾 → 阿星` 跳 `attribution=corrected_transfer`，`source.label` 标「经角色『阿禾』更正并转交」；`source.verified` 与 `origin.original_source_verified` 仍保持原始值，不因更正或转交升级。若阿禾的更正产生新的当前版本，仅新当前版本可继续转交；被取代的旧 `past` 仍可查看、纠正或移除，但不进入继续转交候选。若阿星再转交给阿远，继续保留最初来源小满、`origin.original_recorded_at` 与完整链，不把阿禾或阿星写成内容的亲历者/推断者。
 
 ### 4.3 目标侧显示与请求
 
@@ -261,7 +261,7 @@ flowchart LR
 | 目标未配置或使用其他服务 | 可选；显示服务类别（官方 / 自定义 / 尚未配置）；确认页提示之后可能发送给该服务。 |
 | 选择条目 | 多选；只列 `transferable=true` 的 `current`/`past` 条目（原生与转交副本均可）；显示标题、类型、状态、时间、参与者、来源可确认性与来源链；已选 N 条；至少一条才能下一步。 |
 | 来源不可确认 | 条目仍可选中（若 `transferable=true`）；预览显示「来源不可确认；目标不会把它当作事实」；副本保留 `source.verified=false`；#32 不把它作为事实。 |
-| 转交副本（继续转交） | 满足 `current`/`past` 且 `transferable=true` 的转交副本可继续交给第三个角色；预览显示原始来源、直接来源、完整转交链、原来源可确认性与原转交时间；每次需重新选择、预览、确认，不自动连续传播。 |
+| 转交副本（继续转交） | 满足 `current`/`past` 且 `transferable=true` 的当前有效版本可继续交给第三个角色；被更新版本取代的旧 `past` 不进入候选（仍可查看/纠正/移除）；预览显示原始来源、直接来源、完整转交链、原来源可确认性、原形成时间与当前版本形成时间；每次需重新选择、预览、确认，不自动连续传播。 |
 | 目标选择 | 单选其他已存在角色，且不得为当前转交链上的角色（原始来源及中间转交角色）；无默认；若全部被排除显示「没有可用的转交目标」；返回或取消不写。 |
 | 预览确认 | 精确显示所选副本与说明（含 `title`/`tags`、来源可确认性与完整转交链）；固定批次标识与转交时间；计算目标转交区去重结果；来源不可确认时显示提示；默认焦点取消；确认需明确点按；返回或取消不写。 |
 | 写入中 | 锁定流程，禁用返回、取消与重复确认；显示「正在交给阿禾…」；不显示成功。 |
@@ -324,12 +324,14 @@ flowchart LR
 - **参与者与类型。** `kind`、`participants`、`body`、`time`、`state`、`recorded_at`、`title`、`tags` 沿链传递；中间转交角色不加入 `participants`，不成为内容的亲历者或推断者；未经用户更正的推断仍为推断，共同经历仍保留原参与者。目标角色对副本的用户更正产生该副本当前版本，仍保留原 `kind`、`participants`、原始 `origin`/链与 `source.verified` 原值，不把推断等类型升级为事实；再次转交取该当前版本，新跳 `attribution` 取 `corrected_transfer`，既有链与原始归属不变；`source.verified` 与 `origin.original_source_verified` 不因更正或转交升级。
 - **目标限制。** 继续转交的目标必须是已存在的其他角色，且不得是当前 `origin.chain` 中出现的任何角色（原始来源、中间转交角色与当前源角色）；用内部角色引用判断，角色改名不影响排除。直接 A→C 与经 B 的 A→B→C 若内容与原始归属相同、到同一目标，视为相同副本，保留已有链、不覆盖；若内容或原始归属不同，则为不同副本。若所有其他角色都在链上，目标选择显示「没有可用的转交目标」，不写入。此为主负责人按用户授权决定的安全默认（[确认记录](https://github.com/Jerry2262/mina/issues/33#issuecomment-8245745801)）。
 - **逐跳更正与转交。** 若中间角色 B 在转交给 C 前对副本做过用户更正，C 得到 B 的当前版本，`origin.chain` 的 B→C 跳 `attribution=corrected_transfer`，`source.label`、目标页与 #26 显示「经 B 更正并转交」；原 `kind`、`participants`、原始 `origin`/链与 `source.verified` 保持，不把原角色推断或共同经历写成 B/C 的亲历或已证实事实；B 之后更正不联动 C 已持有副本；A 的更正不联动 B/C/D；C 的更正不联动 D。用户更正仍按 #31 规则。
+- **版本与 past。** 继续转交只取当前有效版本：`current` 按当前；已被更新版本取代的旧 `past` 不进入继续转交候选，但保留在有效记忆视图，可供 #32 以 past 语境读取、不呈现为当前事实（仍可查看/纠正/移除）；仅当“现在变了”未新建当前版本、旧副本仍是唯一/当前有效版本（`state=past`）时，可按过去语义转交；新建当前版本后仅新 `current` 可转交；`retracted`/`removed` 不转交。`attribution=corrected_transfer` 只表示被转交的该版本在直接来源角色处经用户对副本更正，不把 `past` 变成 `current`，不升级 `kind`/`source.verified`；`state`/`time` 原样保留；`recorded_at` 是当前版本形成时间（B 更正后为更正版本时间），`origin.original_recorded_at` 是最初形成时间，转交不改 `recorded_at`。
+- **链校验。** 链字段必须满足：首跳 `from_role*`/时间与 `original_role*` 一致；末跳 `to_role_ref`/`to_role` 为当前持有角色，`from_role*`/时间与 `transferred_from*`/`transferred_at` 一致；相邻跳 `to_role_ref ==` 下一跳 `from_role_ref`；时间有序；每跳 `batch_id` 非空；`attribution` 只能是 `transfer`/`corrected_transfer`；转交确认时按源当前版本校验写入（直接来源版本经用户更正→`corrected_transfer`，否则 `transfer`），已写入值不因源后续变化改变；目标侧只校验合法值与链一致，不追溯源历史；`original_source_verified == source.verified`；`origin.original_recorded_at` 为最初形成时间、不因更正/转交改写。缺失、冲突或无法确认时视为来源不可确认，#32 不作事实，不出现在继续转交候选；不猜测、不补造、不自动修复。
 - **逐跳清除。** 清除任意角色只删除该角色自身的聊天、记忆、索引与它持有的副本，不删除其他角色持有的副本。A→B→C→D 中：清除 A 保留 B/C/D 副本；清除 B 删除 B 自身及 B 持有的 A→B 副本，保留 C/D 副本；清除 C 删除 C 自身及 C 持有的 B→C 副本，保留 D 副本；清除 D 删除 D 副本；全部清除全删。清除源不删除下游已持有副本；源之后的更正或删除不反向改写或删除下游副本。清除 B 中止 B→C 的在途转交，但 C 已提交的副本保留；清除 C 中止 C→D 并删除 C 副本，D 已提交副本保留；清除 A 不中止 B→C 或 C→D（A 不是这些跳的源或目标）。
 - **在途与结果不明。** 每一跳的预览捕获当前源角色持有的副本 `id`/`version` 与该角色组合记忆 revision；源副本被清除/更正、源或目标角色被清除、目标服务类别变化或去重结果变化时，按 §5.4 中止并要求重新核对。B→C 的结果不明锁定 C 的转交区，只按 B→C 批次重查；清除 A 不影响 B→C；清除 B 中止写入并保留 C 已提交副本；清除 C 作废待查批次并删除 C 副本；清除 D 不影响 C 的副本。每跳独立，清除中间角色不得触发下游副本删除或写回。
 
 ### 5.4 失败、结果不明与重复
 
-- **预览快照。** 预览时捕获所选条目的 `id`/`version`、渲染结果（含 `title`/`tags`）、源角色名称与组合记忆 revision，以及目标角色的 ID、名称、服务类别、目标转交区对所选条目的去重结果、批次标识与转交时间（`origin.transferred_at`）。若源条目是转交副本，同时捕获其 `origin.original_role`、`origin.original_source_verified`、`origin.chain` 与 `source.verified`；确认时核对链未变、目标仍不在链上。确认时按 #31 的条目 `id`、`version` 与组合记忆 revision 复核，并核对源/目标名称、目标服务类别、目标清除代次；再按当前目标转交区重新计算所选条目的去重结果。任一变化、目标被清除、存在请求或清除操作、去重结果与预览不一致，整批不写并要求重新核对。目标原生记忆的正常更新不改变转交区与去重结果，不中止转交。未变化才写入，写入内容与预览一致。
+- **预览快照。** 预览时捕获所选条目的 `id`/`version`、渲染结果（含 `title`/`tags`、`state`/`time`、`recorded_at`）、源角色名称与组合记忆 revision，以及目标角色的 ID、名称、服务类别、目标转交区对所选条目的去重结果、批次标识与转交时间（`origin.transferred_at`）。若源条目是转交副本，同时捕获其 `origin.original_role`、`origin.original_source_verified`、`origin.original_recorded_at`、`origin.chain` 与 `source.verified`；确认时核对链字段不变量、链未变、目标仍不在链上，并只取当前有效版本（被取代的旧 `past` 不进入候选；源副本被更正/变化、旧版本被取代时按 `id`/`version` 复核并中止重排；`past` 保留过去语义，不写成当前；`recorded_at` 为当前版本形成时间，`origin.original_recorded_at` 为最初形成时间）。确认时按 #31 的条目 `id`、`version` 与组合记忆 revision 复核，并核对源/目标名称、目标服务类别、目标清除代次；再按当前目标转交区重新计算所选条目的去重结果。任一变化、目标被清除、存在请求或清除操作、去重结果与预览不一致，整批不写并要求重新核对。目标原生记忆的正常更新不改变转交区与去重结果，不中止转交。未变化才写入，写入内容与预览一致。
 - **预览时间。** 转交时间（`origin.transferred_at`）在预览时固定，确认时沿用；跨午夜不重算，保证预览即副本。`recorded_at` 保留源条目的形成时间，不改为转交时间；继续转交时 `original_role`、`original_source_verified`、`origin.chain` 保留原链，`transferred_from` 为当前源角色名，`transferred_at` 为本次预览时间，`source.verified` 保持原始值。
 - **批次标识。** 预览时生成目标侧内部随机批次标识，不含源内容、路径或链接，不进入正文或模型请求；确认时随新副本原子落盘。重查按批次标识读取目标转交区；目标页按批次或来源链分组。预览中已存在的相同副本不重写，保留其原批次标识；本次批次只包含新写入的副本。
 - **原子批次。** 一次确认是一个批次：本次新副本与批次标识全部可见或全部不可见；写入前先写临时内容并原子提交，失败清理临时内容。源记忆、源索引、目标原生记忆与共享档案均不改；副本的提交不依赖目标原生索引重建成功。
@@ -368,12 +370,12 @@ flowchart LR
 ### 6.1 归属与规则边界
 
 - 记忆归 #31 的角色私有存储；转交只读源角色记忆，写目标角色的独立转交区；不写源、不写共享档案、不写角色设定、不写目标原生记忆、不写聊天、草稿或最近请求。
-- 副本保留源条目的 `title`/`body`/`kind`/`state`/`time`/`recorded_at`/`participants`/`tags` 与原始 `source.verified`；`source.kind=transfer`、`source.refs` 为空、`source.label` 为迁移归属（继续转交含完整可读链）；独立 `origin` 记 `original_role`/`original_role_ref`、`transferred_from`/`transferred_from_ref`、`origin.transferred_at`、`origin.original_source_verified` 与 `origin.chain`（每跳角色名/角色引用/时间/批次/是否经更正；内部引用与批次不展示、不进入模型请求）；`version` 从 1 起；不复制源 `id`/`source_refs`/`links`。`source.verified=false` 不得变 true；#32 对 false 不作事实。
-- 候选包括原生条目（`scope=core`/`detail`）与转交副本（`scope=transfer`）中 `current`/`past` 且 `transferable=true` 的条目；转交副本按与原生相同的 `transferable` 标准由 #33 在创建或用户更正后判断并存储，#31 有效记忆视图原样返回、不重算；`title`/`tags` 聚合由 #31 `transferable` 判定，#33 做结构校验；允许应用内继续转交，每次需用户重新选择/预览/确认，不自动连续传播；目标不得为当前转交链上的任何角色。
+- 副本保留源条目的 `title`/`body`/`kind`/`state`/`time`/`recorded_at`/`participants`/`tags` 与原始 `source.verified`；`recorded_at` 为当前版本形成时间，`origin.original_recorded_at` 为最初形成时间；`source.kind=transfer`、`source.refs` 为空、`source.label` 为迁移归属（继续转交含完整可读链）；独立 `origin` 记 `original_role`/`original_role_ref`、`transferred_from`/`transferred_from_ref`、`origin.transferred_at`、`origin.original_source_verified`、`origin.original_recorded_at` 与 `origin.chain`（每跳角色名/角色引用/时间/批次/是否经更正；内部引用与批次不展示、不进入模型请求）；链字段须满足首末/相邻/时间/批次/`attribution` 校验，缺失或冲突视为来源不可确认；`version` 从 1 起；不复制源 `id`/`source_refs`/`links`。`source.verified=false` 不得变 true；#32 对 false 不作事实。
+- 候选包括原生条目（`scope=core`/`detail`）与转交副本（`scope=transfer`）中 `current`/`past` 且 `transferable=true` 的当前有效版本；被更新版本取代的旧 `past` 不进入候选；转交副本按与原生相同的 `transferable` 标准由 #33 在创建或用户更正后判断并存储，#31 有效记忆视图原样返回、不重算；`transferable` 只检查内容字段 `title`/`tags`/`body`，`origin` 的 `*_role_ref`/`batch_id` 是合法内部元数据、不导致 false；`title`/`tags` 聚合由 #31 `transferable` 判定，#33 做结构校验；继续转交只取当前有效版本，`past` 不冒充当前；允许应用内继续转交，每次需用户重新选择/预览/确认，不自动连续传播；目标不得为当前转交链上的任何角色。
 - 规则放在记忆/角色领域，由对话控制器串行裁决；界面只渲染预览与快照并发意图；平台桥不承载记忆语义。转交是本地数据操作，不发网络请求，不触发记忆整理、提取、摘要或索引的模型请求；目标索引重建若需要模型请求，按 #31 的授权规则另行处理，转交不自动发起；不新增权限、后台或网络目的地。
 - 目标副本按 #31 的记忆存储保护方式保存在目标角色私有数据中；不复制源文件、源密钥或源索引。若 #31 的记忆有加密或完整性保护，副本由目标角色存储重新写入。
 - 转交区维护独立派生视图/索引，不接入 #31 的原生 `index.md` 或检索索引；副本的权威来源是转交区存储。索引重建、清理或失败不改变副本内容；不能从索引恢复未选项或已清除副本。
-- 目标原生整理/维护只读写目标原生记忆，不读取、不改写、不合并、不删除转交区副本；转交副本只用于目标记忆页、#32 有效记忆选取与用户更正/移除，不自动成为目标自己的记忆条目；目标从自己的对话中形成新认识时按 #31 规则另建条目，与副本分开；只有用户可在目标记忆页更正或移除副本。转交不触发整理；核对原生整理请求不含转交区副本以 #26 的「记忆整理」请求记录（或同等机制）为准，不凭确认页或模型回答；#33 不展示不可核对的整理结果。本文依赖 #31 §6.2 已明确的 `source.verified` 保留与 `origin.original_source_verified`、`scope=transfer` 的 `transferable` 按同一标准判断/存储并原样返回、`origin` 含完整 `chain`、`title`/`tags` 聚合纳入 `transferable`；#31 PR #51 head 40469e45 与 #32 PR #50 head 9089dba 已同步完整链；#31/#32 未获批前不批准。
+- 目标原生整理/维护只读写目标原生记忆，不读取、不改写、不合并、不删除转交区副本；转交副本只用于目标记忆页、#32 有效记忆选取与用户更正/移除，不自动成为目标自己的记忆条目；目标从自己的对话中形成新认识时按 #31 规则另建条目，与副本分开；只有用户可在目标记忆页更正或移除副本。转交不触发整理；核对原生整理请求不含转交区副本以 #26 的「记忆整理」请求记录（或同等机制）为准，不凭确认页或模型回答；#33 不展示不可核对的整理结果。本文依赖 #31 §6.2 已明确的 `source.verified` 保留与 `origin.original_source_verified`、`scope=transfer` 的 `transferable` 按同一标准判断/存储并原样返回、`origin` 含完整 `chain`、`title`/`tags` 聚合纳入 `transferable`；#31 PR #51 head b4bbbcdb 与 #32 PR #50 head 5625803 已同步完整链；#31/#32 未获批前不批准。
 - 预览时捕获源条目 `id`/`version`、源角色组合记忆 revision、目标转交区去重结果、批次标识与转交时间（`origin.transferred_at`）；确认时复核。确认后源的变化不回溯改写副本；副本的变化不回写源。目标原生记忆更新不中止转交；目标转交区去重结果变化则要求重新预览。
 - 批次标识为内部随机值，随新副本原子落盘，用于重查与分组；不含源内容、路径或链接，不进入正文或模型请求。
 - 清除与转交按角色范围串行裁决；清除优先于转交写入。清除任意角色只删除其自身持有的记忆与副本；A→B→C→D 中清 A 保留 B/C/D，清 B 删除 B 持有副本但保留 C/D，清 C 删除 C 持有副本但保留 D，清 D 删除 D，全清全删；源更正/删除不反向改写或删除下游副本；每跳在途/结果不明独立，清 A 不中止 B→C。用户已确认独立副本与清除联动；外部边界是只清本机副本，已发往模型服务的内容无法撤回。
@@ -383,8 +385,8 @@ flowchart LR
 | 设计 | 关系 | 本设计依赖或增补 |
 | --- | --- | --- |
 | #29 角色 | 角色隔离、切换、清除范围 | 转交只从当前角色发起，目标是另一角色；不切换角色、不发请求；清除目标含其收到的副本，清除源不联动；在 #29 增补最小条款。 |
-| #31 记忆 | 条目字段、`title`/`tags`、类型、来源/参与者/时间/状态、`recorded_at`、`origin`、`scope=transfer` 有效记忆视图、更正/删除、记忆页 | 依赖原生与转交副本（`scope=core`/`detail`/`transfer`）中 `current`/`past` 且 `transferable=true` 的候选；`title`/`tags`/`participants`/`time`/`state`/`recorded_at`/`origin`、原始 `source.verified` 保留与 `origin.original_source_verified`、`origin` 完整 `chain`（含 `original_role`/`original_role_ref`/`transferred_from`/`transferred_from_ref`/`transferred_at`/`chain` 每跳角色名/引用/时间/批次/是否经更正）、`scope=transfer` 的 `transferable` 按同一标准判断/存储并原样返回、`title`/`tags` 聚合纳入 `transferable`、组合记忆 revision、记忆页；#33 定义转交渲染、目标独立转交区、批次标识、归属保留、清除联动；不改 #31 的提取/更正规则，不要求原生整理读取转交区。字段与视图契约见 `docs/design/issue-31-role-memory.md` §6.2（PR #51，head 40469e45，in-review，未批准；不是批准依据）。 |
-| #32 上下文 | 目标有效记忆选取、预算、请求组成、本地匹配 | 目标有效记忆视图（含 `scope=transfer` 条目与 `title`/`tags`/完整来源链）供 #32 查询；迁移条目作为目标有效记忆参与选取；对 `source.verified=false` 或 `origin.original_source_verified=false` 的迁移副本不作事实、不进事实块；#32 不重算 `transferable`，允许应用内继续转交不影响选取；保留归属头与完整可读链；推断不作事实；共同经历不写成亲历；不自动整批进入；#26 回看显示来源与完整链，来源不可确认时标「来源无法确认」；清除归属按用户确认的独立副本规则，已获确认；#33 获批前清除行为沿用 #29 现行规则。 |
+| #31 记忆 | 条目字段、`title`/`tags`、类型、来源/参与者/时间/状态、`recorded_at`、`origin`、`scope=transfer` 有效记忆视图、更正/删除、记忆页 | 依赖原生与转交副本（`scope=core`/`detail`/`transfer`）中 `current`/`past` 且 `transferable=true` 的当前有效版本候选；被更新版本取代的旧 `past` 不进入候选；`title`/`tags`/`participants`/`time`/`state`/`recorded_at`/`origin`、原始 `source.verified` 保留与 `origin.original_source_verified`、`origin.original_recorded_at`、`origin` 完整 `chain`（含 `original_role`/`original_role_ref`/`transferred_from`/`transferred_from_ref`/`transferred_at`/`chain` 每跳角色名/引用/时间/批次/是否经更正）、`scope=transfer` 的 `transferable` 按同一标准判断/存储并原样返回、`transferable` 仅检查内容字段 `title`/`tags`/`body`（内部 `*_role_ref`/`batch_id` 是合法元数据，不导致 false）、`title`/`tags` 聚合纳入 `transferable`、链字段校验、`recorded_at`（当前版本形成时间）与 `origin.original_recorded_at` 区分、组合记忆 revision、记忆页；#33 定义转交渲染、目标独立转交区、批次标识、归属保留、清除联动；不改 #31 的提取/更正规则，不要求原生整理读取转交区。字段与视图契约见 `docs/design/issue-31-role-memory.md` §6.2（PR #51，head b4bbbcdb，in-review，未批准；不是批准依据）。 |
+| #32 上下文 | 目标有效记忆选取、预算、请求组成、本地匹配 | 目标有效记忆视图（含 `scope=transfer` 条目与 `title`/`tags`/完整来源链）供 #32 查询；迁移条目作为目标有效记忆参与选取；对 `source.verified=false` 或 `origin.original_source_verified=false` 的迁移副本不作事实、不进事实块；#32 不重算 `transferable`，内部 refs/batch 不参与；继续转交只取当前有效版本，被取代旧 `past` 不进入候选，`past` 不冒充当前；允许应用内继续转交不影响选取；保留归属头、完整可读链与 `recorded_at`/`original_recorded_at` 区分；推断不作事实；共同经历不写成亲历；不自动整批进入；#26 回看显示来源与完整链，来源不可确认时标「来源无法确认」；清除归属按用户确认的独立副本规则，已获确认；#33 获批前清除行为沿用 #29 现行规则。 |
 | #27 清除 | 清除源、目标、全部、其他角色、链式中间角色 | 清除任意角色只删除其自身持有的记忆与副本；清除目标删除其副本；清除源不删除下游副本；全部清除全删；清除其他角色不删源→目标副本、不取消已确认转交；A→B→C→D 中清 B 保留 C/D、清 A 保留 B/C/D；在途转交按范围中止/保留；事前说明；迟到结果不复活；用户已确认清除联动；在 #27 增补最小条款。 |
 | #30 共享档案 | 用户手填、全局共享 | 转交不写入；不自动共享；用户要共享需在 #30 手填。 |
 | #26 请求回看 | 来源与内容展示、完整来源链、记忆整理请求记录 | #32/#31 负责扩展；本设计要求迁移条目来源可核对、显示完整可读链（含中间角色、转交/更正归属）、不显示内部角色引用/批次/源链接；记忆整理请求经 #26「记忆整理」记录（或同等机制）核对，原生整理请求不得含转交区副本；#33 不触发整理、不展示不可核对整理结果。 |
@@ -416,16 +418,16 @@ flowchart LR
 
 1. 可转交候选为用户陈述、角色推断、共同经历三类有效条目；用户主动选择并预览；来源不可确认或仅为推断时保留其来源与可确认性，不得升级为事实。
 2. 目标为已存在的其他角色，不在新建角色流程中自动带入；目标角色的自动整理不得改写或删除转交副本，用户可在目标角色中查看、更正或删除。
-3. 为避免重复和循环，转交目标不得是当前转交链上的角色（原始来源及中间转交角色）；副本保留原始来源、每跳归属和完整转交链；不自动连续传播。
+3. 为避免重复和循环，转交目标不得是当前转交链上的角色（原始来源及中间转交角色）；副本保留原始来源、每跳归属和完整转交链；每次继续转交需用户主动选择、预览、确认，不自动连续传播。
 4. 迁移不触发模型请求，不写入共享档案；自动提取、后台或每轮额外请求仍未获授权，保持手动触发并逐次确认。
 
 此前 §6.4 的待确认项 1–6 已由上述确认记录与主负责人决定解决；不再列为待确认。具体设计仍需按独立复核和设计门禁生效。
 
-**批准门禁：** #33 的批准依赖 #31 与 #32 设计已获批，或三方共同冻结并获批；在此之前 #33 保持 `in-review`、未批准。当前 #31 是 PR #51（head `40469e45`，`in-review`，未批准，合并顺序 `#32 → #31 → #33`，#30 已合并），已明确允许继续转交、按同一标准判断/存储 `transferable`、`origin.chain` 保留每跳角色/时间/批次/是否经更正；本文对其 §6.2 的引用不是批准依据。#32 是 PR #50（head `9089dba`，未批准），已同步为不重算、允许再次转交、显示完整链；对 `source.verified=false` 或 `origin.original_source_verified=false` 的迁移副本不作事实、不进事实块不变；仍待批准。#26 的「记忆整理」请求记录条款须在 #31/#32 合入前补齐（#31 已纳入整理请求，#26 正文待 #32 合入后由 #31 rebase 补入）；#31 的 #26 整理条款补齐后 #31 才批准。合入后 rebase #33，保留 #30/#32/#31 对 #27/#29/#26 的改动。#27/#29 的 #48 增补的清除联动已获用户确认，但仍须与 #33 一并满足 #31/#32 批准门禁与 #26 条款补齐后批准，不先于其批准；#30 已合并（PR #49）；转交保持不写入共享档案（no-write）。在 #33 获批前，清除行为沿用 #29 现行规则。#33 的最终复核、PR 评论与完成由 lead 通知。
+**批准门禁：** #33 的批准依赖 #31 与 #32 设计已获批，或三方共同冻结并获批；在此之前 #33 保持 `in-review`、未批准。当前 #31 是 PR #51（head `b4bbbcdb`，`in-review`，未批准，合并顺序 `#32 → #31 → #33`，#30 已合并），已明确允许继续转交、按同一标准判断/存储 `transferable`、`origin.chain` 保留每跳角色/时间/批次/是否经更正；本文对其 §6.2 的引用不是批准依据。#32 是 PR #50（head `5625803`，未批准），已同步为不重算、允许再次转交、显示完整链；对 `source.verified=false` 或 `origin.original_source_verified=false` 的迁移副本不作事实、不进事实块不变；仍待批准。#26 的「记忆整理」请求记录条款须在 #31/#32 合入前补齐（#31 已纳入整理请求，#26 正文待 #32 合入后由 #31 rebase 补入）；#31 的 #26 整理条款补齐后 #31 才批准。合入后 rebase #33，保留 #30/#32/#31 对 #27/#29/#26 的改动。#27/#29 的 #48 增补的清除联动已获用户确认，但仍须与 #33 一并满足 #31/#32 批准门禁与 #26 条款补齐后批准，不先于其批准；#30 已合并（PR #49）；转交保持不写入共享档案（no-write）。在 #33 获批前，清除行为沿用 #29 现行规则。#33 的最终复核、PR 评论与完成由 lead 通知。
 
-**依赖 #31：** 候选包括原生条目与转交副本中 `current`/`past` 且 `transferable=true` 的条目；条目自包含、单一事项粒度、稳定 ID 与版本、组合记忆 revision、`title`/`tags`/`participants`/`time`/`state`/`recorded_at`/`origin`、原始 `source.verified` 保留与 `origin.original_source_verified`、`scope=transfer` 的 `transferable` 按同一标准判断/存储并原样返回、`origin.chain` 完整每跳字段（角色名/角色引用/转交时间/批次/是否经更正）、`title`/`tags` 聚合纳入 `transferable`、可迁移资格校验、记忆页与目标转交区存储、目标原生整理不读取转交区、有效记忆视图包含 `scope=transfer`。若 #31 无法承接，本文的验收映射（尤其是同一条原文两个独立标记只选其一）无法成立，需先对齐再实现。
+**依赖 #31：** 候选包括原生条目与转交副本中 `current`/`past` 且 `transferable=true` 的当前有效版本；被更新版本取代的旧 `past` 不进入候选；条目自包含、单一事项粒度、稳定 ID 与版本、组合记忆 revision、`title`/`tags`/`participants`/`time`/`state`/`recorded_at`/`origin`、原始 `source.verified` 保留与 `origin.original_source_verified`、`origin.original_recorded_at`、`scope=transfer` 的 `transferable` 按同一标准判断/存储并原样返回、`transferable` 仅检查内容字段 `title`/`tags`/`body`（内部 refs/batch 合法）、`origin.chain` 完整每跳字段（角色名/角色引用/转交时间/批次/是否经更正）、`title`/`tags` 聚合纳入 `transferable`、`attribution` 转交确认时按源当前版本写入/目标侧只校验合法值与链一致、可迁移资格校验、记忆页与目标转交区存储、目标原生整理不读取转交区、有效记忆视图包含 `scope=transfer`。若 #31 无法承接，本文的验收映射（尤其是同一条原文两个独立标记只选其一）无法成立，需先对齐再实现。
 
-**依赖 #32：** 目标有效记忆包含迁移副本与完整来源链；`title`/`tags`/`body` 本地匹配；按相关性与预算选取；对 `source.verified=false` 或 `origin.original_source_verified=false` 的迁移副本不作事实、不进事实块；不重算 `transferable`，允许应用内继续转交不影响选取；请求保留归属与完整可读链；不把原角色推断作为事实，不把共同经历写成目标亲历；#26 显示迁移来源与完整链，来源不可确认时标「来源无法确认」。若 #32 无法承接，副本虽存在但可能被错误呈现或不被使用。
+**依赖 #32：** 目标有效记忆包含迁移副本与完整来源链；`title`/`tags`/`body` 本地匹配；按相关性与预算选取；对 `source.verified=false` 或 `origin.original_source_verified=false` 的迁移副本不作事实、不进事实块；不重算 `transferable`，内部 refs/batch 不参与；被更新版本取代的旧 `past` 不进入继续转交候选；请求保留归属、完整可读链与 `recorded_at`/`original_recorded_at` 区分；不把原角色推断作为事实，不把共同经历写成目标亲历；#26 显示迁移来源与完整链，来源不可确认时标「来源无法确认」。若 #32 无法承接，副本虽存在但可能被错误呈现或不被使用。
 
 **依赖 #27/#29：** 清除任意角色只删除其自身持有的记忆与副本；A→B→C→D 中清 A 保留 B/C/D，清 B 保留 C/D，清 C 保留 D，清 D 删除 D，全清全删；源更正/删除不反向改写或删除下游副本；每跳在途/结果不明独立，清 A 不中止 B→C；清除前说明；迟到转交不复活。用户已确认清除联动；两文增补评审期间为 `changed`，合并前沿用原批准版本，且不先于 #33 的批准门禁批准。
 
@@ -435,8 +437,8 @@ flowchart LR
 | --- | --- | --- |
 | 用带明细的测试记忆验证选取、取消、确认和失败路径；新角色无需访问源聊天或源索引即可理解获准内容，源记录不被意外改写。 | §3、§4.1、§5.1–§5.4 | 用带多条明细的合成记忆选择子集；逐条核对预览与实际写入；在条目选择、目标选择、预览确认分别取消与返回，核对源和目标均无变化；确认后检查目标记忆页、目标转交区与受控请求能独立理解获准内容；对比源记忆文件、源索引与版本在操作前后未变；注入提交前失败、结果不明、源条目变化、目标清除，核对失败反馈与重试。 |
 | 同一条原文包含两个独立测试标记，只选其一时，未选内容不得通过原句、目录标题、索引、来源链接或后续请求泄露。 | §2.3、§4.1、§5.5 | 用同一条含标记 A、B 的原文，确认 #31 拆成两条独立条目；只选 A，核对预览、迁移副本、目标记忆页、目标转交区索引、目标实际请求、#26 与日志中均无 B；核对副本 `title`/`tags` 只来自 A 自身、不含源目录/索引标题或 B；副本无来源链接、源路径、源 ID 或聊天锚点；目标转交区索引只含 A；目标无法访问源聊天或源索引。若 #31 未拆成独立条目，记录为依赖失败。 |
-| 未确认来源、标题/标签聚合与副本可迁移性。 | §3.3、§4.1、§4.3、§5.1、§5.5、§6.4 | 用源条目原始 `source.verified=false` 且 `transferable=true` 的条目转交：预览显示来源不可确认；副本保留 `source.verified=false` 与 `origin.original_source_verified=false`；#32 实际请求与 #26 不把它当事实，并标「来源无法确认」。用 `title`/`tags` 含其他条目、未选内容、源目录/索引标题的条目核对 #31 `transferable=false`（或 #33 结构校验拒绝），不进入列表。转交副本满足同一 `transferable` 标准时可继续转交，不满足时不进入候选；每次继续转交需重新选择/预览/确认，不自动传播。 |
-| 继续转交（A→B→C→D…）。 | §3.3、§4.1、§4.3、§5.1、§5.3.1、§5.4、§6.1–§6.2 | 构造 A→B→C→D：逐跳选择/预览/确认，不自动传播；核对 C/D 副本保留 `origin.original_role=A`、`transferred_from` 为直接来源、`origin.chain` 每跳角色/时间/批次/是否经更正、`source.verified` 与 `origin.original_source_verified` 不升级、`kind`/`participants`/`body`/`time`/`state`/`recorded_at`/`title`/`tags` 原始语义；`source.label`、目标页与 #26 显示完整链（A 经 B、C 转交），不显示内部角色引用、批次标识、源路径或链接；B 更正后 C 得到 B 当前版本并标「经 B 更正并转交」，A 更正不同步 B/C，B 更正不同步 C 已持有副本；目标不得为链上任何角色（含 A/B/C），全部被排除时显示无可用目标；直接 A→C 与 A→B→C 内容与原始归属相同到同一目标时去重、保留已有链、不覆盖；逐跳清除 A/B/C/D 与 A 清除不中止 B→C、B/C 清除保留下游副本；每跳结果不明/在途按批次；验证无链式自动传播。 |
+| 未确认来源、标题/标签聚合与副本可迁移性。 | §3.3、§4.1、§4.3、§5.1、§5.5、§6.4 | 用源条目原始 `source.verified=false` 且 `transferable=true` 的条目转交：预览显示来源不可确认；副本保留 `source.verified=false` 与 `origin.original_source_verified=false`；#32 实际请求与 #26 不把它当事实，并标「来源无法确认」。用 `title`/`tags` 含其他条目、未选内容、源目录/索引标题的条目核对 #31 `transferable=false`（或 #33 结构校验拒绝），不进入列表；核对 `transferable` 只检查内容字段 `title`/`tags`/`body`，内部 `*_role_ref`/`batch_id` 是合法元数据、不导致 false。转交副本满足同一 `transferable` 标准时可继续转交，不满足时不进入候选；继续转交只取当前有效版本，旧 `past` 不得冒充当前；每次继续转交需重新选择/预览/确认，不自动传播。 |
+| 继续转交（A→B→C→D…）。 | §3.3、§4.1、§4.3、§5.1、§5.3.1、§5.4、§6.1–§6.2 | 构造 A→B→C→D：逐跳选择/预览/确认，不自动传播；核对 C/D 副本保留 `origin.original_role=A`、`transferred_from` 为直接来源、`origin.chain` 每跳角色/时间/批次/是否经更正、末跳 `to_role_ref` 为当前持有角色、相邻跳引用与时间一致、`source.verified` 与 `origin.original_source_verified` 不升级、`kind`/`participants`/`body`/`time`/`state`/`title`/`tags` 原始语义；`recorded_at` 为当前版本形成时间，`origin.original_recorded_at` 为最初形成时间（B 更正后转交 C：C 的 `recorded_at` 为 B 更正版本时间，`original_recorded_at` 仍为小满最初时间）；`source.label`、目标页与 #26 显示完整链（A 经 B、C 转交），不显示内部角色引用、批次标识、源路径或链接；B 更正后 C 得到 B 当前版本并标 `corrected_transfer`/「经 B 更正并转交」；被更新版本取代的旧 `past` 不进入继续转交候选（仍可查看/纠正/移除）；仅“现在变了”未新建当前版本、旧副本仍是唯一/当前有效版本时可按 past 语义转交；新建当前版本后仅新 current 可转交；`attribution` 由转交确认按源当前版本校验写入，目标侧只校验合法值与链一致、不追溯源历史；A 更正不同步 B/C，B 更正不同步 C 已持有副本；目标不得为链上任何角色（含 A/B/C），全部被排除时显示无可用目标；直接 A→C 与 A→B→C 内容与原始归属相同到同一目标时去重、保留已有链、不覆盖；逐跳清除 A/B/C/D 与 A 清除不中止 B→C、B/C 清除保留下游副本；每跳结果不明/在途按批次；链字段缺失/冲突/无法确认时来源不可确认、不作事实且不进入继续转交候选；验证无链式自动传播。 |
 | 按获批范围验证推断不会变为已证实事实，其他角色的经历不会变为新角色亲历；结合 #32 和 #26 核对实际请求。 | §4.1–§4.3、§6.1–§6.2、§6.4 | 转交一条角色推断与一条共同经历；核对 `participants` 原样保留（角色推断含推断角色与「你」，共同经历含「你」与原角色），`state`/`time`/`recorded_at`/`origin` 与 #31 一致（`recorded_at` 保留源形成时间，转交时间只在 `origin.transferred_at`）；检查副本与受控 HTTPS 实际请求、#26 回看：推断保留推断者、未经确认与边界声明，不作为已证实事实进入事实块；共同经历保留参与者，不写成阿禾亲历；经 #26 的「记忆整理」请求记录（或同等机制）核对 #31 原生整理请求不包含转交区副本，不仅凭确认页或受控服务，目标原生整理不读取/不改写副本；#33 不触发整理、不展示不可核对整理结果；目标从自己的对话中形成的新认识另建条目。 |
 | 按 #27 分别核对清除源角色和目标角色后的实际结果与事前说明。使用假数据记录验证结果及未覆盖项。 | §5.2–§5.3、§6.2 | 用不同标记区分源条目与目标副本；清除小满前核对确认说明含“其他角色已收到的副本不会随这次清除消失”，清除后小满记忆/索引消失、阿禾副本仍在；清除阿禾前核对说明含“阿禾从其他角色收到的记忆副本会一并清除”，清除后阿禾副本消失、小满仍在；清除其他角色不删除小满→阿禾副本；清除全部后两边都消失；覆盖 A→B→C→D 中清 A 保留 B/C/D、清 B 保留 C/D、清 C 保留 D、清 D 删除 D，A 清除不中止 B→C，B/C 清除保留下游已提交副本；覆盖在途转交与结果不明后的源/目标/中间角色清除；重建索引、重启、迟到结果后核对不复活；核对目标清除后的实际请求不含旧副本标记；核对确认说明含本机清除与远端无法撤回边界；记录未覆盖项。 |
 | 独立副本、不持续同步、不自动写入共享档案与无额外模型请求。 | §2.3、§5.3–§5.5、§6.1 | 源处更正/删除后核对目标副本不变；目标处更正/删除后核对源不变；核对共享档案前后未变；核对转交、预览、取消、清除期间模型请求计数不变，只有目标之后的正常对话请求可能包含副本；经 #26「记忆整理」请求记录（或同等机制）核对 #31 原生整理请求不含转交区副本；核对日志、诊断、备份与导出中无迁移内容，无新增权限。 |
@@ -454,4 +456,5 @@ flowchart LR
 - 2026-12-31 · 按 #31 PR #51（8957a2b）冻结契约修正：`recorded_at` 保留源条目形成时间，转交时间只存 `origin.transferred_at`；`origin` 为独立顶层字段（原角色名 + 转交时间），不是 `source.origin`；`source.kind=transfer`、`source.refs` 为空、`source.verified` 保留源条目原始值、`source.label` 为迁移归属；副本 `version` 从 1 起；`title`/`tags` 保留源条目值并进入预览与目标视图；同步线框与示例。设计 PR #48 评审中，未批准。
 - 2026-12-31 · 按 lead 与独立复核三方契约修正：副本保留源条目原始 `source.verified`（false 不变 true）与 `origin.original_source_verified`，#32 对 `verified=false` / `original_source_verified=false` 不作事实、#26 标「来源无法确认」；`scope=transfer` 的 `transferable=false` 由 #33 存储、#31 有效记忆视图原样返回，不提供链式再次转交并列入待用户确认项 6；`title`/`tags` 聚合纳入 #31 `transferable` 并由 #33 结构校验；#31 PR #51（head b438950）已同步三项更新，#32 PR #50 已确认 `verified=false` 处理；仍待 #31/#32 批准与用户确认 1–6，未批准。
 - 2026-12-31 · 补 #26「记忆整理」请求记录边界：#33 不触发整理、不展示不可核对整理结果；核对 #31 原生整理请求不含转交区副本须经 #26「记忆整理」请求记录（或同等机制），不仅凭确认页或受控服务；批准门禁加入 #26 整理条款补齐与 #32 PR #50 head `f3e2b44`。
-- 2026-12-31 · 用户确认与主负责人决定（依据 [#33 评论](https://github.com/Jerry2262/mina/issues/33#issuecomment-8245745801)、[PR #48 评论](https://github.com/Jerry2262/mina/pull/48#issuecomment-8245746264) 及订正 [#33 评论](https://github.com/Jerry2262/mina/issues/33#issuecomment-8245833321)、[PR #48 评论](https://github.com/Jerry2262/mina/pull/48#issuecomment-8245833876)，记录时间 2026-12-31T13:52:29+08:00，维护者根据用户直接选择记录，不是用户亲自 GitHub 评论）：用户确认独立副本与清除联动（源不删副本、目标删副本、全清全删、源更正/删除不反向改写或删除副本）、允许应用内继续转交、不做应用外导出；主负责人按授权决定三类候选、目标为已有其他角色且不在新建流程带入、目标整理不改写/删除副本、目标避开当前链全部角色、保留完整每跳链（角色/时间/必要批次/更正归属）、不自动连续传播、迁移不请求不写 #30、自动提取未授权。据此移除“禁止链式/transferable=false/待确认 1–6”，改为转交副本按同一 `transferable` 标准判断可继续转交，`origin` 增加 `original_role_ref`/`transferred_from_ref`/`chain`，`source.label`/#26 显示完整链；去重与 #31 统一为内容+原始归属，保留已有链；#27/#29 增补按链式清除同步；已对齐 #31 PR #51 head 40469e45 与 #32 PR #50 head 9089dba 的完整多跳链契约；#26 整理条款补齐与 design-records 终审待完成；仍不批准。
+- 2026-12-31 · 用户确认与主负责人决定（依据 [#33 评论](https://github.com/Jerry2262/mina/issues/33#issuecomment-8245745801)、[PR #48 评论](https://github.com/Jerry2262/mina/pull/48#issuecomment-8245746264) 及订正 [#33 评论](https://github.com/Jerry2262/mina/issues/33#issuecomment-8245833321)、[PR #48 评论](https://github.com/Jerry2262/mina/pull/48#issuecomment-8245833876)，记录时间 2026-12-31T13:52:29+08:00，维护者根据用户直接选择记录，不是用户亲自 GitHub 评论）：用户确认独立副本与清除联动（源不删副本、目标删副本、全清全删、源更正/删除不反向改写或删除副本）、允许应用内继续转交、不做应用外导出；主负责人按授权决定三类候选、目标为已有其他角色且不在新建流程带入、目标整理不改写/删除副本、目标避开当前链全部角色、保留完整每跳链（角色/时间/必要批次/更正归属）、每次继续转交需用户主动选择/预览/确认且不自动连续传播、迁移不请求不写 #30、自动提取未授权。据此移除“禁止链式/transferable=false/待确认 1–6”，改为转交副本按同一 `transferable` 标准判断可继续转交，`origin` 增加 `original_role_ref`/`transferred_from_ref`/`chain`，`source.label`/#26 显示完整链；去重与 #31 统一为内容+原始归属，保留已有链；#27/#29 增补按链式清除同步；已对齐 #31 PR #51 head b4bbbcdb 与 #32 PR #50 head 5625803 的完整多跳链契约；#26 整理条款补齐与 design-records 终审待完成；仍不批准。
+- 2026-12-31 · 按 memory31-review 阻断同步：`transferable` 仅检查内容字段 `title`/`tags`/`body`，`origin` 的 `*_role_ref`/`batch_id` 是合法内部元数据、不导致 false；继续转交只取当前有效版本，旧 `past` 不冒充当前，`attribution=corrected_transfer` 仅标该跳版本在直接来源角色处经用户更正；`origin.chain` 校验含末跳 `to_role_ref`/`to_role` 为当前持有角色、相邻跳引用与时间一致、每跳 `batch_id` 非空、`attribution` 与更正记录一致、`original_source_verified == source.verified`；原始 `recorded_at` 与当前版本时间/更正记录区分；#27/#29 增量保留清除中间角色不删下游副本、源更正不反向；已对齐 #31 PR #51 head b4bbbcdb 与 #32 PR #50 head 5625803；仍不批准。
