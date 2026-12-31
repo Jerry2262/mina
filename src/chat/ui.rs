@@ -261,6 +261,8 @@ fn send_rejection_text(reason: SendRejection) -> &'static str {
         SendRejection::Empty => "请输入消息",
         SendRejection::TooLong => "单条消息最多 2000 字",
         SendRejection::Busy => "上一条消息仍在等待回复",
+        SendRejection::ClearInProgress => "正在清除本机历史…",
+        SendRejection::Stale => "对话状态已更新，请重试",
         SendRejection::Unavailable => "本机对话不可用",
         SendRejection::NotConfigured => "尚未配置模型 API",
         SendRejection::Config => "模型配置已变化，请重新设置",
@@ -270,7 +272,9 @@ fn send_rejection_text(reason: SendRejection) -> &'static str {
 
 fn send_rejection_notice(reason: SendRejection) -> Notice {
     match reason {
-        SendRejection::Busy => Notice::warning(send_rejection_text(reason)),
+        SendRejection::Busy | SendRejection::ClearInProgress => {
+            Notice::warning(send_rejection_text(reason))
+        }
         _ => Notice::error(send_rejection_text(reason)),
     }
 }
@@ -278,6 +282,8 @@ fn send_rejection_notice(reason: SendRejection) -> Notice {
 fn retry_rejection_text(reason: RetryRejection) -> &'static str {
     match reason {
         RetryRejection::Busy => "上一条消息仍在等待回复",
+        RetryRejection::ClearInProgress => "正在清除本机历史…",
+        RetryRejection::Stale => "对话状态已更新，请重试",
         RetryRejection::Unavailable => "本机对话不可用",
         RetryRejection::NotConfigured => "尚未配置模型 API",
         RetryRejection::Config => "模型配置已变化，请重新设置",
@@ -288,7 +294,9 @@ fn retry_rejection_text(reason: RetryRejection) -> &'static str {
 
 fn retry_rejection_notice(reason: RetryRejection) -> Notice {
     match reason {
-        RetryRejection::Busy => Notice::warning(retry_rejection_text(reason)),
+        RetryRejection::Busy | RetryRejection::ClearInProgress => {
+            Notice::warning(retry_rejection_text(reason))
+        }
         _ => Notice::error(retry_rejection_text(reason)),
     }
 }
@@ -412,6 +420,9 @@ pub fn ChatPage(
             return;
         };
         while let Some(next) = events.recv().await {
+            if next.clear_generation < snapshot.peek().clear_generation {
+                continue;
+            }
             snapshot.set(next);
         }
     });
@@ -421,7 +432,7 @@ pub fn ChatPage(
     let pending = snap.is_pending();
     let processing = matches!(phase, ChatPhase::Waiting | ChatPhase::Streaming);
     let busy = sending() || pending;
-    let settings_enabled = snap.settings_enabled() && !sending();
+    let settings_enabled = snap.settings_enabled() && !sending() && !snap.clear_locks_chat();
     let messages = snap.messages();
     let stream_projection = snap.stream();
     let streaming_text = if phase == ChatPhase::Streaming {
@@ -498,7 +509,7 @@ pub fn ChatPage(
             | ChatPhase::Streaming
     );
     let aria_hidden = if visible { "false" } else { "true" };
-    let send_disabled = busy || draft_value.trim().is_empty();
+    let send_disabled = busy || draft_value.trim().is_empty() || snap.clear_locks_chat();
     let open_settings = move |_| {
         if settings_enabled {
             on_open_settings.call(());
@@ -615,7 +626,7 @@ pub fn ChatPage(
                 }
                 if phase == ChatPhase::Failed {
                     div { class: "chat-failure", role: "alert", "{failure_text}" }
-                    if !busy {
+                    if !busy && !snap.clear_locks_chat() {
                         button {
                             class: "chat-retry primary-button",
                             disabled: sending(),
@@ -623,12 +634,20 @@ pub fn ChatPage(
                                 if sending() {
                                     return;
                                 }
+                                let (generation, locked) = {
+                                    let snap = snapshot.peek();
+                                    (snap.clear_generation, snap.clear_locks_chat())
+                                };
+                                if locked {
+                                    return;
+                                }
                                 sending.set(true);
                                 notice.set(None);
-                                let rx = super::request_retry();
+                                let rx = super::request_retry(generation);
                                 spawn(async move {
                                     match rx.await {
                                         Ok(RetryOutcome::Accepted { .. }) => {}
+                                        Ok(RetryOutcome::Rejected(RetryRejection::Stale)) => {}
                                         Ok(RetryOutcome::Rejected(reason)) => {
                                             notice.set(Some(retry_rejection_notice(reason)));
                                         }
@@ -657,14 +676,23 @@ pub fn ChatPage(
                             placeholder: "输入消息…",
                             aria_label: "输入消息",
                             value: "{draft_value}",
-                            disabled: busy,
-                            oninput: move |event| draft.set(event.value()),
+                            disabled: busy || snap.clear_locks_chat(),
+                            oninput: move |event| {
+                                if snapshot.peek().clear_locks_chat() {
+                                    return;
+                                }
+                                draft.set(event.value());
+                            },
                         }
                         button {
                             class: "chat-send primary-button",
                             disabled: send_disabled,
                             onclick: move |_| {
-                                if sending() || snapshot().is_pending() {
+                                let (generation, blocked) = {
+                                    let snap = snapshot.peek();
+                                    (snap.clear_generation, snap.is_pending() || snap.clear_locks_chat())
+                                };
+                                if sending() || blocked {
                                     return;
                                 }
                                 let text = draft();
@@ -673,12 +701,13 @@ pub fn ChatPage(
                                 }
                                 sending.set(true);
                                 notice.set(None);
-                                let rx = super::request_send(text);
+                                let rx = super::request_send(text, generation);
                                 spawn(async move {
                                     match rx.await {
                                         Ok(SendOutcome::Accepted { .. }) => {
                                             draft.set(String::new());
                                         }
+                                        Ok(SendOutcome::Rejected(SendRejection::Stale)) => {}
                                         Ok(SendOutcome::Rejected(reason)) => {
                                             notice.set(Some(send_rejection_notice(reason)));
                                         }
@@ -825,7 +854,7 @@ pub fn RecentRequestsPage(
 ) -> Element {
     let mut layer_open = layer_open;
     let mut list_state = use_signal(|| RequestListState::Loading);
-    let mut list_applied = use_signal(|| Option::<(u64, u64)>::None);
+    let mut list_applied = use_signal(|| Option::<(u64, u64, u64)>::None);
     let mut selected = use_signal(|| Option::<Selection>::None);
     let mut detail = use_signal(|| Option::<RequestRecord>::None);
     let mut detail_unavailable = use_signal(|| Option::<u64>::None);
@@ -844,8 +873,13 @@ pub fn RecentRequestsPage(
     let timeline = use_memo(move || snapshot().timeline_id);
     let query_key = use_memo(move || {
         let snap = snapshot();
-        (snap.timeline_id, snap.request_revision)
+        (
+            snap.timeline_id,
+            snap.request_revision,
+            snap.clear_generation,
+        )
     });
+    let clear_locked = use_memo(move || snapshot().clear_locks_chat());
     let selected_id = use_memo(move || selected().map(|selection| selection.request_id));
 
     // 时间线变化：清空旧时间线的选择、详情与展开项，回到加载态后重新查询。
@@ -862,7 +896,10 @@ pub fn RecentRequestsPage(
 
     // 列表查询：挂载、时间线变化与修订号变化时按需读取；丢弃旧时间线/旧修订响应。
     use_effect(move || {
-        let (timeline_id, revision) = query_key();
+        let (timeline_id, revision, generation) = query_key();
+        if clear_locked() {
+            return;
+        }
         if list_timeline.get() != Some(timeline_id) {
             list_timeline.set(Some(timeline_id));
             list_epoch.set(list_epoch.get().wrapping_add(1));
@@ -877,22 +914,38 @@ pub fn RecentRequestsPage(
             if epoch_guard.get() != epoch {
                 return;
             }
-            let (current_timeline, current_revision) = {
+            let (current_timeline, current_revision, current_generation, clear_locked) = {
                 let snap = snapshot.peek();
-                (snap.timeline_id, snap.request_revision)
+                (
+                    snap.timeline_id,
+                    snap.request_revision,
+                    snap.clear_generation,
+                    snap.clear_locks_chat(),
+                )
             };
-            if current_timeline != timeline_id || current_revision != revision {
+            if clear_locked
+                || current_timeline != timeline_id
+                || current_revision != revision
+                || current_generation != generation
+            {
                 return;
             }
             let applied = *list_applied.peek();
-            if let Some((applied_timeline, applied_revision)) = applied {
-                if applied_timeline == timeline_id && applied_revision > revision {
+            if let Some((applied_timeline, applied_revision, applied_generation)) = applied {
+                if applied_timeline == timeline_id
+                    && applied_generation == generation
+                    && applied_revision > revision
+                {
                     return;
                 }
             }
             match response {
-                Ok(list) => {
-                    list_applied.set(Some((timeline_id, revision)));
+                Ok(view) => {
+                    if view.clear_generation != generation {
+                        return;
+                    }
+                    let list = view.list;
+                    list_applied.set(Some((timeline_id, revision, generation)));
                     let current_selection = *selected.peek();
                     let next_selection = recent::reconcile_selection(&list, current_selection);
                     let empty = list.entries.is_empty();
@@ -925,7 +978,10 @@ pub fn RecentRequestsPage(
         let Some(request_id) = selected_id() else {
             return;
         };
-        let (timeline_id, revision) = query_key();
+        let (timeline_id, revision, generation) = query_key();
+        if clear_locked() {
+            return;
+        }
         let mut detail = detail;
         let mut detail_unavailable = detail_unavailable;
         spawn(async move {
@@ -934,32 +990,52 @@ pub fn RecentRequestsPage(
             if current_selection.map(|selection| selection.request_id) != Some(request_id) {
                 return;
             }
-            let (current_timeline, current_revision) = {
+            let (current_timeline, current_revision, current_generation, clear_locked) = {
                 let snap = snapshot.peek();
-                (snap.timeline_id, snap.request_revision)
+                (
+                    snap.timeline_id,
+                    snap.request_revision,
+                    snap.clear_generation,
+                    snap.clear_locks_chat(),
+                )
             };
-            if current_timeline != timeline_id || current_revision != revision {
+            if clear_locked
+                || current_timeline != timeline_id
+                || current_revision != revision
+                || current_generation != generation
+            {
                 return;
             }
             match response {
-                Ok(Some(record)) => {
-                    if record.id.get() != request_id {
+                Ok(view) => {
+                    if view.clear_generation != generation || view.id != request_id {
                         return;
                     }
-                    let existing_version = {
-                        let guard = detail.peek();
-                        guard
-                            .as_ref()
-                            .filter(|existing| existing.id.get() == request_id)
-                            .map(|existing| existing.version)
-                    };
-                    if existing_version.is_some_and(|version| version > record.version) {
-                        return;
+                    match view.record {
+                        Some(record) => {
+                            if record.id.get() != request_id {
+                                return;
+                            }
+                            let existing_version = {
+                                let guard = detail.peek();
+                                guard
+                                    .as_ref()
+                                    .filter(|existing| existing.id.get() == request_id)
+                                    .map(|existing| existing.version)
+                            };
+                            if existing_version.is_some_and(|version| version > record.version) {
+                                return;
+                            }
+                            detail.set(Some(record));
+                            detail_unavailable.set(None);
+                        }
+                        None => {
+                            detail.set(None);
+                            detail_unavailable.set(Some(request_id));
+                        }
                     }
-                    detail.set(Some(record));
-                    detail_unavailable.set(None);
                 }
-                Ok(None) | Err(_) => {
+                Err(_) => {
                     detail.set(None);
                     detail_unavailable.set(Some(request_id));
                 }
@@ -969,10 +1045,11 @@ pub fn RecentRequestsPage(
 
     // 列表离开可用状态（加载、空或不可用）时，选择层不再渲染，同步关闭层状态。
     use_effect(move || {
-        let ready = matches!(
-            &list_state(),
-            RequestListState::Ready(list) if !list.entries.is_empty()
-        );
+        let ready = !clear_locked()
+            && matches!(
+                &list_state(),
+                RequestListState::Ready(list) if !list.entries.is_empty()
+            );
         if !ready && layer_open() {
             layer_open.set(false);
         }
@@ -1014,16 +1091,20 @@ pub fn RecentRequestsPage(
     let expanded_value = expanded();
     let layer_is_open = layer_open();
     let retention = recent::retention_text();
-    let (groups, list_loading, list_unavailable, list_empty, has_evicted) = match &list_snapshot {
-        RequestListState::Loading => (Vec::new(), true, false, false, false),
-        RequestListState::Unavailable => (Vec::new(), false, true, false, false),
-        RequestListState::Ready(list) => (
-            recent::group_turns(list),
-            false,
-            false,
-            list.entries.is_empty(),
-            list.has_evicted,
-        ),
+    let (groups, list_loading, list_unavailable, list_empty, has_evicted) = if clear_locked() {
+        (Vec::new(), false, true, false, false)
+    } else {
+        match &list_snapshot {
+            RequestListState::Loading => (Vec::new(), true, false, false, false),
+            RequestListState::Unavailable => (Vec::new(), false, true, false, false),
+            RequestListState::Ready(list) => (
+                recent::group_turns(list),
+                false,
+                false,
+                list.entries.is_empty(),
+                list.has_evicted,
+            ),
+        }
     };
     let selected_turn_label = recent::selected_turn_label(&groups, selected_value);
     let selected_turn_present = selected_value.is_some_and(|selection| {
