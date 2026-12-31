@@ -1,9 +1,9 @@
 ---
 issue: 27
-status: changed
+status: approved
 design_pr: "#43"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-31T10:44:06+08:00"
 ---
 
 # 清除本机历史，保留设置
@@ -83,3 +83,5 @@ approved_at: ""
 2026-12-31 · [用户确认](https://github.com/Jerry2262/mina/issues/27#issuecomment-8241977126)：不可恢复地清除本机聊天、草稿、失败轮次、最近请求和全部历史衍生数据，保留主动填写的角色设定、模型配置、密钥及未来手填的个人档案。外部服务已收到的数据无法撤回。多角色上线后默认只清当前角色，全部角色须另行明确选择和确认。用户授权主负责人决定常规交互细节。独立复核无阻断，[主负责人批准 #27 及 #13、#26 对应增补](https://github.com/Jerry2262/mina/pull/41#issuecomment-8241978099)，#41 合并后生效。
 
 2026-12-31 · [#29](issue-29-roles.md) §6 拟扩展 §2–6：默认当前角色，全部另选并确认；标记冻结范围，逐角色撤销与失效，保留范围外在途及历史。设计 PR #43 评审中，合并前沿用 #41（`maintainer`、`user` 于 `2026-12-31T10:35:39+08:00` 批准）。
+
+2026-12-31 · 批准记录：用户已确认默认角色承接旧单线、等待中切换与原角色归属、单次发送及分级清除方向（清除默认当前角色，全部另选并确认），日常交互与工程细节授权主负责人决策；独立 Agent memory-review 复核无阻断（非 GitHub 审批）；[主负责人批准 983dbfd 设计](https://github.com/Jerry2262/mina/pull/43#issuecomment-8242142928)。设计 PR #43 记录批准结论，front matter 恢复为 `approved`、`design_pr: "#43"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T10:44:06+08:00"`；待 #27 实现完成集成后合并生效。

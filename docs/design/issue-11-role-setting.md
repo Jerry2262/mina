@@ -1,9 +1,9 @@
 ---
 issue: 11
-status: changed
+status: approved
 design_pr: "#43"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-31T10:44:06+08:00"
 ---
 
 # #11 助手角色设定设计
@@ -321,3 +321,4 @@ flowchart TD
 | 2026-12-29 | #16 | 按 task-166 独立复核意见明确控制器 Busy 与桥错误码、空角色摘要/非法存储值按未设置保留其他配置、角色字段内校验顺序与错误优先级；按 #8/#10 合并后同步共享文档（product 角色章节/固定预置提示词区分、architecture 角色不变量/请求边界）；组合稿 Helper 同步为“模型默认档位为高。” | 独立复核意见已处理；共享文档按 #8→#10→#11 完成；最终复核与用户确认见下 |
 | 2026-12-29 | #16 | 用户确认角色设定、完整设置页布局、文案及保存反馈；主负责人批准设计；front matter 更新为 `approved`、`approved_by: [maintainer, user]` 与 `approved_at` | 用户（`user`）确认；主负责人（`maintainer`）批准；批准记录时间 2026-12-29T21:35:37+08:00；本 PR 合并后生效 |
 | 2026-12-31 | #43 | [#29](issue-29-roles.md) §3–6 拟更新 §2–6 的单角色范围、设置页与 v2 存储：设定归各角色，发送和重试只用所属角色的设定，正文校验与 system 规则不变。 | 评审中，合并前沿用 #16。 |
+| 2026-12-31 | #43 | 批准记录：用户已确认默认角色承接旧单线、等待中切换与原角色归属、单次发送及分级清除方向，日常交互与工程细节授权主负责人决策；独立 Agent memory-review 复核无阻断（非 GitHub 审批）；[主负责人批准 983dbfd 设计](https://github.com/Jerry2262/mina/pull/43#issuecomment-8242142928)。 | 设计 PR #43 记录批准结论，front matter 恢复为 `approved`、`design_pr: "#43"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T10:44:06+08:00"`；待 #27 实现完成集成后合并生效。 |

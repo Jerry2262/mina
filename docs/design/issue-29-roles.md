@@ -1,16 +1,16 @@
 ---
 issue: 29
-status: in-review
+status: approved
 design_pr: "#43"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-31T10:44:06+08:00"
 ---
 
 # 选一个角色，接着聊
 
 ## 1. 需求
 
-[#29 独立角色与连续对话](https://github.com/Jerry2262/mina/issues/29) · [#27 清除范围](https://github.com/Jerry2262/mina/issues/27)。用户已确认默认角色承接旧数据、等待中可切换查看、全局一次发送、回复归原角色和分级清除。以下交互与存储方案待批准。
+[#29 独立角色与连续对话](https://github.com/Jerry2262/mina/issues/29) · [#27 清除范围](https://github.com/Jerry2262/mina/issues/27)。用户已确认默认角色承接旧数据、等待中可切换查看、全局一次发送、回复归原角色和分级清除。以下交互与存储方案已由主负责人批准（设计 PR #43），待 #27 实现完成集成后合并生效。
 
 ## 2. 目标与取舍
 
@@ -90,3 +90,5 @@ approved_at: ""
 2026-12-31 · 初稿。§3–6 扩展 #13 顶栏与设置、#8/#10/#11 设置契约、#26 时间线和 #27 清除范围。原设计未涉及的条款保持不变；批准合并前沿用主线。
 
 2026-12-31 · 设计 PR #43 评审中。按复核补充默认角色未配置时直接创建、首次写入中断及提交结果待核实的处理。
+
+2026-12-31 · 批准记录：[主负责人批准 983dbfd 设计](https://github.com/Jerry2262/mina/pull/43#issuecomment-8242142928)。用户已确认旧单线由默认角色整体承接、等待中切换查看且回复归原角色、请求结束前不并发发送，以及清除默认当前角色、全部另选并确认的方向（[需求确认](https://github.com/Jerry2262/mina/issues/29#issuecomment-8241977691)）；日常交互与工程细节授权主负责人决策；本次记录未包含用户亲审视觉稿的结论。独立 Agent memory-review 复核无阻断（非 GitHub 审批）。设计 PR #43 记录批准结论，front matter 更新为 `approved`、`design_pr: "#43"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T10:44:06+08:00"`；待 #27 实现完成集成后合并生效。

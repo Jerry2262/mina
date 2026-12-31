@@ -1,9 +1,9 @@
 ---
 issue: 8
-status: changed
+status: approved
 design_pr: "#43"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-31T10:44:06+08:00"
 ---
 
 # #8 流式输出设计：临时投影、完整落盘与可关闭流式
@@ -366,3 +366,4 @@ SSE、`stream:true` 的 200 JSON 与 `stream:false` 的 JSON 共用同一完成�
 | 2026-12-29 | #18 | 按 chat-review 非阻断建议：残文气泡描边改用 #13 `outline-strong` 虚线，未保存徽标使用 #13 `warning-container`/`warning` 文字；不新增色值/token；同步高保真与资产说明 | chat-review 增量确认通过；后续批准与最终确认见批准行 |
 | 2026-12-29 | #18 | 用户确认最终视觉、交互与设置开关；主负责人（maintainer）批准设计；front matter 更新为 approved | 用户（user）与主负责人（maintainer）于 2026-12-29T20:42:47+08:00 完成最终确认/批准；本 PR 合并后生效 |
 | 2026-12-31 | #43 | [#29](issue-29-roles.md) §3–6 拟更新 §3、§4.4、§5 的页面与设置契约：流式为应用级开关，随设置迁移到 v2；等待与残文归原角色。 | 评审中，合并前沿用 #18。 |
+| 2026-12-31 | #43 | 批准记录：用户已确认默认角色承接旧单线、等待中切换与原角色归属、单次发送及分级清除方向，日常交互与工程细节授权主负责人决策；独立 Agent memory-review 复核无阻断（非 GitHub 审批）；[主负责人批准 983dbfd 设计](https://github.com/Jerry2262/mina/pull/43#issuecomment-8242142928)。 | 设计 PR #43 记录批准结论，front matter 恢复为 `approved`、`design_pr: "#43"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T10:44:06+08:00"`；待 #27 实现完成集成后合并生效。 |

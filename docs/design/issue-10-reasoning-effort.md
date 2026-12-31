@@ -1,9 +1,9 @@
 ---
 issue: 10
-status: changed
+status: approved
 design_pr: "#43"
-approved_by: []
-approved_at: ""
+approved_by: [maintainer, user]
+approved_at: "2026-12-31T10:44:06+08:00"
 ---
 
 # #10 思考强度设计：只对官方 deepseek-flash 的 reasoning_effort
@@ -336,3 +336,5 @@ stateDiagram-v2
 注：以上历史行中的待复核/未批准为各阶段当时状态；#17 已获用户确认与主负责人批准。
 
 2026-12-31 · [#29](issue-29-roles.md) §3–6 拟更新 §3–6 的设置布局、v2 存储及作用域：模型和思考按角色保存，服务按引用解析，目标判定不变。设计 PR #43 评审中，合并前沿用 #17。
+
+2026-12-31 · 批准记录：用户已确认默认角色承接旧单线、等待中切换与原角色归属、单次发送及分级清除方向，日常交互与工程细节授权主负责人决策；独立 Agent memory-review 复核无阻断（非 GitHub 审批）；[主负责人批准 983dbfd 设计](https://github.com/Jerry2262/mina/pull/43#issuecomment-8242142928)。设计 PR #43 记录批准结论，front matter 恢复为 `approved`、`design_pr: "#43"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-31T10:44:06+08:00"`；待 #27 实现完成集成后合并生效。
