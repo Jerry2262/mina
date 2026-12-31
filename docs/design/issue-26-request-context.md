@@ -1,9 +1,9 @@
 ---
 issue: 26
-status: approved
-design_pr: "#41"
-approved_by: [maintainer, user]
-approved_at: "2026-12-31T10:35:39+08:00"
+status: changed
+design_pr: "#43"
+approved_by: []
+approved_at: ""
 ---
 
 # 最近请求：这一轮发给了模型什么？
@@ -190,3 +190,5 @@ flowchart TD
 2026-12-30 · 批准记录：用户已确认最终视觉与交互，主负责人（`maintainer`）批准；独立复核无阻断项；设计 PR #34 记录批准结论，front matter 更新为 `approved`、`design_pr: "#34"`、`approved_by: [maintainer, user]`、`approved_at: "2026-12-30T18:53:05+08:00"`；本 PR 合并后生效。
 
 2026-12-31 · [#27 清除本机历史](issue-27-clear-history.md) §3–5 增补 §3：「更多」末尾分隔新增「清除本机历史…」。等待或流式期间仍可查看最近请求；清除中、未完成或待核实时暂停回看，菜单仅「更新与诊断」可用。清除成功后回看为空，沿用 §5.3 的失效边界。用户确认清除与保留范围、多角色分级方向，授权主负责人决定常规交互细节。主负责人在 [#41 批准本增补](https://github.com/Jerry2262/mina/pull/41#issuecomment-8241978099)，合并前沿用 #34。
+
+2026-12-31 · [#29](issue-29-roles.md) §5–6 拟扩展 §3、§5–6：按所选角色查询，归属未明不显示详情，范围外在途证据继续归原角色，各自保留最近 10 次。设计 PR #43 评审中，合并前沿用 #41（`maintainer`、`user` 于 `2026-12-31T10:35:39+08:00` 批准）。

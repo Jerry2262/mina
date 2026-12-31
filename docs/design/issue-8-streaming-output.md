@@ -1,9 +1,9 @@
 ---
 issue: 8
-status: approved
-design_pr: "#18"
-approved_by: [maintainer, user]
-approved_at: "2026-12-29T20:42:47+08:00"
+status: changed
+design_pr: "#43"
+approved_by: []
+approved_at: ""
 ---
 
 # #8 流式输出设计：临时投影、完整落盘与可关闭流式
@@ -365,3 +365,4 @@ SSE、`stream:true` 的 200 JSON 与 `stream:false` 的 JSON 共用同一完成�
 | 2026-12-29 | #18 | 按 lead 合并前意见修订：区分正常完成/截断/过滤/异常终止与 `[DONE]` 错误优先级，SSE 与 200 JSON 同分类；基于官方 Flash 流式帧与默认思考上限量化单帧/事件数/累计流量/内容边界；新增“正在回复”“中断有残文/未保存”高保真与统一设置文案“开启后逐步显示回复，关闭后一次显示完整回复。”；同步验收与共享文档 | chat-review 按最新 head 复核通过（无阻断项）；后续批准与最终确认见批准行 |
 | 2026-12-29 | #18 | 按 chat-review 非阻断建议：残文气泡描边改用 #13 `outline-strong` 虚线，未保存徽标使用 #13 `warning-container`/`warning` 文字；不新增色值/token；同步高保真与资产说明 | chat-review 增量确认通过；后续批准与最终确认见批准行 |
 | 2026-12-29 | #18 | 用户确认最终视觉、交互与设置开关；主负责人（maintainer）批准设计；front matter 更新为 approved | 用户（user）与主负责人（maintainer）于 2026-12-29T20:42:47+08:00 完成最终确认/批准；本 PR 合并后生效 |
+| 2026-12-31 | #43 | [#29](issue-29-roles.md) §3–6 拟更新 §3、§4.4、§5 的页面与设置契约：流式为应用级开关，随设置迁移到 v2；等待与残文归原角色。 | 评审中，合并前沿用 #18。 |
