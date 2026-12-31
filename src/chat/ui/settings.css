@@ -1,0 +1,206 @@
+/* 多角色设置页（#29）：复用 chat/style.css 的 .settings-* 基类与暖纸语义 token。 */
+
+.role-settings-avatar-options {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.role-settings-avatar-option {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: var(--tap);
+  padding: 8px 4px;
+  box-sizing: border-box;
+  border: 1px solid var(--outline-strong);
+  border-radius: var(--radius-m);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.role-settings-avatar-option:focus-within {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.role-settings-avatar-option-selected {
+  border-color: var(--primary);
+  background-color: var(--primary-container);
+}
+
+.role-settings-avatar-option-disabled {
+  border-color: var(--outline);
+  background-color: var(--disabled-bg);
+  color: var(--disabled-fg);
+  cursor: default;
+}
+
+.role-settings-avatar-icon {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+}
+
+.role-settings-avatar-check {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 16px;
+  height: 16px;
+  color: var(--primary);
+}
+
+.role-settings-avatar-option-disabled .role-settings-avatar-check {
+  color: var(--disabled-fg);
+}
+
+.role-settings-select-wrap {
+  position: relative;
+  width: 100%;
+}
+
+.role-settings-select {
+  width: 100%;
+  padding-right: 40px;
+  text-overflow: ellipsis;
+}
+
+.role-settings-select-arrow {
+  position: absolute;
+  top: 50%;
+  right: 12px;
+  width: 24px;
+  height: 24px;
+  transform: translateY(-50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.role-settings-sub-label {
+  margin-top: 8px;
+}
+
+.role-settings-warning {
+  width: 100%;
+  padding: 10px 12px;
+  box-sizing: border-box;
+  border-radius: var(--radius-m);
+  background-color: var(--warning-container);
+  color: var(--warning);
+  font-size: 0.8125rem;
+  line-height: 1.538;
+  overflow-wrap: anywhere;
+}
+
+.role-settings-reuse {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: var(--tap);
+  padding: 8px 0;
+  box-sizing: border-box;
+  color: var(--ink);
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.role-settings-reuse input {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  margin: 3px 0 0;
+  padding: 0;
+  accent-color: var(--primary);
+}
+
+.role-settings-root .settings-input[aria-invalid="true"],
+.role-settings-root .settings-textarea[aria-invalid="true"] {
+  border-color: var(--error);
+}
+
+.role-settings-error {
+  margin-top: 0;
+}
+
+.role-settings-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--gutter);
+  box-sizing: border-box;
+  background-color: transparent;
+}
+
+.role-settings-dialog {
+  width: 100%;
+  max-width: 360px;
+  max-height: calc(100vh - 2 * var(--gutter));
+  max-height: calc(100dvh - 2 * var(--gutter));
+  overflow: hidden auto;
+  box-sizing: border-box;
+  padding: 24px 20px;
+  border-radius: 20px;
+  background-color: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 4px 16px rgba(62, 53, 45, 0.14);
+  -webkit-overflow-scrolling: touch;
+}
+
+.role-settings-dialog-title {
+  margin: 0 0 12px;
+  font-size: 1.125rem;
+  line-height: 1.4;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.role-settings-dialog-body {
+  margin: 0 0 20px;
+  color: var(--ink);
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.role-settings-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+.role-settings-dialog-actions button {
+  flex: 1 1 120px;
+}
+
+.role-settings-discard {
+  background-color: var(--error);
+  color: var(--on-primary);
+}
+
+.role-settings-discard:active {
+  background-color: var(--error);
+}
+
+@media (max-width: 359px) {
+  .role-settings-avatar-options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .role-settings-dialog-actions {
+    flex-direction: column;
+  }
+}

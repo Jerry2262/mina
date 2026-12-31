@@ -299,4 +299,93 @@ class ChatRulesTest {
             assertFalse(value, ChatRules.isValidReasoningEffort(value))
         }
     }
+
+    @Test
+    fun roleNameTrimsUnicodeWhitespaceAndCountsScalars() {
+        fun valid(raw: String): String {
+            val result = ChatRules.normalizeRoleName(raw)
+            assertTrue("expected valid: <$raw>", result is ChatRules.RoleNameResult.Valid)
+            return (result as ChatRules.RoleNameResult.Valid).value
+        }
+
+        fun invalid(raw: String) {
+            assertTrue("expected invalid: <$raw>", ChatRules.normalizeRoleName(raw) is ChatRules.RoleNameResult.Invalid)
+        }
+
+        assertEquals("阿禾", valid(" \u3000阿禾\u00A0 "))
+        assertEquals("a b", valid("a b"))
+        assertEquals("😀".repeat(20), valid("😀".repeat(20)))
+        assertEquals("미나", valid("미나"))
+        invalid("")
+        invalid(" \u3000 ")
+        invalid("a".repeat(21))
+        invalid("😀".repeat(21))
+        invalid("a\nb")
+        invalid("a\rb")
+        invalid("a\tb")
+        invalid("a\u0000b")
+        invalid("a\u0085b")
+        invalid("a\u2028b")
+        invalid("a\u2029b")
+        invalid("a\u202Ab")
+        invalid("a\u202Bb")
+        invalid("a\u202Cb")
+        invalid("a\u202Db")
+        invalid("a\u202Eb")
+        invalid("a\u2066b")
+        invalid("a\u2067b")
+        invalid("a\u2068b")
+        invalid("a\u2069b")
+        invalid("a\u200Eb")
+        invalid("a\u200Fb")
+        invalid("a\u061Cb")
+    }
+
+    @Test
+    fun avatarsAreStrictlySunMoonLeafStar() {
+        for (avatar in listOf("sun", "moon", "leaf", "star")) {
+            assertEquals(avatar, ChatRules.normalizeAvatar(avatar))
+        }
+        for (bad in listOf("", "Sun", "MOON", "dog", " sun", "sun ")) {
+            assertNull(bad, ChatRules.normalizeAvatar(bad))
+        }
+    }
+
+    @Test
+    fun endpointSourceMatchesBaseSourceForFullEndpoint() {
+        assertEquals("https://api.example.com", ChatRules.endpointSource("https://api.example.com/v1/chat/completions"))
+        assertEquals(
+            "https://api.example.com",
+            ChatRules.endpointSource("https://API.Example.COM:443/v1/chat/completions"),
+        )
+        assertEquals(
+            "https://api.example.com:8443",
+            ChatRules.endpointSource("https://api.example.com:8443/v1/chat/completions"),
+        )
+        assertNull(ChatRules.endpointSource("http://api.example.com/v1/chat/completions"))
+        assertNull(ChatRules.endpointSource("https://api.example.com/v1/chat/completions?x=1"))
+        assertNull(ChatRules.endpointSource("https://user@api.example.com/v1/chat/completions"))
+        assertNull(ChatRules.endpointSource("not a url"))
+
+        assertTrue(
+            ChatRules.matchesEndpointSource(
+                "https://API.Example.COM:443/v1/chat/completions",
+                "https://api.example.com",
+            ),
+        )
+        assertFalse(
+            ChatRules.matchesEndpointSource(
+                "https://api.example.com:8443/v1/chat/completions",
+                "https://api.example.com",
+            ),
+        )
+        assertFalse(
+            ChatRules.matchesEndpointSource(
+                "https://other.example.com/v1/chat/completions",
+                "https://api.example.com",
+            ),
+        )
+        assertTrue(ChatRules.matchesEndpoint("https://api.example.com/v1/chat/completions", "https://api.example.com/v1"))
+        assertFalse(ChatRules.matchesEndpoint("https://api.example.com/v2/chat/completions", "https://api.example.com/v1"))
+    }
 }

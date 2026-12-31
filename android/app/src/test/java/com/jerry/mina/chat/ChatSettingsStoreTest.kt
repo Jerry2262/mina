@@ -15,6 +15,7 @@ import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -26,1919 +27,1971 @@ class ChatSettingsStoreTest {
 
     private val cipher = FakeSettingsCipher()
     private val settingsFile get() = File(temp.root, ChatSettingsStore.SETTINGS_FILE)
+    private val tempFile get() = File(temp.root, ChatSettingsStore.SETTINGS_FILE + ".tmp")
 
-    private fun store(writer: (File, ByteArray) -> Unit = ::writeSettingsAtomically) =
-        ChatSettingsStore(temp.root, cipher, writer)
+    private fun store(
+        writer: (File, ByteArray) -> Unit = ::writeSettingsTemp,
+        dirSync: (File) -> Unit = ::syncSettingsDirectory,
+        fileSync: (File) -> Unit = ::syncSettingsFile,
+        replacer: (File, File) -> Unit = ::replaceSettingsFile,
+    ): ChatSettingsStore = ChatSettingsStore(
+        dir = temp.root,
+        cipher = cipher,
+        writer = writer,
+        dirSync = dirSync,
+        fileSync = fileSync,
+        replacer = replacer,
+    )
 
-    private fun request(baseUrl: String, model: String, apiKey: String? = null): String {
-        val json = JSONObject().put("baseUrl", baseUrl).put("model", model)
-        if (apiKey != null) json.put("apiKey", apiKey)
-        return json.toString()
+    private val omitted = Any()
+    private val missing = Any()
+
+    private fun roleDraft(
+        id: Any? = null,
+        name: Any? = "阿禾",
+        avatar: Any? = "moon",
+        rolePrompt: Any? = "",
+        model: Any? = "deepseek-flash",
+        reasoningEffort: Any? = JSONObject.NULL,
+        service: Any? = serviceNone(),
+    ): JSONObject {
+        val obj = JSONObject()
+        if (id !== missing) obj.put("id", if (id == null) JSONObject.NULL else id)
+        if (name !== missing) obj.put("name", name)
+        if (avatar !== missing) obj.put("avatar", avatar)
+        if (rolePrompt !== missing) obj.put("rolePrompt", rolePrompt)
+        if (model !== missing) obj.put("model", model)
+        if (reasoningEffort !== missing) obj.put("reasoningEffort", reasoningEffort)
+        if (service !== missing) obj.put("service", service)
+        return obj
     }
 
-    private fun effortRequest(
-        baseUrl: String,
-        model: String,
-        reasoningEffort: Any?,
-        apiKey: String? = null,
+    private fun serviceNone(): JSONObject = JSONObject().put("mode", "none")
+
+    private fun serviceExisting(serviceId: Any?): JSONObject =
+        JSONObject().put("mode", "existing").put("serviceId", serviceId)
+
+    private fun serviceNew(
+        baseUrl: Any? = "https://api.example.com/v1",
+        apiKey: Any? = JSONObject.NULL,
+        reuseFromServiceId: Any? = JSONObject.NULL,
+    ): JSONObject {
+        val obj = JSONObject().put("mode", "new")
+        if (baseUrl !== missing) obj.put("baseUrl", baseUrl)
+        if (apiKey !== missing) obj.put("apiKey", apiKey)
+        if (reuseFromServiceId !== missing) obj.put("reuseFromServiceId", reuseFromServiceId)
+        return obj
+    }
+
+    private fun updateKey(serviceId: Any? = 1L, apiKey: Any? = "sk-updated"): JSONObject {
+        val obj = JSONObject()
+        if (serviceId !== missing) obj.put("serviceId", serviceId)
+        if (apiKey !== missing) obj.put("apiKey", apiKey)
+        return obj
+    }
+
+    private fun saveRequest(
+        version: Long,
+        role: JSONObject,
+        updateServiceKey: Any? = omitted,
+        streamEnabled: Any? = omitted,
     ): String {
-        val json = JSONObject()
-            .put("baseUrl", baseUrl)
-            .put("model", model)
-            .put("reasoningEffort", if (reasoningEffort == null) JSONObject.NULL else reasoningEffort)
-        if (apiKey != null) json.put("apiKey", apiKey)
+        val json = JSONObject().put("settingsVersion", version).put("role", role)
+        if (updateServiceKey !== omitted) json.put("updateServiceKey", updateServiceKey)
+        if (streamEnabled !== omitted) json.put("streamEnabled", streamEnabled)
         return json.toString()
     }
 
-    private fun streamRequest(
-        baseUrl: String,
-        model: String,
-        streamEnabled: Any?,
-        apiKey: String? = null,
-    ): String {
+    private fun storedRole(
+        id: Long,
+        name: String = "mina",
+        avatar: String = "sun",
+        prompt: String = "",
+        serviceId: Long? = null,
+        model: String = "deepseek-flash",
+        effort: String? = null,
+    ): JSONObject = JSONObject()
+        .put("id", id)
+        .put("name", name)
+        .put("avatar", avatar)
+        .put("role_prompt", prompt)
+        .put("service_id", serviceId ?: JSONObject.NULL)
+        .put("model", model)
+        .put("reasoning_effort", effort ?: JSONObject.NULL)
+
+    private fun storedService(
+        id: Long,
+        baseUrl: String = "https://api.deepseek.com",
+        apiKey: String = "sk-default-key",
+        credentialVersion: Long = 1,
+        source: String = ChatRules.parseBaseUrl(baseUrl)?.source ?: baseUrl,
+    ): JSONObject = JSONObject()
+        .put("id", id)
+        .put("base_url", baseUrl)
+        .put("source", source)
+        .put("api_key", apiKey)
+        .put("credential_version", credentialVersion)
+
+    private fun v2Json(
+        version: Long = 1,
+        selected: Long = 0,
+        roles: List<JSONObject> = listOf(storedRole(0)),
+        services: List<JSONObject> = emptyList(),
+        stream: Boolean = true,
+        topVersion: Int = 2,
+    ): JSONObject = JSONObject()
+        .put("version", topVersion)
+        .put("settings_version", version)
+        .put("selected_role_id", selected)
+        .put("roles", JSONArray(roles))
+        .put("services", JSONArray(services))
+        .put("stream_enabled", stream)
+
+    private fun v1Json(
+        baseUrl: String = "https://api.example.com/v1",
+        model: String = "m1",
+        apiKey: String = "sk-v1-key",
+        effort: Any? = omitted,
+        stream: Any? = omitted,
+        prompt: Any? = omitted,
+    ): JSONObject {
         val json = JSONObject()
-            .put("baseUrl", baseUrl)
+            .put("version", 1)
+            .put("base_url", baseUrl)
             .put("model", model)
-            .put("streamEnabled", if (streamEnabled == null) JSONObject.NULL else streamEnabled)
-        if (apiKey != null) json.put("apiKey", apiKey)
-        return json.toString()
+            .put("api_key", apiKey)
+        if (effort !== omitted) json.put("reasoning_effort", effort)
+        if (stream !== omitted) json.put("stream_enabled", stream)
+        if (prompt !== omitted) json.put("role_prompt", prompt)
+        return json
     }
 
-    private fun roleRequest(
-        baseUrl: String,
-        model: String,
-        rolePrompt: Any?,
-        apiKey: String? = null,
-    ): String {
-        val json = JSONObject()
-            .put("baseUrl", baseUrl)
-            .put("model", model)
-            .put("rolePrompt", if (rolePrompt == null) JSONObject.NULL else rolePrompt)
-        if (apiKey != null) json.put("apiKey", apiKey)
-        return json.toString()
-    }
-
-    private fun saveError(store: ChatSettingsStore, json: String): String {
-        val result = JSONObject(store.save(json))
-        assertFalse(result.getBoolean("ok"))
-        return result.getString("error")
+    private fun envelope(json: JSONObject): ByteArray {
+        val sealed = cipher.encrypt(
+            json.toString().toByteArray(Charsets.UTF_8),
+            SETTINGS_AAD,
+            requireExistingKey = false,
+        )
+        return ENVELOPE_MAGIC + byteArrayOf(1) + sealed
     }
 
     private fun writePlaintext(json: JSONObject) {
-        val sealed = cipher.encrypt(
-            json.toString().toByteArray(Charsets.UTF_8),
-            "com.jerry.mina.chat.settings:v1".toByteArray(Charsets.UTF_8),
-            requireExistingKey = true,
+        settingsFile.writeBytes(envelope(json))
+    }
+
+    private fun readPlaintextFile(): JSONObject {
+        val bytes = settingsFile.readBytes()
+        return JSONObject(String(cipher.decrypt(bytes.copyOfRange(5, bytes.size), SETTINGS_AAD), Charsets.UTF_8))
+    }
+
+    private fun summary(store: ChatSettingsStore): JSONObject = JSONObject(store.summary())
+
+    private fun assertOnlyState(json: JSONObject, state: String) {
+        assertEquals(setOf("state"), json.keySet())
+        assertEquals(state, json.getString("state"))
+    }
+
+    private fun saveResult(store: ChatSettingsStore, json: String): JSONObject = JSONObject(store.save(json))
+
+    private fun saveOk(store: ChatSettingsStore, json: String): JSONObject {
+        val result = saveResult(store, json)
+        assertTrue("expected ok: $result", result.getBoolean("ok"))
+        assertEquals(setOf("ok", "summary"), result.keySet())
+        return result.getJSONObject("summary")
+    }
+
+    private fun saveError(store: ChatSettingsStore, json: String): String {
+        val result = saveResult(store, json)
+        assertFalse("expected error: $result", result.getBoolean("ok"))
+        assertEquals(setOf("ok", "error"), result.keySet())
+        return result.getString("error")
+    }
+
+    private fun selectOk(store: ChatSettingsStore, roleId: Long, version: Long): JSONObject {
+        val result = JSONObject(store.selectRole(roleId, version))
+        assertTrue("expected ok: $result", result.getBoolean("ok"))
+        assertEquals(setOf("ok", "summary"), result.keySet())
+        return result.getJSONObject("summary")
+    }
+
+    private fun selectError(store: ChatSettingsStore, roleId: Long, version: Long): String {
+        val result = JSONObject(store.selectRole(roleId, version))
+        assertFalse("expected error: $result", result.getBoolean("ok"))
+        return result.getString("error")
+    }
+
+    private fun assertSummaryShape(summary: JSONObject) {
+        assertEquals(
+            setOf("state", "settingsVersion", "selectedRoleId", "streamEnabled", "selectedRolePrompt", "roles", "services"),
+            summary.keySet(),
         )
-        settingsFile.writeBytes("MCS1".toByteArray(Charsets.US_ASCII) + byteArrayOf(1) + sealed)
-    }
-
-    private val omitted = Any()
-
-    private fun combinedRequest(
-        baseUrl: String,
-        model: String,
-        apiKey: String? = null,
-        reasoningEffort: Any? = omitted,
-        streamEnabled: Any? = omitted,
-        rolePrompt: Any? = omitted,
-    ): String {
-        val json = JSONObject().put("baseUrl", baseUrl).put("model", model)
-        if (reasoningEffort !== omitted) {
-            json.put("reasoningEffort", if (reasoningEffort == null) JSONObject.NULL else reasoningEffort)
-        }
-        if (streamEnabled !== omitted) {
-            json.put("streamEnabled", if (streamEnabled == null) JSONObject.NULL else streamEnabled)
-        }
-        if (rolePrompt !== omitted) {
-            json.put("rolePrompt", if (rolePrompt == null) JSONObject.NULL else rolePrompt)
-        }
-        if (apiKey != null) json.put("apiKey", apiKey)
-        return json.toString()
-    }
-
-    private fun assertSummary(
-        store: ChatSettingsStore,
-        baseUrl: String,
-        model: String,
-        hasKey: Boolean = true,
-        reasoningEffort: String? = null,
-        streamEnabled: Boolean = true,
-        rolePrompt: String = "",
-    ) {
-        val summary = JSONObject(store.summary())
-        val expectedKeys = mutableSetOf("state", "baseUrl", "model", "hasKey", "streamEnabled", "rolePrompt")
-        if (reasoningEffort != null) expectedKeys += "reasoningEffort"
-        assertEquals(expectedKeys, summary.keySet())
         assertEquals("ok", summary.getString("state"))
-        assertEquals(baseUrl, summary.getString("baseUrl"))
-        assertEquals(model, summary.getString("model"))
-        assertEquals(hasKey, summary.getBoolean("hasKey"))
-        assertEquals(streamEnabled, summary.getBoolean("streamEnabled"))
-        assertEquals(rolePrompt, summary.getString("rolePrompt"))
-        if (reasoningEffort != null) {
-            assertEquals(reasoningEffort, summary.getString("reasoningEffort"))
-        } else {
-            assertFalse(summary.has("reasoningEffort"))
+        val roles = summary.getJSONArray("roles")
+        for (index in 0 until roles.length()) {
+            assertEquals(
+                setOf("id", "name", "avatar", "model", "reasoningEffort", "serviceId", "configured"),
+                roles.getJSONObject(index).keySet(),
+            )
         }
+        val services = summary.getJSONArray("services")
+        for (index in 0 until services.length()) {
+            assertEquals(
+                setOf("id", "baseUrl", "source", "hasKey", "credentialVersion", "roleCount"),
+                services.getJSONObject(index).keySet(),
+            )
+        }
+    }
+
+    private fun roleSummary(summary: JSONObject, id: Long): JSONObject {
+        val roles = summary.getJSONArray("roles")
+        for (index in 0 until roles.length()) {
+            val role = roles.getJSONObject(index)
+            if (role.getLong("id") == id) return role
+        }
+        error("role $id not found in $summary")
+    }
+
+    private fun serviceSummary(summary: JSONObject, id: Long): JSONObject {
+        val services = summary.getJSONArray("services")
+        for (index in 0 until services.length()) {
+            val service = services.getJSONObject(index)
+            if (service.getLong("id") == id) return service
+        }
+        error("service $id not found in $summary")
+    }
+
+    private fun seedDefaultConfiguredStore(): ChatSettingsStore {
+        writePlaintext(
+            v2Json(
+                version = 1,
+                selected = 0,
+                roles = listOf(storedRole(0, serviceId = 1)),
+                services = listOf(storedService(1)),
+            ),
+        )
+        return store()
     }
 
     @Test
-    fun missingSummaryOnlyHasStateAndFirstSaveRequiresKey() {
+    fun missingStateOnlySummaryAndSelectRoleSpecial() {
         val store = store()
-        val missing = JSONObject(store.summary())
-        assertEquals("missing", missing.getString("state"))
-        assertEquals(setOf("state"), missing.keySet())
+        assertOnlyState(summary(store), "missing")
+        assertNull(store.serviceSnapshot(1))
+        assertOnlyState(JSONObject(store.recheckSettings()), "missing")
+        assertFalse(settingsFile.exists())
 
-        assertEquals("key_required", saveError(store, request("https://api.example.com/v1", "m1")))
-        assertEquals("missing", JSONObject(store.summary()).getString("state"))
+        val result = JSONObject(store.selectRole(0, 0))
+        assertTrue(result.getBoolean("ok"))
+        assertEquals(setOf("ok", "summary"), result.keySet())
+        assertOnlyState(result.getJSONObject("summary"), "missing")
+        assertEquals("stale", selectError(store, 0, 1))
+        assertEquals("role_not_found", selectError(store, 1, 0))
+        assertEquals("stale", selectError(store, 1, 1))
         assertFalse(settingsFile.exists())
     }
 
     @Test
-    fun firstSaveNormalizesFieldsAndReturnsSummary() {
-        val store = store()
-        val result = JSONObject(
-            store.save(request("  https://API.Example.COM:443/v1/  ", "  m1  ", "  sk-secret-abc  ")),
+    fun missingStateIgnoresTemporaryFile() {
+        tempFile.writeBytes(
+            envelope(
+                v2Json(
+                    version = 9,
+                    selected = 1,
+                    roles = listOf(storedRole(0, serviceId = 1), storedRole(1, "阿禾", "moon", serviceId = 1)),
+                    services = listOf(storedService(1)),
+                ),
+            ),
         )
-        assertTrue(result.getBoolean("ok"))
-        val summary = result.getJSONObject("summary")
-        assertEquals("ok", summary.getString("state"))
-        assertEquals("https://api.example.com/v1", summary.getString("baseUrl"))
-        assertEquals("m1", summary.getString("model"))
-        assertTrue(summary.getBoolean("hasKey"))
-        assertTrue(summary.getBoolean("streamEnabled"))
-        assertEquals("", summary.getString("rolePrompt"))
-
-        assertSummary(store, "https://api.example.com/v1", "m1")
-        val snapshot = store.snapshot()
-        assertNotNull(snapshot)
-        assertEquals("sk-secret-abc", snapshot!!.apiKey)
-        assertEquals("https://api.example.com", snapshot.source)
-        assertEquals(1, cipher.generations)
-        assertEquals(listOf(false), cipher.requireExistingCalls)
-        assertTrue(settingsFile.isFile)
-        assertFalse(File(temp.root, ChatSettingsStore.SETTINGS_FILE + ".tmp").exists())
+        val store = store()
+        assertOnlyState(summary(store), "missing")
+        assertOnlyState(JSONObject(store.recheckSettings()), "missing")
+        val select = JSONObject(store.selectRole(0, 0))
+        assertTrue(select.getBoolean("ok"))
+        assertOnlyState(select.getJSONObject("summary"), "missing")
+        assertNull(store.serviceSnapshot(1))
+        assertFalse(settingsFile.exists())
+        assertTrue(tempFile.isFile)
     }
 
     @Test
-    fun summaryNeverExposesKeyAndCiphertextContainsNoPlaintext() {
+    fun firstCreateFromMissingNormalizesAndSelectsNewRole() {
         val store = store()
-        val key = "sk-UNIQUE-SECRET-987654321"
-        val model = "model-unique-123456"
-        val baseUrl = "https://api.example.com/unique-prefix-789"
-        assertTrue(JSONObject(store.save(request(baseUrl, model, key))).getBoolean("ok"))
+        val key = "  sk-first-secret-123  "
+        val summary = saveOk(
+            store,
+            saveRequest(
+                0,
+                roleDraft(
+                    id = null,
+                    name = "  阿禾  ",
+                    avatar = "moon",
+                    rolePrompt = "  设定  ",
+                    model = "  deepseek-flash  ",
+                    reasoningEffort = JSONObject.NULL,
+                    service = serviceNew("https://API.Example.COM:443/v1/", key),
+                ),
+            ),
+        )
+        assertSummaryShape(summary)
+        assertEquals(1, summary.getLong("settingsVersion"))
+        assertEquals(1, summary.getLong("selectedRoleId"))
+        assertTrue(summary.getBoolean("streamEnabled"))
+        assertEquals("设定", summary.getString("selectedRolePrompt"))
+        assertEquals(2, summary.getJSONArray("roles").length())
+        val defaultRole = roleSummary(summary, 0)
+        assertEquals("mina", defaultRole.getString("name"))
+        assertEquals("sun", defaultRole.getString("avatar"))
+        assertEquals("deepseek-flash", defaultRole.getString("model"))
+        assertTrue(defaultRole.isNull("reasoningEffort"))
+        assertTrue(defaultRole.isNull("serviceId"))
+        assertFalse(defaultRole.getBoolean("configured"))
+        val newRole = roleSummary(summary, 1)
+        assertEquals("阿禾", newRole.getString("name"))
+        assertEquals("moon", newRole.getString("avatar"))
+        assertEquals("deepseek-flash", newRole.getString("model"))
+        assertTrue(newRole.isNull("reasoningEffort"))
+        assertEquals(1L, newRole.getLong("serviceId"))
+        assertTrue(newRole.getBoolean("configured"))
+        val service = serviceSummary(summary, 1)
+        assertEquals("https://api.example.com/v1", service.getString("baseUrl"))
+        assertEquals("https://api.example.com", service.getString("source"))
+        assertTrue(service.getBoolean("hasKey"))
+        assertEquals(1, service.getLong("credentialVersion"))
+        assertEquals(1, service.getInt("roleCount"))
+
+        val snapshot = store.serviceSnapshot(1)
+        assertNotNull(snapshot)
+        assertEquals("sk-first-secret-123", snapshot!!.apiKey)
+        assertEquals("https://api.example.com/v1", snapshot.baseUrl)
+        assertEquals("https://api.example.com", snapshot.source)
+        assertEquals(1, snapshot.credentialVersion)
+        assertNull(store.serviceSnapshot(0))
+        assertNull(store.serviceSnapshot(2))
 
         val summaryText = store.summary()
-        assertFalse(summaryText.contains(key))
-        assertFalse(summaryText.contains("987654321"))
-        assertFalse(summaryText.contains("apiKey"))
-        assertFalse(summaryText.contains("\"key\""))
-        val summary = JSONObject(summaryText)
-        assertEquals(setOf("state", "baseUrl", "model", "hasKey", "streamEnabled", "rolePrompt"), summary.keySet())
-        assertEquals("ok", summary.getString("state"))
-        assertTrue(summary.getBoolean("streamEnabled"))
-        assertEquals("", summary.getString("rolePrompt"))
-
-        val fileText = String(settingsFile.readBytes(), Charsets.ISO_8859_1)
-        assertFalse(fileText.contains(key))
-        assertFalse(fileText.contains(model))
-        assertFalse(fileText.contains("unique-prefix-789"))
-        assertEquals(key, store.snapshot()!!.apiKey)
+        assertFalse(summaryText.contains("sk-first-secret-123"))
+        assertFalse(summaryText.contains("api_key"))
+        assertFalse(summaryText.contains("\"apiKey\""))
+        val ciphertext = String(settingsFile.readBytes(), Charsets.ISO_8859_1)
+        assertFalse(ciphertext.contains("sk-first-secret-123"))
+        assertFalse(ciphertext.contains("deepseek-flash"))
+        assertFalse(ciphertext.contains("api.example.com"))
+        assertTrue(settingsFile.isFile)
+        assertFalse(tempFile.exists())
+        assertEquals(listOf(false), cipher.requireExistingCalls)
     }
 
     @Test
-    fun sameSourceRetainsKeyAndSourceChangeRequiresNewKey() {
+    fun defaultRoleConfiguredFirstStaysSelectedAndCannotReturnToNone() {
         val store = store()
-        val key1 = "sk-key-one-111111"
-        val key2 = "sk-key-two-222222"
-        val key3 = "sk-key-three-333333"
-        assertTrue(JSONObject(store.save(request("https://api.example.com/v1", "m1", key1))).getBoolean("ok"))
-
-        // 同源只改路径和模型，API Key 留空：保留已有密钥。
-        assertTrue(JSONObject(store.save(request("https://api.example.com/v2", "m2"))).getBoolean("ok"))
-        assertSummary(store, "https://api.example.com/v2", "m2")
-        assertEquals(key1, store.snapshot()!!.apiKey)
-        assertEquals(1, cipher.generations)
-
-        // 主机大小写和显式默认端口属于同一源；空白 Key 视为未填写。
-        assertTrue(
-            JSONObject(store.save(request("https://API.Example.COM:443/v3/", "m3", ""))).getBoolean("ok"),
+        val summary = saveOk(
+            store,
+            saveRequest(
+                0,
+                roleDraft(
+                    id = 0,
+                    name = "mina",
+                    avatar = "sun",
+                    rolePrompt = "默认设定",
+                    service = serviceNew("https://api.deepseek.com", "sk-default-key"),
+                ),
+            ),
         )
-        assertSummary(store, "https://api.example.com/v3", "m3")
-        assertEquals(key1, store.snapshot()!!.apiKey)
-        assertEquals(1, cipher.generations)
+        assertEquals(1, summary.getLong("settingsVersion"))
+        assertEquals(0L, summary.getLong("selectedRoleId"))
+        assertEquals("默认设定", summary.getString("selectedRolePrompt"))
+        assertEquals(1L, roleSummary(summary, 0).getLong("serviceId"))
+        assertTrue(roleSummary(summary, 0).getBoolean("configured"))
+        assertEquals(1, serviceSummary(summary, 1).getInt("roleCount"))
 
-        // 仅替换密钥：同源，新密钥覆盖旧密钥。
-        assertTrue(JSONObject(store.save(request("https://api.example.com/v3", "m3", key2))).getBoolean("ok"))
-        assertEquals(key2, store.snapshot()!!.apiKey)
-        assertEquals(1, cipher.generations)
+        val edited = saveOk(
+            store,
+            saveRequest(
+                1,
+                roleDraft(
+                    id = 0,
+                    name = "小满",
+                    avatar = "leaf",
+                    rolePrompt = "改过的设定",
+                    service = serviceExisting(1),
+                ),
+                streamEnabled = false,
+            ),
+        )
+        assertEquals(2, edited.getLong("settingsVersion"))
+        assertEquals(0L, edited.getLong("selectedRoleId"))
+        assertEquals("小满", roleSummary(edited, 0).getString("name"))
+        assertEquals("leaf", roleSummary(edited, 0).getString("avatar"))
+        assertEquals("改过的设定", edited.getString("selectedRolePrompt"))
+        assertFalse(edited.getBoolean("streamEnabled"))
+        assertEquals("sk-default-key", store.serviceSnapshot(1)!!.apiKey)
 
-        // 换源且 Key 留空：拒绝，旧配置不变。
-        assertEquals("key_required", saveError(store, request("https://api.example.com:8443/v3", "m4")))
-        assertSummary(store, "https://api.example.com/v3", "m3")
-        assertEquals(key2, store.snapshot()!!.apiKey)
-
-        // 换源并填写新密钥：新源使用新密钥，旧密钥不再保留。
-        assertTrue(JSONObject(store.save(request("https://api.example.com:8443/v3", "m4", key3))).getBoolean("ok"))
-        assertSummary(store, "https://api.example.com:8443/v3", "m4")
-        val snapshot = store.snapshot()!!
-        assertEquals(key3, snapshot.apiKey)
-        assertEquals("https://api.example.com:8443", snapshot.source)
-        assertEquals(1, cipher.generations)
-        assertEquals(listOf(false, true, true, true, true), cipher.requireExistingCalls)
-    }
-
-    @Test
-    fun saveFailureKeepsOldSettings() {
-        var failWrites = false
-        val store = store { target, bytes ->
-            if (failWrites) throw IOException("disk full")
-            writeSettingsAtomically(target, bytes)
-        }
-        val key1 = "sk-old-key-1111"
-        val key2 = "sk-new-key-2222"
-        assertTrue(JSONObject(store.save(request("https://api.example.com/v1", "m1", key1))).getBoolean("ok"))
         val before = settingsFile.readBytes()
-
-        failWrites = true
-        assertEquals("storage", saveError(store, request("https://api.example.com/v2", "m2", key2)))
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, "https://api.example.com/v1", "m1")
-        assertEquals(key1, store.snapshot()!!.apiKey)
-
-        failWrites = false
-        cipher.failNextEncrypt = true
-        assertEquals("storage", saveError(store, request("https://api.example.com/v2", "m2", key2)))
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, "https://api.example.com/v1", "m1")
-        assertEquals(key1, store.snapshot()!!.apiKey)
-
-        // 默认写入器在临时路径不可写时失败，旧文件保持不变。
-        val defaultStore = store()
-        val tempPath = File(temp.root, ChatSettingsStore.SETTINGS_FILE + ".tmp")
-        assertTrue(tempPath.mkdirs())
-        assertEquals("storage", saveError(defaultStore, request("https://api.example.com/v2", "m2", key2)))
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(defaultStore, "https://api.example.com/v1", "m1")
-
-        // 失败之后仍可正常保存。
-        assertTrue(
-            JSONObject(defaultStore.save(request("https://api.example.com/v2", "m2", key2))).getBoolean("ok"),
+        assertEquals(
+            "service_required",
+            saveError(
+                store,
+                saveRequest(
+                    2,
+                    roleDraft(
+                        id = 0,
+                        name = "小满",
+                        avatar = "leaf",
+                        rolePrompt = "改过的设定",
+                        service = serviceNone(),
+                    ),
+                ),
+            ),
         )
-        assertSummary(defaultStore, "https://api.example.com/v2", "m2")
-        assertEquals(key2, defaultStore.snapshot()!!.apiKey)
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
     }
 
     @Test
-    fun corruptHigherVersionAndUnavailableKeyAreUnreadable() {
+    fun createNonDefaultRoleOnMissingLeavesDefaultUnconfigured() {
         val store = store()
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", "m1", "sk-key-1111"))).getBoolean("ok"),
+        val summary = saveOk(
+            store,
+            saveRequest(
+                0,
+                roleDraft(
+                    id = null,
+                    name = "阿禾",
+                    avatar = "moon",
+                    service = serviceNew("https://api.example.com/v1", "sk-role-key"),
+                ),
+            ),
+        )
+        assertEquals(1, summary.getLong("settingsVersion"))
+        assertEquals(1L, summary.getLong("selectedRoleId"))
+        assertEquals(2, summary.getJSONArray("roles").length())
+        assertFalse(roleSummary(summary, 0).getBoolean("configured"))
+        assertTrue(roleSummary(summary, 0).isNull("serviceId"))
+        assertTrue(roleSummary(summary, 1).getBoolean("configured"))
+        assertEquals(1, serviceSummary(summary, 1).getInt("roleCount"))
+    }
+
+    @Test
+    fun v1ReadMapsDefaultRoleAndServiceAndSelectWritesV2() {
+        writePlaintext(
+            v1Json(
+                baseUrl = "https://api.deepseek.com",
+                model = "deepseek-flash",
+                apiKey = "sk-v1-secret",
+                effort = "high",
+                stream = false,
+                prompt = "旧设定",
+            ),
+        )
+        val store = store()
+        val summary = summary(store)
+        assertSummaryShape(summary)
+        assertEquals(0, summary.getLong("settingsVersion"))
+        assertEquals(0L, summary.getLong("selectedRoleId"))
+        assertFalse(summary.getBoolean("streamEnabled"))
+        assertEquals("旧设定", summary.getString("selectedRolePrompt"))
+        val role = roleSummary(summary, 0)
+        assertEquals("mina", role.getString("name"))
+        assertEquals("sun", role.getString("avatar"))
+        assertEquals("deepseek-flash", role.getString("model"))
+        assertEquals("high", role.getString("reasoningEffort"))
+        assertEquals(1L, role.getLong("serviceId"))
+        assertTrue(role.getBoolean("configured"))
+        val service = serviceSummary(summary, 1)
+        assertEquals("https://api.deepseek.com", service.getString("baseUrl"))
+        assertEquals("https://api.deepseek.com", service.getString("source"))
+        assertEquals(1, service.getLong("credentialVersion"))
+        assertEquals(1, service.getInt("roleCount"))
+        val snapshot = store.serviceSnapshot(1)
+        assertEquals("sk-v1-secret", snapshot!!.apiKey)
+        assertEquals(1, snapshot.credentialVersion)
+        assertNull(store.serviceSnapshot(2))
+        assertEquals("role_not_found", selectError(store, 1, 0))
+
+        val selected = selectOk(store, 0, 0)
+        assertSummaryShape(selected)
+        assertEquals(1, selected.getLong("settingsVersion"))
+        assertEquals(0L, selected.getLong("selectedRoleId"))
+        assertEquals("旧设定", selected.getString("selectedRolePrompt"))
+        assertEquals("high", roleSummary(selected, 0).getString("reasoningEffort"))
+        val stored = readPlaintextFile()
+        assertEquals(2, stored.getInt("version"))
+        assertEquals(1, stored.getLong("settings_version"))
+        assertEquals(0, stored.getLong("selected_role_id"))
+        assertEquals("sk-v1-secret", stored.getJSONArray("services").getJSONObject(0).getString("api_key"))
+        assertEquals("stale", selectError(store, 0, 0))
+        assertEquals("role_not_found", selectError(store, 1, 1))
+        assertEquals("sk-v1-secret", store.serviceSnapshot(1)!!.apiKey)
+    }
+
+    @Test
+    fun v1DefaultsAndInvalidStoredValuesFollowOldRules() {
+        writePlaintext(
+            v1Json(
+                baseUrl = "https://api.example.com/v1",
+                model = "m1",
+                apiKey = "sk-v1-key",
+                effort = "high",
+            ),
+        )
+        val store = store()
+        val summary = summary(store)
+        assertSummaryShape(summary)
+        assertEquals(0, summary.getLong("settingsVersion"))
+        assertTrue(summary.getBoolean("streamEnabled"))
+        assertEquals("", summary.getString("selectedRolePrompt"))
+        assertTrue(roleSummary(summary, 0).isNull("reasoningEffort"))
+        assertEquals("sk-v1-key", store.serviceSnapshot(1)!!.apiKey)
+
+        writePlaintext(
+            v1Json(
+                baseUrl = "https://api.example.com/v1",
+                model = "m1",
+                apiKey = "sk-v1-key",
+                effort = "max",
+                stream = JSONObject.NULL,
+                prompt = "\u0000bad",
+            ),
+        )
+        val defaults = summary(store)
+        assertTrue(defaults.getBoolean("streamEnabled"))
+        assertEquals("", defaults.getString("selectedRolePrompt"))
+        assertTrue(roleSummary(defaults, 0).isNull("reasoningEffort"))
+    }
+
+    @Test
+    fun v1InvalidShapeAndEnvelopeAreUnreadable() {
+        val store = store()
+        val invalid = listOf(
+            JSONObject().put("version", 1),
+            JSONObject().put("version", 1).put("base_url", "http://api.example.com/v1").put("model", "m1").put("api_key", "k"),
+            JSONObject().put("version", 1).put("base_url", "https://api.example.com/v1").put("model", "bad\nmodel").put("api_key", "k"),
+            JSONObject().put("version", 1).put("base_url", "https://api.example.com/v1").put("model", "m1").put("api_key", ""),
+            JSONObject().put("version", 1).put("base_url", "https://api.example.com/v1").put("model", "m1").put("api_key", "bad\nkey"),
+            JSONObject().put("version", 1).put("base_url", 1).put("model", "m1").put("api_key", "k"),
+        )
+        for (json in invalid) {
+            writePlaintext(json)
+            val before = settingsFile.readBytes()
+            assertOnlyState(summary(store), "unreadable")
+            assertNull(store.serviceSnapshot(1))
+            assertEquals("unreadable", saveError(store, saveRequest(0, roleDraft(id = 0, name = "mina", avatar = "sun"))))
+            assertEquals("unreadable", selectError(store, 0, 0))
+            assertTrue(before.contentEquals(settingsFile.readBytes()))
+        }
+    }
+
+    @Test
+    fun newerVersionAndCorruptFilesAreReportedWithoutOverwrite() {
+        val store = store()
+        writePlaintext(
+            v2Json(
+                topVersion = 3,
+                roles = listOf(storedRole(0, serviceId = 1)),
+                services = listOf(storedService(1)),
+            ),
+        )
+        val beforeNewer = settingsFile.readBytes()
+        assertOnlyState(summary(store), "newer")
+        assertNull(store.serviceSnapshot(1))
+        assertOnlyState(JSONObject(store.recheckSettings()), "newer")
+        assertEquals("newer", saveError(store, saveRequest(0, roleDraft(id = 0, name = "mina", avatar = "sun", service = serviceExisting(1)))))
+        assertEquals("newer", selectError(store, 0, 0))
+        assertTrue(beforeNewer.contentEquals(settingsFile.readBytes()))
+
+        writePlaintext(
+            v2Json(
+                version = 2,
+                roles = listOf(storedRole(0, serviceId = 1)),
+                services = listOf(storedService(1)),
+            ),
         )
         val valid = settingsFile.readBytes()
-
-        fun assertUnreadable() {
-            val summary = JSONObject(store.summary())
-            assertEquals("unreadable", summary.getString("state"))
-            assertEquals(setOf("state"), summary.keySet())
-            assertNull(store.snapshot())
-        }
-
-        val flipped = valid.copyOf().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 0x01).toByte() }
-        settingsFile.writeBytes(flipped)
-        assertUnreadable()
-
-        val higherVersion = valid.copyOf().also { it[4] = 2 }
-        settingsFile.writeBytes(higherVersion)
-        assertUnreadable()
-
-        val badMagic = valid.copyOf().also { it[0] = (it[0].toInt() xor 0x01).toByte() }
-        settingsFile.writeBytes(badMagic)
-        assertUnreadable()
-
-        settingsFile.writeBytes(valid.copyOf(10))
-        assertUnreadable()
-
-        settingsFile.writeBytes("not an envelope".toByteArray())
-        assertUnreadable()
-
-        // 旧配置不可读时，不填 Key 拒绝；填 Key 后可覆盖并恢复可读。
-        assertEquals("key_required", saveError(store, request("https://api.example.com/v1", "m1")))
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v2", "m2", "sk-key-2222"))).getBoolean("ok"),
+        val badFiles = listOf(
+            valid.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() },
+            valid.copyOf().also { it[4] = 2 },
+            valid.copyOf(8),
+            "not an envelope".toByteArray(),
+            valid.copyOf().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 1).toByte() },
         )
-        assertSummary(store, "https://api.example.com/v2", "m2")
-
-        // 密钥不可用：旧文件不可读；重新填写 Key 保存会重建密钥并覆盖。
+        for (bytes in badFiles) {
+            settingsFile.writeBytes(bytes)
+            val before = settingsFile.readBytes()
+            assertOnlyState(summary(store), "unreadable")
+            assertNull(store.serviceSnapshot(1))
+            assertEquals("unreadable", saveError(store, saveRequest(2, roleDraft(id = 0, name = "mina", avatar = "sun", service = serviceExisting(1)))))
+            assertEquals("unreadable", selectError(store, 0, 2))
+            assertTrue(before.contentEquals(settingsFile.readBytes()))
+        }
+        val dropped = cipher.generations
         cipher.dropKey()
-        assertUnreadable()
-        assertEquals("key_required", saveError(store, request("https://api.example.com/v3", "m3")))
-        val generationsBefore = cipher.generations
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v3", "m3", "sk-key-3333"))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v3", "m3")
-        assertEquals("sk-key-3333", store.snapshot()!!.apiKey)
-        assertTrue(cipher.generations > generationsBefore)
+        settingsFile.writeBytes(valid)
+        assertOnlyState(summary(store), "unreadable")
+        assertEquals("unreadable", saveError(store, saveRequest(2, roleDraft(id = 0, name = "mina", avatar = "sun", service = serviceExisting(1)))))
+        assertEquals(dropped, cipher.generations)
     }
 
     @Test
-    fun invalidSaveRequestsLeaveSettingsUnchanged() {
+    fun v2RoundTripSummaryServiceSnapshotAndSelectedPrompt() {
+        val keyOfficial = "sk-official-secret-111"
+        val keyCustom = "sk-custom-secret-222"
+        writePlaintext(
+            v2Json(
+                version = 5,
+                selected = 2,
+                roles = listOf(
+                    storedRole(0, prompt = "默认设定", serviceId = null),
+                    storedRole(1, "阿禾", "moon", "甲的设定", 1, "deepseek-flash", "high"),
+                    storedRole(2, "小满", "leaf", "乙的设定", 2, "custom-model", null),
+                ),
+                services = listOf(
+                    storedService(1, "https://api.deepseek.com", keyOfficial, 2),
+                    storedService(2, "https://api.example.com/v1", keyCustom, 3),
+                ),
+                stream = false,
+            ),
+        )
         val store = store()
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", "m1", "sk-old-key"))).getBoolean("ok"),
-        )
-        val before = settingsFile.readBytes()
-        val invalid = listOf(
-            "",
-            "{",
-            "[]",
-            "null",
-            "{\"baseUrl\":\"https://api.example.com/v1\"}",
-            "{\"model\":\"m1\"}",
-            "{\"baseUrl\":1,\"model\":\"m1\",\"apiKey\":\"k\"}",
-            "{\"baseUrl\":\"https://api.example.com/v1\",\"model\":1,\"apiKey\":\"k\"}",
-            "{\"baseUrl\":\"https://api.example.com/v1\",\"model\":\"m1\",\"apiKey\":1}",
-            request("http://api.example.com/v1", "m1", "k"),
-            request("https://user@api.example.com/v1", "m1", "k"),
-            request("https://api.example.com/v1?x=1", "m1", "k"),
-            request("https://api.example.com/v1#f", "m1", "k"),
-            request("https://api.example.com/./v1", "m1", "k"),
-            request("https://api.example.com/v1/../v2", "m1", "k"),
-            request("https://api.example.com/v1/chat/completions", "m1", "k"),
-            request("https://例え.example/v1", "m1", "k"),
-            request("https://api.example.com/" + "a".repeat(2048), "m1", "k"),
-            request("https://api.example.com/v1", "", "k"),
-            request("https://api.example.com/v1", "bad\nmodel", "k"),
-            request("https://api.example.com/v1", "m1", "bad\nkey"),
-            request("https://api.example.com/v1", "m".repeat(201), "k"),
-            request("https://api.example.com/v1", "m1", "k".repeat(4097)),
-        )
-        for (json in invalid) {
-            val result = JSONObject(store.save(json))
-            assertFalse("expected invalid for $json", result.getBoolean("ok"))
-            assertEquals("invalid", result.getString("error"))
-        }
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, "https://api.example.com/v1", "m1")
-        assertEquals("sk-old-key", store.snapshot()!!.apiKey)
+        val summary = summary(store)
+        assertSummaryShape(summary)
+        assertEquals(5, summary.getLong("settingsVersion"))
+        assertEquals(2L, summary.getLong("selectedRoleId"))
+        assertFalse(summary.getBoolean("streamEnabled"))
+        assertEquals("乙的设定", summary.getString("selectedRolePrompt"))
+        val summaryText = summary.toString()
+        assertFalse(summaryText.contains(keyOfficial))
+        assertFalse(summaryText.contains(keyCustom))
+        assertFalse(summaryText.contains("甲的设定"))
+        assertFalse(summaryText.contains("默认设定"))
+        assertFalse(summaryText.contains("api_key"))
+        val defaultRole = roleSummary(summary, 0)
+        assertTrue(defaultRole.isNull("serviceId"))
+        assertFalse(defaultRole.getBoolean("configured"))
+        val role1 = roleSummary(summary, 1)
+        assertEquals("high", role1.getString("reasoningEffort"))
+        assertEquals(1L, role1.getLong("serviceId"))
+        assertTrue(role1.getBoolean("configured"))
+        val role2 = roleSummary(summary, 2)
+        assertTrue(role2.isNull("reasoningEffort"))
+        assertEquals(2L, role2.getLong("serviceId"))
+        assertTrue(role2.getBoolean("configured"))
+        val service1 = serviceSummary(summary, 1)
+        assertEquals("https://api.deepseek.com", service1.getString("baseUrl"))
+        assertEquals("https://api.deepseek.com", service1.getString("source"))
+        assertTrue(service1.getBoolean("hasKey"))
+        assertEquals(2, service1.getLong("credentialVersion"))
+        assertEquals(1, service1.getInt("roleCount"))
+        val service2 = serviceSummary(summary, 2)
+        assertEquals("https://api.example.com/v1", service2.getString("baseUrl"))
+        assertEquals("https://api.example.com", service2.getString("source"))
+        assertEquals(3, service2.getLong("credentialVersion"))
+        assertEquals(1, service2.getInt("roleCount"))
+        val snapshot1 = store.serviceSnapshot(1)!!
+        assertEquals(keyOfficial, snapshot1.apiKey)
+        assertEquals(2, snapshot1.credentialVersion)
+        val snapshot2 = store.serviceSnapshot(2)!!
+        assertEquals(keyCustom, snapshot2.apiKey)
+        assertNull(store.serviceSnapshot(3))
     }
 
     @Test
-    fun encryptedPlaintextWithUnsupportedVersionOrShapeIsUnreadable() {
-        val store = store()
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", "m1", "sk-key"))).getBoolean("ok"),
-        )
-        val aad = "com.jerry.mina.chat.settings:v1".toByteArray(Charsets.UTF_8)
-        fun writeEncrypted(plaintext: String) {
-            val sealed = cipher.encrypt(plaintext.toByteArray(Charsets.UTF_8), aad, requireExistingKey = true)
-            settingsFile.writeBytes("MCS1".toByteArray(Charsets.US_ASCII) + byteArrayOf(1) + sealed)
-        }
-
-        writeEncrypted(
+    fun v2OptionalFieldDefaultsFollowReadSemantics() {
+        writePlaintext(
             JSONObject()
                 .put("version", 2)
-                .put("base_url", "https://api.example.com/v1")
-                .put("model", "m1")
-                .put("api_key", "sk-key")
-                .toString(),
+                .put("selected_role_id", 0)
+                .put(
+                    "roles",
+                    JSONArray(
+                        listOf(
+                            JSONObject()
+                                .put("id", 0)
+                                .put("name", "mina")
+                                .put("avatar", "sun")
+                                .put("model", "deepseek-flash")
+                                .put("service_id", 1),
+                        ),
+                    ),
+                )
+                .put(
+                    "services",
+                    JSONArray(
+                        listOf(
+                            JSONObject()
+                                .put("id", 1)
+                                .put("base_url", "https://api.deepseek.com")
+                                .put("api_key", "sk-default-key"),
+                        ),
+                    ),
+                ),
         )
-        assertEquals("unreadable", JSONObject(store.summary()).getString("state"))
-        assertNull(store.snapshot())
-
-        writeEncrypted("not json")
-        assertEquals("unreadable", JSONObject(store.summary()).getString("state"))
-        assertNull(store.snapshot())
-
-        writeEncrypted(
-            JSONObject()
-                .put("version", 1)
-                .put("base_url", "https://api.example.com/v1")
-                .put("model", "m1")
-                .toString(),
-        )
-        assertEquals("unreadable", JSONObject(store.summary()).getString("state"))
-        assertNull(store.snapshot())
-
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v2", "m2", "sk-key-2"))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v2", "m2")
+        val store = store()
+        val summary = summary(store)
+        assertSummaryShape(summary)
+        assertEquals(0, summary.getLong("settingsVersion"))
+        assertTrue(summary.getBoolean("streamEnabled"))
+        assertEquals("", summary.getString("selectedRolePrompt"))
+        val role = roleSummary(summary, 0)
+        assertEquals("sun", role.getString("avatar"))
+        assertTrue(role.isNull("reasoningEffort"))
+        assertTrue(role.getBoolean("configured"))
+        val service = serviceSummary(summary, 1)
+        assertEquals("https://api.deepseek.com", service.getString("source"))
+        assertEquals(1, service.getLong("credentialVersion"))
     }
 
     @Test
-    fun saveIgnoresTemporaryFilesAndDoesNotTouchConversation() {
-        val conversation = File(temp.root, "conversation.v1.json")
-        val conversationBytes = "{\"version\":1,\"messages\":[]}".toByteArray()
-        conversation.writeBytes(conversationBytes)
-        val staleTemp = File(temp.root, ChatSettingsStore.SETTINGS_FILE + ".tmp")
-        staleTemp.writeText("stale")
-
-        val store = store()
-        assertEquals("missing", JSONObject(store.summary()).getString("state"))
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", "m1", "sk-key"))).getBoolean("ok"),
+    fun v2StructureAnomaliesAreUnreadable() {
+        fun base(): JSONObject = v2Json(
+            version = 2,
+            selected = 0,
+            roles = listOf(storedRole(0, serviceId = 1), storedRole(1, "阿禾", "moon", serviceId = 1)),
+            services = listOf(storedService(1)),
         )
-        assertTrue(conversationBytes.contentEquals(conversation.readBytes()))
-        assertFalse(staleTemp.exists())
-        assertSummary(store, "https://api.example.com/v1", "m1")
-    }
 
-    @Test
-    fun concurrentSavesLeaveOneCompleteConfiguration() {
-        val store = store()
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", "init", "sk-init"))).getBoolean("ok"),
-        )
-        val start = CountDownLatch(1)
-        val errors = CopyOnWriteArrayList<Throwable>()
-        fun worker(model: String, key: String) = Thread {
-            try {
-                start.await()
-                repeat(10) {
-                    val result = JSONObject(store.save(request("https://api.example.com/v1", model, key)))
-                    if (!result.getBoolean("ok")) errors += AssertionError("save failed: $result")
-                }
-            } catch (error: Throwable) {
-                errors += error
-            }
+        fun assertUnreadable(json: JSONObject) {
+            writePlaintext(json)
+            val before = settingsFile.readBytes()
+            assertOnlyState(summary(store()), "unreadable")
+            assertTrue(before.contentEquals(settingsFile.readBytes()))
         }
-        val threads = listOf(
-            worker("m1", "sk-key-1111"),
-            worker("m2", "sk-key-2222"),
-        )
-        threads.forEach { it.start() }
-        start.countDown()
-        threads.forEach { it.join(10_000) }
-        assertFalse(threads.any { it.isAlive })
-        assertTrue(errors.toString(), errors.isEmpty())
 
-        val snapshot = store.snapshot()
-        assertNotNull(snapshot)
-        assertSummary(store, "https://api.example.com/v1", snapshot!!.model)
-        val consistent = (snapshot.model == "m1" && snapshot.apiKey == "sk-key-1111") ||
-            (snapshot.model == "m2" && snapshot.apiKey == "sk-key-2222")
-        assertTrue("mixed configuration: ${snapshot.model}/${snapshot.apiKey}", consistent)
+        val broken = mutableListOf<JSONObject>()
+        broken += JSONObject(base().toString()).apply { put("settings_version", -1) }
+        broken += JSONObject(base().toString()).apply { put("settings_version", "2") }
+        broken += JSONObject(base().toString()).apply { remove("selected_role_id") }
+        broken += JSONObject(base().toString()).apply { put("selected_role_id", 9) }
+        broken += JSONObject(base().toString()).apply { remove("roles") }
+        broken += JSONObject(base().toString()).apply { put("roles", JSONArray()) }
+        broken += JSONObject(base().toString()).apply { put("roles", JSONObject()) }
+        broken += JSONObject(base().toString()).apply { put("stream_enabled", "yes") }
+        broken += JSONObject(base().toString()).apply { put("stream_enabled", JSONObject.NULL) }
+        broken += JSONObject(base().toString()).apply {
+            val roles = getJSONArray("roles")
+            roles.getJSONObject(0).put("id", 1)
+            roles.getJSONObject(1).put("id", 2)
+        }
+        broken += JSONObject(base().toString()).apply {
+            val roles = getJSONArray("roles")
+            roles.getJSONObject(1).put("id", 0)
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("name", "mina")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("name", "   ")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("name", "a".repeat(21))
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("name", "a\nb")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("name", "a\u202Eb")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("avatar", "dog")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).remove("avatar")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).remove("service_id")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).remove("id")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("model", "")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("role_prompt", "bad\u0000prompt")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("role_prompt", "x".repeat(2001))
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("role_prompt", JSONObject.NULL)
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("reasoning_effort", "super")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("model", "custom-model")
+            getJSONArray("roles").getJSONObject(1).put("reasoning_effort", "high")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("service_id", 9)
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").getJSONObject(1).put("service_id", JSONObject.NULL)
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("services").getJSONObject(0).put("id", 0)
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("services").put(storedService(1, "https://api.deepseek.com/alt"))
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("services").put(storedService(2, "https://API.DEEPSEEK.COM:443/"))
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("services").getJSONObject(0).put("source", "https://other.example.com")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("services").getJSONObject(0).put("source", JSONObject.NULL)
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("services").getJSONObject(0).put("base_url", "http://api.deepseek.com")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("services").getJSONObject(0).put("api_key", "")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("services").getJSONObject(0).remove("api_key")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("services").getJSONObject(0).remove("base_url")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("services").getJSONObject(0).remove("id")
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("services").getJSONObject(0).put("credential_version", 0)
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("services").getJSONObject(0).put("credential_version", JSONObject.NULL)
+        }
+        broken += JSONObject(base().toString()).apply {
+            getJSONArray("roles").put("not-object")
+        }
+        broken += JSONObject().put("version", 2).put("settings_version", 1).put("selected_role_id", 0)
+            .put("roles", JSONArray(listOf(JSONObject().put("id", 0))))
+            .put("services", JSONArray())
+        for (json in broken) {
+            writePlaintext(json)
+            val store = store()
+            assertOnlyState(summary(store), "unreadable")
+            assertNull(store.serviceSnapshot(1))
+        }
     }
 
     @Test
-    fun targetReasoningEffortRoundTripsAndKeepsKey() {
-        val store = store()
-        val key = "sk-effort-secret-1111"
-        assertTrue(
-            JSONObject(store.save(request("https://api.deepseek.com", "deepseek-flash", key))).getBoolean("ok"),
+    fun saveRejectsStateVersionTargetAndNameErrorsInOrder() {
+        writePlaintext(
+            v2Json(
+                version = 5,
+                selected = 1,
+                roles = listOf(
+                    storedRole(0, serviceId = 1),
+                    storedRole(1, "阿禾", "moon", serviceId = 1),
+                ),
+                services = listOf(storedService(1)),
+            ),
         )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash")
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals(1, cipher.generations)
-        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
-
-        assertTrue(
-            JSONObject(
-                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "max")),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "max")
-        assertEquals("max", store.snapshot()!!.reasoningEffort)
-        assertEquals(key, store.snapshot()!!.apiKey)
-        assertEquals(1, cipher.generations)
-        val summaryText = store.summary()
-        assertFalse(summaryText.contains(key))
-        assertFalse(summaryText.contains("apiKey"))
-        val stored = JSONObject(cipher.plaintexts.last())
-        assertEquals(1, stored.getInt("version"))
-        assertEquals("https://api.deepseek.com", stored.getString("base_url"))
-        assertEquals("deepseek-flash", stored.getString("model"))
-        assertEquals("max", stored.getString("reasoning_effort"))
-
-        // 缺省 = 保留旧档位；同源密钥继续复用。
-        assertTrue(
-            JSONObject(store.save(request("https://api.deepseek.com", "deepseek-flash"))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "max")
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 显式空串或 null = 清空，可再设置其他档位。
-        assertTrue(
-            JSONObject(
-                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "low")),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "low")
-        assertTrue(
-            JSONObject(
-                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "")),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash")
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
-        assertTrue(
-            JSONObject(
-                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "high")),
-            ).getBoolean("ok"),
-        )
-        assertTrue(
-            JSONObject(
-                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", null)),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash")
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
-        assertEquals(key, store.snapshot()!!.apiKey)
-        assertEquals(1, cipher.generations)
-    }
-
-    @Test
-    fun nonTargetConfigAndSwitchesClearReasoningEffort() {
-        val store = store()
-        val key1 = "sk-effort-key-2222"
-        assertTrue(
-            JSONObject(
-                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "max", key1)),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "max")
-
-        // 改为非目标模型，同源密钥保留；缺省不保留档位。
-        assertTrue(
-            JSONObject(store.save(request("https://api.deepseek.com", "deepseek-v4-flash"))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-v4-flash")
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals(key1, store.snapshot()!!.apiKey)
-        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
-
-        // 非目标配置提交显式 null / 空串是允许的清空，不是无效设置。
-        assertTrue(
-            JSONObject(
-                store.save(effortRequest("https://api.deepseek.com", "deepseek-v4-flash", null)),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-v4-flash")
-        assertTrue(
-            JSONObject(
-                store.save(effortRequest("https://api.deepseek.com", "deepseek-v4-flash", "")),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-v4-flash")
-
-        // 切回目标但未提交档位：已清除的档位不会恢复。
-        assertTrue(
-            JSONObject(store.save(request("https://api.deepseek.com", "deepseek-flash"))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash")
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals(key1, store.snapshot()!!.apiKey)
-
-        // 换源为非目标：缺省清除旧档位；新源按既有规则使用新密钥。
-        assertTrue(
-            JSONObject(
-                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "high")),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "high")
-        val key2 = "sk-effort-key-3333"
-        assertTrue(
-            JSONObject(
-                store.save(request("https://api.example.com/v1", "deepseek-flash", key2)),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "deepseek-flash")
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals(key2, store.snapshot()!!.apiKey)
-        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
-    }
-
-    @Test
-    fun invalidReasoningEffortRequestsLeaveSettingsUnchanged() {
-        val store = store()
-        val key = "sk-invalid-effort-4444"
-        assertTrue(
-            JSONObject(
-                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "high", key)),
-            ).getBoolean("ok"),
-        )
+        val seeded = store()
         val before = settingsFile.readBytes()
-        val invalid = listOf(
-            effortRequest("https://api.deepseek.com", "deepseek-flash", "none"),
-            effortRequest("https://api.deepseek.com", "deepseek-flash", "medium"),
-            effortRequest("https://api.deepseek.com", "deepseek-flash", "LOW"),
-            effortRequest("https://api.deepseek.com", "deepseek-flash", " low"),
-            effortRequest("https://api.deepseek.com", "deepseek-flash", "low "),
-            effortRequest("https://api.deepseek.com", "deepseek-flash", "max\n"),
-            effortRequest("https://api.deepseek.com", "deepseek-flash", 1),
-            effortRequest("https://api.deepseek.com", "deepseek-flash", true),
-            effortRequest("https://api.deepseek.com", "deepseek-flash", JSONObject()),
-            effortRequest("https://api.deepseek.com", "deepseek-flash", JSONArray()),
-            effortRequest("https://api.deepseek.com", "deepseek-v4-flash", "low"),
-            effortRequest("https://api.deepseek.com/v1", "deepseek-flash", "low", key),
-            effortRequest("https://api.example.com/v1", "deepseek-flash", "low", key),
-        )
-        for (json in invalid) {
-            val result = JSONObject(store.save(json))
-            assertFalse("expected invalid for $json", result.getBoolean("ok"))
-            assertEquals("invalid", result.getString("error"))
-        }
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "high")
-        assertEquals("high", store.snapshot()!!.reasoningEffort)
-        assertEquals(key, store.snapshot()!!.apiKey)
-    }
 
-    @Test
-    fun oldAndInvalidStoredReasoningEffortAreIgnoredWithoutLosingKey() {
-        val store = store()
-        val key = "sk-old-effort-5555"
-        assertTrue(
-            JSONObject(store.save(request("https://api.deepseek.com", "deepseek-flash", key))).getBoolean("ok"),
+        assertEquals(
+            "stale",
+            saveError(seeded, saveRequest(4, roleDraft(id = 1, name = "", service = serviceExisting(9)))),
         )
-        fun writePlaintext(json: JSONObject) {
-            val sealed = cipher.encrypt(
-                json.toString().toByteArray(Charsets.UTF_8),
-                "com.jerry.mina.chat.settings:v1".toByteArray(Charsets.UTF_8),
-                requireExistingKey = true,
+        assertEquals(
+            "role_not_found",
+            saveError(seeded, saveRequest(5, roleDraft(id = 0, name = "", service = serviceExisting(9)))),
+        )
+        assertEquals(
+            "role_not_found",
+            saveError(seeded, saveRequest(5, roleDraft(id = 9, name = "阿禾", service = serviceExisting(1)))),
+        )
+        for (badName in listOf("", "   ", "a".repeat(21), "a\nb", "a\rb", "a\tb", "a\u0000b", "a\u202Eb", "a\u2066b", "a\u200Eb", "a\u061Cb")) {
+            assertEquals(
+                "name_invalid",
+                saveError(
+                    seeded,
+                    saveRequest(
+                        5,
+                        roleDraft(id = 1, name = badName, avatar = "dog", service = serviceExisting(9)),
+                    ),
+                ),
             )
-            settingsFile.writeBytes("MCS1".toByteArray(Charsets.US_ASCII) + byteArrayOf(1) + sealed)
         }
-        fun oldTarget() = JSONObject()
-            .put("version", 1)
-            .put("base_url", "https://api.deepseek.com")
-            .put("model", "deepseek-flash")
-            .put("api_key", key)
-
-        writePlaintext(oldTarget())
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash")
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        val invalidValues = listOf(
-            "none", "medium", "LOW", " low", "", 1, true, JSONObject(), JSONArray(), JSONObject.NULL,
-        )
-        for (value in invalidValues) {
-            writePlaintext(oldTarget().put("reasoning_effort", value))
-            assertSummary(store, "https://api.deepseek.com", "deepseek-flash")
-            assertNull(store.snapshot()!!.reasoningEffort)
-            assertEquals(key, store.snapshot()!!.apiKey)
-        }
-
-        writePlaintext(oldTarget().put("reasoning_effort", "low"))
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "low")
-        assertEquals("low", store.snapshot()!!.reasoningEffort)
-
-        // 旧文件读取后仍可用保留的密钥更新档位。
-        assertTrue(
-            JSONObject(
-                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "max")),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "max")
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 非目标文件即使带有效档位也视为未设置；下一次保存清除。
-        writePlaintext(
-            JSONObject()
-                .put("version", 1)
-                .put("base_url", "https://api.example.com/v1")
-                .put("model", "deepseek-flash")
-                .put("api_key", key)
-                .put("reasoning_effort", "high"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "deepseek-flash")
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals(key, store.snapshot()!!.apiKey)
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", "deepseek-flash"))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "deepseek-flash")
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
-    }
-
-    @Test
-    fun reasoningEffortWriteFailureKeepsOldFile() {
-        var failWrites = false
-        val store = store { target, bytes ->
-            if (failWrites) throw IOException("disk full")
-            writeSettingsAtomically(target, bytes)
-        }
-        val key = "sk-effort-failure-6666"
-        assertTrue(
-            JSONObject(
-                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "high", key)),
-            ).getBoolean("ok"),
-        )
-        val before = settingsFile.readBytes()
-
-        failWrites = true
         assertEquals(
-            "storage",
-            saveError(store, effortRequest("https://api.deepseek.com", "deepseek-flash", "max")),
+            "name_duplicate",
+            saveError(seeded, saveRequest(5, roleDraft(id = 1, name = "mina", service = serviceExisting(1)))),
+        )
+        assertEquals(
+            "name_duplicate",
+            saveError(seeded, saveRequest(5, roleDraft(id = null, name = "  mina  ", service = serviceExisting(1)))),
+        )
+        assertEquals(
+            "invalid",
+            saveError(seeded, saveRequest(5, roleDraft(id = 1, name = "阿禾", avatar = "dog", service = serviceExisting(1)))),
+        )
+        assertEquals(
+            "service_required",
+            saveError(seeded, saveRequest(5, roleDraft(id = 1, name = "阿禾", avatar = "moon", service = serviceNone()))),
+        )
+        assertEquals(
+            "service_required",
+            saveError(seeded, saveRequest(5, roleDraft(id = null, name = "新角色", avatar = "moon", service = serviceNone()))),
         )
         assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "high")
-        assertEquals("high", store.snapshot()!!.reasoningEffort)
-        assertEquals(key, store.snapshot()!!.apiKey)
+        assertEquals(5, summary(seeded).getLong("settingsVersion"))
 
-        failWrites = false
-        cipher.failNextEncrypt = true
-        assertEquals(
-            "storage",
-            saveError(store, effortRequest("https://api.deepseek.com", "deepseek-flash", "low")),
-        )
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "high")
-
-        assertTrue(
-            JSONObject(
-                store.save(effortRequest("https://api.deepseek.com", "deepseek-flash", "max")),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.deepseek.com", "deepseek-flash", reasoningEffort = "max")
-        assertEquals("max", store.snapshot()!!.reasoningEffort)
-    }
-
-    @Test
-    fun streamEnabledDefaultsAndRoundTripsWithoutChangingKey() {
-        val store = store()
-        val key = "sk-stream-secret-1111"
-        val first = JSONObject(
-            store.save(request("https://api.example.com/v1", "m1", key)),
-        )
-        assertTrue(first.getBoolean("ok"))
-        val firstSummary = first.getJSONObject("summary")
-        assertEquals(
-            setOf("state", "baseUrl", "model", "hasKey", "streamEnabled", "rolePrompt"),
-            firstSummary.keySet(),
-        )
-        assertTrue(firstSummary.getBoolean("streamEnabled"))
-        assertEquals("", firstSummary.getString("rolePrompt"))
-        assertSummary(store, "https://api.example.com/v1", "m1")
-        assertTrue(store.snapshot()!!.streamEnabled)
-        val stored = JSONObject(cipher.plaintexts.last())
-        assertEquals(1, stored.getInt("version"))
-        assertEquals("https://api.example.com/v1", stored.getString("base_url"))
-        assertEquals("m1", stored.getString("model"))
-        assertTrue(stored.getBoolean("stream_enabled"))
-        assertEquals(1, cipher.generations)
-
-        assertTrue(
-            JSONObject(
-                store.save(streamRequest("https://api.example.com/v1", "m1", false)),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertEquals(key, store.snapshot()!!.apiKey)
-        assertFalse(JSONObject(cipher.plaintexts.last()).getBoolean("stream_enabled"))
-        assertEquals(1, cipher.generations)
-
-        // 缺省保留当前值（包括同源换模型）；显式布尔可覆盖。
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v2", "m2"))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v2", "m2", streamEnabled = false)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        assertTrue(
-            JSONObject(
-                store.save(streamRequest("https://api.example.com/v2", "m2", true)),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v2", "m2", streamEnabled = true)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertTrue(JSONObject(cipher.plaintexts.last()).getBoolean("stream_enabled"))
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v2", "m2"))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v2", "m2", streamEnabled = true)
-        assertEquals(key, store.snapshot()!!.apiKey)
-        assertEquals(1, cipher.generations)
-        assertFalse(store.summary().contains(key))
-        assertFalse(store.summary().contains("apiKey"))
-    }
-
-    @Test
-    fun oldSettingsWithoutStreamEnabledDefaultTrueAndKeepKey() {
-        val store = store()
-        val key = "sk-old-stream-2222"
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", "m1", key))).getBoolean("ok"),
-        )
-        fun oldSettings() = JSONObject()
-            .put("version", 1)
-            .put("base_url", "https://api.example.com/v1")
-            .put("model", "m1")
-            .put("api_key", key)
-
-        writePlaintext(oldSettings())
-        assertSummary(store, "https://api.example.com/v1", "m1")
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        for (value in listOf("false", 0, 1, JSONObject.NULL, JSONArray(), JSONObject())) {
-            writePlaintext(oldSettings().put("stream_enabled", value))
-            assertSummary(store, "https://api.example.com/v1", "m1")
-            assertTrue(store.snapshot()!!.streamEnabled)
-            assertEquals(key, store.snapshot()!!.apiKey)
-        }
-
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", "m1"))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = true)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertEquals(key, store.snapshot()!!.apiKey)
-        assertTrue(
-            JSONObject(
-                store.save(streamRequest("https://api.example.com/v1", "m1", false)),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
-        assertFalse(store.snapshot()!!.streamEnabled)
-    }
-
-    @Test
-    fun invalidStreamEnabledRequestsLeaveSettingsUnchanged() {
-        val store = store()
-        val key = "sk-invalid-stream-3333"
-        assertTrue(
-            JSONObject(
-                store.save(streamRequest("https://api.example.com/v1", "m1", false, key)),
-            ).getBoolean("ok"),
-        )
-        val before = settingsFile.readBytes()
-        val invalid = listOf(
-            streamRequest("https://api.example.com/v1", "m1", "false"),
-            streamRequest("https://api.example.com/v1", "m1", 0),
-            streamRequest("https://api.example.com/v1", "m1", 1),
-            streamRequest("https://api.example.com/v1", "m1", JSONArray()),
-            streamRequest("https://api.example.com/v1", "m1", JSONObject()),
-            streamRequest("https://api.example.com/v1", "m1", null),
-        )
-        for (json in invalid) {
-            val result = JSONObject(store.save(json))
-            assertFalse("expected invalid for $json", result.getBoolean("ok"))
-            assertEquals("invalid", result.getString("error"))
-        }
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertEquals(key, store.snapshot()!!.apiKey)
-    }
-
-    @Test
-    fun streamEnabledWriteFailureKeepsOldFile() {
-        var failWrites = false
-        val store = store { target, bytes ->
-            if (failWrites) throw IOException("disk full")
-            writeSettingsAtomically(target, bytes)
-        }
-        val key = "sk-stream-failure-4444"
-        assertTrue(
-            JSONObject(
-                store.save(streamRequest("https://api.example.com/v1", "m1", false, key)),
-            ).getBoolean("ok"),
-        )
-        val before = settingsFile.readBytes()
-
-        failWrites = true
-        assertEquals(
-            "storage",
-            saveError(store, streamRequest("https://api.example.com/v1", "m1", true)),
-        )
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        failWrites = false
-        cipher.failNextEncrypt = true
-        assertEquals(
-            "storage",
-            saveError(store, streamRequest("https://api.example.com/v1", "m1", true)),
-        )
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = false)
-
-        assertTrue(
-            JSONObject(
-                store.save(streamRequest("https://api.example.com/v1", "m1", true)),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "m1", streamEnabled = true)
-        assertTrue(store.snapshot()!!.streamEnabled)
-    }
-
-    @Test
-    fun combinedStreamAndEffortSettingsRoundTrip() {
-        val store = store()
-        val key = "sk-combined-7777"
-        val targetBase = "https://api.deepseek.com"
-        val targetModel = "deepseek-flash"
-        assertTrue(JSONObject(store.save(request(targetBase, targetModel, key))).getBoolean("ok"))
-        assertSummary(store, targetBase, targetModel)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertNull(store.snapshot()!!.reasoningEffort)
-
-        val combined = JSONObject(
-            store.save(
-                combinedRequest(
-                    targetBase,
-                    targetModel,
-                    reasoningEffort = "high",
-                    streamEnabled = false,
+        val ok = saveOk(
+            seeded,
+            saveRequest(
+                5,
+                roleDraft(
+                    id = 1,
+                    name = "  阿禾  ",
+                    avatar = "star",
+                    rolePrompt = "",
+                    model = "deepseek-flash",
+                    reasoningEffort = JSONObject.NULL,
+                    service = serviceExisting(1),
                 ),
             ),
         )
-        assertTrue(combined.getBoolean("ok"))
-        val combinedSummary = combined.getJSONObject("summary")
-        assertEquals(
-            setOf("state", "baseUrl", "model", "hasKey", "reasoningEffort", "streamEnabled", "rolePrompt"),
-            combinedSummary.keySet(),
-        )
-        assertEquals("high", combinedSummary.getString("reasoningEffort"))
-        assertFalse(combinedSummary.getBoolean("streamEnabled"))
-        assertEquals("", combinedSummary.getString("rolePrompt"))
-        assertSummary(store, targetBase, targetModel, reasoningEffort = "high", streamEnabled = false)
-        assertEquals("high", store.snapshot()!!.reasoningEffort)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        val storedCombined = JSONObject(cipher.plaintexts.last())
-        assertEquals("high", storedCombined.getString("reasoning_effort"))
-        assertFalse(storedCombined.getBoolean("stream_enabled"))
-
-        // streamEnabled 缺省保留 false；档位改为 low。
-        assertTrue(
-            JSONObject(
-                store.save(combinedRequest(targetBase, targetModel, reasoningEffort = "low")),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, targetBase, targetModel, reasoningEffort = "low", streamEnabled = false)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertEquals("low", store.snapshot()!!.reasoningEffort)
-
-        // 档位缺省保留 low；显式 streamEnabled=true 覆盖。
-        assertTrue(
-            JSONObject(store.save(combinedRequest(targetBase, targetModel, streamEnabled = true))).getBoolean("ok"),
-        )
-        assertSummary(store, targetBase, targetModel, reasoningEffort = "low", streamEnabled = true)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertEquals("low", store.snapshot()!!.reasoningEffort)
-
-        // 显式最高档；streamEnabled 保持 true。
-        assertTrue(
-            JSONObject(store.save(combinedRequest(targetBase, targetModel, reasoningEffort = "max"))).getBoolean("ok"),
-        )
-        assertSummary(store, targetBase, targetModel, reasoningEffort = "max", streamEnabled = true)
-        assertEquals("max", store.snapshot()!!.reasoningEffort)
-        assertTrue(store.snapshot()!!.streamEnabled)
-
-        // 显式清空档位并关闭流式。
-        assertTrue(
-            JSONObject(
-                store.save(
-                    combinedRequest(
-                        targetBase,
-                        targetModel,
-                        reasoningEffort = null,
-                        streamEnabled = false,
-                    ),
-                ),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, targetBase, targetModel, streamEnabled = false)
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertFalse(JSONObject(cipher.plaintexts.last()).has("reasoning_effort"))
-
-        // 换源：档位回默认、streamEnabled 保留、新源密钥生效。
-        assertTrue(
-            JSONObject(
-                store.save(
-                    combinedRequest(
-                        targetBase,
-                        targetModel,
-                        reasoningEffort = "high",
-                        streamEnabled = true,
-                    ),
-                ),
-            ).getBoolean("ok"),
-        )
-        val key2 = "sk-combined-8888"
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", "deepseek-flash", key2))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "deepseek-flash", streamEnabled = true)
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertEquals(key2, store.snapshot()!!.apiKey)
-
-        // 回到目标显式设置档位/关闭流式，再换模型：档位重置、流式开关保留。
-        assertTrue(
-            JSONObject(
-                store.save(
-                    combinedRequest(
-                        targetBase,
-                        targetModel,
-                        apiKey = key2,
-                        reasoningEffort = "low",
-                        streamEnabled = false,
-                    ),
-                ),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, targetBase, targetModel, reasoningEffort = "low", streamEnabled = false)
-        assertTrue(
-            JSONObject(store.save(request(targetBase, "deepseek-v4-flash"))).getBoolean("ok"),
-        )
-        assertSummary(store, targetBase, "deepseek-v4-flash", streamEnabled = false)
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertEquals(key2, store.snapshot()!!.apiKey)
-        assertFalse(store.summary().contains(key2))
+        assertEquals(6, ok.getLong("settingsVersion"))
+        assertEquals("阿禾", roleSummary(ok, 1).getString("name"))
+        assertEquals("star", roleSummary(ok, 1).getString("avatar"))
+        assertEquals(1L, ok.getLong("selectedRoleId"))
     }
 
     @Test
-    fun combinedOldSettingsAndInvalidValuesKeepConfigAndKey() {
-        val store = store()
-        val key = "sk-combined-old-9999"
-        val base = "https://api.deepseek.com"
-        val model = "deepseek-flash"
-        assertTrue(JSONObject(store.save(request(base, model, key))).getBoolean("ok"))
-        fun baseJson() = JSONObject()
-            .put("version", 1)
-            .put("base_url", base)
-            .put("model", model)
-            .put("api_key", key)
-
-        // 旧文件缺两个可选字段：streamEnabled=true、档位未设置。
-        writePlaintext(baseJson())
-        assertSummary(store, base, model)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 只有 #8 流式字段（关闭），缺档位。
-        writePlaintext(baseJson().put("stream_enabled", false))
-        assertSummary(store, base, model, streamEnabled = false)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 只有 #10 档位（max），缺流式字段：流式默认开启。
-        writePlaintext(baseJson().put("reasoning_effort", "max"))
-        assertSummary(store, base, model, reasoningEffort = "max", streamEnabled = true)
-        assertEquals("max", store.snapshot()!!.reasoningEffort)
-        assertTrue(store.snapshot()!!.streamEnabled)
-
-        // 两个字段同时非法：按各自默认值读取，配置与密钥保留。
-        writePlaintext(baseJson().put("stream_enabled", "yes").put("reasoning_effort", "none"))
-        assertSummary(store, base, model)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 非目标配置即使存量档位有效也不生效；流式开关仍读取。
+    fun saveRejectsServiceKeyModelReasoningStreamAndPromptErrorsInOrder() {
         writePlaintext(
-            JSONObject()
-                .put("version", 1)
-                .put("base_url", "https://api.example.com/v1")
-                .put("model", model)
-                .put("api_key", key)
-                .put("stream_enabled", false)
-                .put("reasoning_effort", "high"),
-        )
-        assertSummary(store, "https://api.example.com/v1", model, streamEnabled = false)
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 旧/非法存量仍可保存，缺省保留合法读取值并沿用密钥。
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", model))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", model, streamEnabled = false)
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals(key, store.snapshot()!!.apiKey)
-        assertTrue(
-            JSONObject(
-                store.save(
-                    combinedRequest(
-                        base,
-                        model,
-                        apiKey = key,
-                        reasoningEffort = "max",
-                        streamEnabled = true,
-                    ),
+            v2Json(
+                version = 7,
+                selected = 1,
+                roles = listOf(
+                    storedRole(0, serviceId = 1),
+                    storedRole(1, "阿禾", "moon", serviceId = 2),
                 ),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, base, model, reasoningEffort = "max", streamEnabled = true)
-        assertEquals("max", store.snapshot()!!.reasoningEffort)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertEquals(key, store.snapshot()!!.apiKey)
-    }
-
-    @Test
-    fun combinedSaveFailureKeepsOldFileAndBothFields() {
-        var failWrites = false
-        val store = store { target, bytes ->
-            if (failWrites) throw IOException("disk full")
-            writeSettingsAtomically(target, bytes)
-        }
-        val key = "sk-combined-failure-0000"
-        val base = "https://api.deepseek.com"
-        val model = "deepseek-flash"
-        assertTrue(
-            JSONObject(
-                store.save(
-                    combinedRequest(
-                        base,
-                        model,
-                        apiKey = key,
-                        reasoningEffort = "high",
-                        streamEnabled = true,
-                    ),
+                services = listOf(
+                    storedService(1, "https://api.deepseek.com", "sk-official"),
+                    storedService(2, "https://api.example.com/v1", "sk-custom"),
                 ),
-            ).getBoolean("ok"),
+            ),
         )
+        val store = store()
         val before = settingsFile.readBytes()
 
-        failWrites = true
         assertEquals(
-            "storage",
+            "service_not_found",
+            saveError(store, saveRequest(7, roleDraft(id = 1, name = "阿禾", avatar = "moon", service = serviceExisting(9)))),
+        )
+        assertEquals(
+            "service_duplicate",
             saveError(
                 store,
-                combinedRequest(base, model, reasoningEffort = "max", streamEnabled = false),
+                saveRequest(
+                    7,
+                    roleDraft(
+                        id = 1,
+                        name = "阿禾",
+                        avatar = "moon",
+                        service = serviceNew("https://API.DEEPSEEK.COM:443/", "sk-new"),
+                    ),
+                ),
             ),
         )
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, base, model, reasoningEffort = "high", streamEnabled = true)
-        assertEquals("high", store.snapshot()!!.reasoningEffort)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        failWrites = false
-        cipher.failNextEncrypt = true
         assertEquals(
-            "storage",
+            "service_duplicate",
             saveError(
                 store,
-                combinedRequest(base, model, reasoningEffort = "low", streamEnabled = false),
+                saveRequest(
+                    7,
+                    roleDraft(
+                        id = 1,
+                        name = "阿禾",
+                        avatar = "moon",
+                        service = serviceNew("https://api.deepseek.com/", apiKey = JSONObject.NULL),
+                    ),
+                ),
             ),
         )
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, base, model, reasoningEffort = "high", streamEnabled = true)
-
-        assertTrue(
-            JSONObject(
-                store.save(
-                    combinedRequest(base, model, reasoningEffort = "max", streamEnabled = false),
+        assertEquals(
+            "invalid",
+            saveError(
+                store,
+                saveRequest(
+                    7,
+                    roleDraft(
+                        id = 1,
+                        name = "阿禾",
+                        avatar = "moon",
+                        service = serviceNew("http://api.example.com/v2", "sk-new"),
+                    ),
                 ),
-            ).getBoolean("ok"),
+            ),
         )
-        assertSummary(store, base, model, reasoningEffort = "max", streamEnabled = false)
-        assertEquals("max", store.snapshot()!!.reasoningEffort)
-        assertFalse(store.snapshot()!!.streamEnabled)
-    }
-
-    @Test
-    fun rolePromptRoundTripsTrimsClearsAndSurvivesModelAndSourceChanges() {
-        val store = store()
-        val key = "sk-role-secret-1111"
-        val first = JSONObject(
-            store.save(request("https://api.example.com/v1", "m1", key)),
-        )
-        assertTrue(first.getBoolean("ok"))
-        val firstSummary = first.getJSONObject("summary")
-        assertEquals(
-            setOf("state", "baseUrl", "model", "hasKey", "streamEnabled", "rolePrompt"),
-            firstSummary.keySet(),
-        )
-        assertEquals("", firstSummary.getString("rolePrompt"))
-        assertSummary(store, "https://api.example.com/v1", "m1")
-        assertEquals("", store.snapshot()!!.rolePrompt)
-        val stored = JSONObject(cipher.plaintexts.last())
-        assertEquals(1, stored.getInt("version"))
-        assertEquals("https://api.example.com/v1", stored.getString("base_url"))
-        assertEquals("m1", stored.getString("model"))
-        assertEquals("", stored.getString("role_prompt"))
-        assertEquals(1, cipher.generations)
-
-        assertTrue(
-            JSONObject(
-                store.save(roleRequest("https://api.example.com/v1", "m1", "  第一行\n  第二行  ")),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "第一行\n  第二行")
-        assertEquals("第一行\n  第二行", store.snapshot()!!.rolePrompt)
-        assertEquals("第一行\n  第二行", JSONObject(cipher.plaintexts.last()).getString("role_prompt"))
-        assertEquals(key, store.snapshot()!!.apiKey)
-        assertEquals(1, cipher.generations)
-        assertFalse(store.summary().contains(key))
-        assertFalse(store.summary().contains("apiKey"))
-
-        // 缺省保留；同源换路径/模型不改变角色，密钥沿用。
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v2", "m2"))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v2", "m2", rolePrompt = "第一行\n  第二行")
-        assertEquals("第一行\n  第二行", store.snapshot()!!.rolePrompt)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 显式空串清空。
-        assertTrue(
-            JSONObject(store.save(roleRequest("https://api.example.com/v2", "m2", ""))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v2", "m2")
-        assertEquals("", store.snapshot()!!.rolePrompt)
-        assertEquals("", JSONObject(cipher.plaintexts.last()).getString("role_prompt"))
-
-        // 显式 null 清空。
-        assertTrue(
-            JSONObject(store.save(roleRequest("https://api.example.com/v2", "m2", "保留"))).getBoolean("ok"),
-        )
-        assertTrue(
-            JSONObject(store.save(roleRequest("https://api.example.com/v2", "m2", null))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v2", "m2")
-        assertEquals("", store.snapshot()!!.rolePrompt)
-
-        // 全空白视为清空，不报错。
-        assertTrue(
-            JSONObject(store.save(roleRequest("https://api.example.com/v2", "m2", " \n\t "))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v2", "m2")
-        assertEquals("", store.snapshot()!!.rolePrompt)
-
-        // 换源（新密钥）时缺省仍保留角色。
-        assertTrue(
-            JSONObject(store.save(roleRequest("https://api.example.com/v2", "m2", "保留角色"))).getBoolean("ok"),
-        )
-        val key2 = "sk-role-secret-2222"
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com:8443/v3", "m3", key2))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com:8443/v3", "m3", rolePrompt = "保留角色")
-        assertEquals("保留角色", store.snapshot()!!.rolePrompt)
-        assertEquals(key2, store.snapshot()!!.apiKey)
-    }
-
-    @Test
-    fun rolePromptLengthAndControlValidation() {
-        val store = store()
-        val key = "sk-role-boundary-3333"
-        assertTrue(
-            JSONObject(
-                store.save(roleRequest("https://api.example.com/v1", "m1", "旧角色", key)),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "旧角色")
-
-        val exact = "你".repeat(ChatRules.MAX_ROLE_CHARS)
-        assertTrue(
-            JSONObject(
-                store.save(roleRequest("https://api.example.com/v1", "m1", "  $exact  ")),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = exact)
-        assertEquals(exact, store.snapshot()!!.rolePrompt)
-        val beforeTooLong = settingsFile.readBytes()
-
-        assertEquals(
-            "role_too_long",
-            saveError(store, roleRequest("https://api.example.com/v1", "m1", "你".repeat(2001))),
-        )
-        assertTrue(beforeTooLong.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = exact)
-
-        val emoji = "😀".repeat(ChatRules.MAX_ROLE_CHARS)
-        assertTrue(
-            JSONObject(store.save(roleRequest("https://api.example.com/v1", "m1", emoji))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = emoji)
-        assertEquals(emoji, store.snapshot()!!.rolePrompt)
-        val beforeEmojiTooLong = settingsFile.readBytes()
-        assertEquals(
-            "role_too_long",
-            saveError(store, roleRequest("https://api.example.com/v1", "m1", emoji + "😀")),
-        )
-        assertTrue(beforeEmojiTooLong.contentEquals(settingsFile.readBytes()))
-
-        // 全空白 >2000 仍清空，而不是 role_too_long。
-        assertTrue(
-            JSONObject(
-                store.save(roleRequest("https://api.example.com/v1", "m1", " ".repeat(2001))),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "m1")
-        assertEquals("", store.snapshot()!!.rolePrompt)
-
-        // 恢复已知角色，验证控制字符拒绝且旧文件不变。
-        assertTrue(
-            JSONObject(store.save(roleRequest("https://api.example.com/v1", "m1", "已知角色"))).getBoolean("ok"),
-        )
-        val beforeBad = settingsFile.readBytes()
-        for (bad in listOf(
-            "\u0000",
-            "a\u0000b",
-            "a\u0001b",
-            "a\u0008b",
-            "a\u000Bb",
-            "a\u000Cb",
-            "a\u007Fb",
-            "a\u0085b",
-            "a\u009Fb",
-            "a\u001Cb",
-            "  \u0000  ",
+        for (newService in listOf(
+            serviceNew("https://api.example.com/v2", JSONObject.NULL, JSONObject.NULL),
+            serviceNew("https://api.example.com/v2", "   ", JSONObject.NULL),
+            serviceNew("https://api.example.com/v2", JSONObject.NULL, 9L),
+            serviceNew("https://api.example.com/v2", JSONObject.NULL, 1L),
         )) {
             assertEquals(
-                "bad role: $bad",
-                "role_invalid",
-                saveError(store, roleRequest("https://api.example.com/v1", "m1", bad)),
+                "key_required",
+                saveError(store, saveRequest(7, roleDraft(id = 1, name = "阿禾", avatar = "moon", service = newService))),
             )
-            assertTrue(beforeBad.contentEquals(settingsFile.readBytes()))
         }
-        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "已知角色")
-        assertEquals("已知角色", store.snapshot()!!.rolePrompt)
         assertEquals(
-            "role_too_long",
+            "invalid",
             saveError(
                 store,
-                roleRequest("https://api.example.com/v1", "m1", "a".repeat(2000) + "\u0000"),
+                saveRequest(
+                    7,
+                    roleDraft(
+                        id = 1,
+                        name = "阿禾",
+                        avatar = "moon",
+                        service = serviceNew("https://api.example.com/v2", "k".repeat(4097)),
+                    ),
+                ),
             ),
         )
         assertEquals(
-            "role_invalid",
+            "service_not_found",
             saveError(
                 store,
-                roleRequest("https://api.example.com/v1", "m1", "a".repeat(1999) + "\u0000"),
+                saveRequest(
+                    7,
+                    roleDraft(id = 1, name = "阿禾", avatar = "moon", service = serviceExisting(2)),
+                    updateServiceKey = updateKey(9, "sk-new"),
+                ),
             ),
         )
-        assertTrue(beforeBad.contentEquals(settingsFile.readBytes()))
-
-        // 合法的换行/CR/制表符保留。
-        assertTrue(
-            JSONObject(
-                store.save(roleRequest("https://api.example.com/v1", "m1", "line1\r\n\tline2")),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "line1\r\n\tline2")
-    }
-
-    @Test
-    fun rolePromptValidationOrderWithFieldsAndKeyRules() {
-        val store = store()
-        val key = "sk-role-order-4444"
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", "m1", key))).getBoolean("ok"),
-        )
-        val before = settingsFile.readBytes()
-        val tooLong = "a".repeat(2001)
-        val invalidControl = "bad\u0000role"
-
-        // 基础地址、模型、API Key 格式错误先于角色错误。
+        for (badKey in listOf(JSONObject.NULL, "", "   ")) {
+            assertEquals(
+                "key_required",
+                saveError(
+                    store,
+                    saveRequest(
+                        7,
+                        roleDraft(id = 1, name = "阿禾", avatar = "moon", service = serviceExisting(2)),
+                        updateServiceKey = updateKey(1, badKey),
+                    ),
+                ),
+            )
+        }
         assertEquals(
-            "invalid",
-            saveError(store, roleRequest("http://api.example.com/v1", "m1", tooLong, key)),
+            "key_required",
+            saveError(
+                store,
+                saveRequest(
+                    7,
+                    roleDraft(id = 1, name = "阿禾", avatar = "moon", service = serviceExisting(2)),
+                    updateServiceKey = updateKey(1, missing),
+                ),
+            ),
         )
         assertEquals(
             "invalid",
-            saveError(store, roleRequest("https://api.example.com/v1", "", invalidControl, key)),
+            saveError(
+                store,
+                saveRequest(
+                    7,
+                    roleDraft(id = 1, name = "阿禾", avatar = "moon", service = serviceExisting(2)),
+                    updateServiceKey = updateKey(1, "bad\nkey"),
+                ),
+            ),
         )
-        assertEquals(
-            "invalid",
-            saveError(store, roleRequest("https://api.example.com/v1", "m1", tooLong, "bad\nkey")),
-        )
-
-        // 换源/缺失密钥的 key_required 先于角色错误。
-        assertEquals(
-            "key_required",
-            saveError(store, roleRequest("https://other.example/v1", "m1", tooLong)),
-        )
-        assertEquals(
-            "key_required",
-            saveError(store, roleRequest("https://other.example/v1", "m1", invalidControl)),
-        )
-        val missingStore = ChatSettingsStore(temp.newFolder(), cipher)
-        assertEquals(
-            "key_required",
-            saveError(missingStore, roleRequest("https://api.example.com/v1", "m1", tooLong)),
-        )
-        assertEquals(
-            "key_required",
-            saveError(missingStore, roleRequest("https://api.example.com/v1", "m1", invalidControl)),
-        )
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-
-        // 密钥规则通过后才返回角色错误码。
-        assertEquals(
-            "role_too_long",
-            saveError(store, roleRequest("https://api.example.com/v1", "m1", tooLong)),
-        )
-        assertEquals(
-            "role_invalid",
-            saveError(store, roleRequest("https://api.example.com/v1", "m1", invalidControl)),
-        )
-        for (value in listOf(1, true, JSONArray(), JSONObject())) {
+        for (badModel in listOf("", " ", "a".repeat(201), "bad\nmodel")) {
             assertEquals(
                 "invalid",
-                saveError(store, roleRequest("https://api.example.com/v1", "m1", value)),
-            )
-        }
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, "https://api.example.com/v1", "m1")
-        assertEquals(key, store.snapshot()!!.apiKey)
-    }
-
-    @Test
-    fun oldAndInvalidStoredRolePromptIsIgnoredAndKeepsKey() {
-        val store = store()
-        val key = "sk-old-role-5555"
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", "m1", key))).getBoolean("ok"),
-        )
-        fun writePlaintext(json: JSONObject) {
-            val sealed = cipher.encrypt(
-                json.toString().toByteArray(Charsets.UTF_8),
-                "com.jerry.mina.chat.settings:v1".toByteArray(Charsets.UTF_8),
-                requireExistingKey = true,
-            )
-            settingsFile.writeBytes("MCS1".toByteArray(Charsets.US_ASCII) + byteArrayOf(1) + sealed)
-        }
-        fun baseSettings() = JSONObject()
-            .put("version", 1)
-            .put("base_url", "https://api.example.com/v1")
-            .put("model", "m1")
-            .put("api_key", key)
-
-        writePlaintext(baseSettings())
-        assertSummary(store, "https://api.example.com/v1", "m1")
-        assertEquals("", store.snapshot()!!.rolePrompt)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 合法存量角色按同一规则裁剪后读取。
-        writePlaintext(baseSettings().put("role_prompt", "  旧角色  "))
-        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "旧角色")
-        assertEquals("旧角色", store.snapshot()!!.rolePrompt)
-
-        val invalidStored = listOf(
-            JSONObject.NULL,
-            1,
-            true,
-            JSONArray(),
-            JSONObject(),
-            "a".repeat(2001),
-            "bad\u0000role",
-            " ".repeat(2001),
-        )
-        for (value in invalidStored) {
-            writePlaintext(baseSettings().put("role_prompt", value))
-            assertSummary(store, "https://api.example.com/v1", "m1")
-            assertEquals("", store.snapshot()!!.rolePrompt)
-            assertEquals(key, store.snapshot()!!.apiKey)
-        }
-
-        // 旧/非法存量配置仍可保存并沿用密钥；缺省角色保持为空。
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", "m1"))).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "m1")
-        assertEquals("", store.snapshot()!!.rolePrompt)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 非法存量之后仍可正常设置角色。
-        assertTrue(
-            JSONObject(
-                store.save(roleRequest("https://api.example.com/v1", "m1", "新角色")),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "新角色")
-        assertEquals("新角色", store.snapshot()!!.rolePrompt)
-        assertEquals(key, store.snapshot()!!.apiKey)
-    }
-
-    @Test
-    fun rolePromptWriteFailureKeepsOldFile() {
-        var failWrites = false
-        val store = store { target, bytes ->
-            if (failWrites) throw IOException("disk full")
-            writeSettingsAtomically(target, bytes)
-        }
-        val key = "sk-role-failure-6666"
-        assertTrue(
-            JSONObject(
-                store.save(roleRequest("https://api.example.com/v1", "m1", "旧角色", key)),
-            ).getBoolean("ok"),
-        )
-        val before = settingsFile.readBytes()
-
-        failWrites = true
-        assertEquals(
-            "storage",
-            saveError(store, roleRequest("https://api.example.com/v1", "m1", "新角色")),
-        )
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "旧角色")
-        assertEquals("旧角色", store.snapshot()!!.rolePrompt)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        failWrites = false
-        cipher.failNextEncrypt = true
-        assertEquals(
-            "storage",
-            saveError(store, roleRequest("https://api.example.com/v1", "m1", "新角色")),
-        )
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "旧角色")
-
-        assertTrue(
-            JSONObject(
-                store.save(roleRequest("https://api.example.com/v1", "m1", "新角色")),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, "https://api.example.com/v1", "m1", rolePrompt = "新角色")
-        assertEquals("新角色", store.snapshot()!!.rolePrompt)
-    }
-
-    @Test
-    fun threeSettingsRoundTripDefaultsPreserveAndResetOnSourceModelChange() {
-        val store = store()
-        val key = "sk-three-0001"
-        val targetBase = "https://api.deepseek.com"
-        val targetModel = "deepseek-flash"
-
-        // 默认：stream=true、档位未设置、角色为空；摘要不含密钥。
-        assertTrue(JSONObject(store.save(request(targetBase, targetModel, key))).getBoolean("ok"))
-        assertSummary(store, targetBase, targetModel)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals("", store.snapshot()!!.rolePrompt)
-        assertEquals(1, cipher.generations)
-
-        // 角色单独设置，其他缺省字段保持旧值。
-        assertTrue(
-            JSONObject(
-                store.save(
-                    combinedRequest(targetBase, targetModel, rolePrompt = "  温和\n  简洁  "),
+                saveError(
+                    store,
+                    saveRequest(
+                        7,
+                        roleDraft(
+                            id = 1,
+                            name = "阿禾",
+                            avatar = "moon",
+                            model = badModel,
+                            service = serviceExisting(2),
+                        ),
+                    ),
                 ),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, targetBase, targetModel, rolePrompt = "温和\n  简洁")
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals("温和\n  简洁", store.snapshot()!!.rolePrompt)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 档位+关闭流式，角色缺省保留。
-        val combined = JSONObject(
-            store.save(
-                combinedRequest(
-                    targetBase,
-                    targetModel,
-                    reasoningEffort = "high",
-                    streamEnabled = false,
+            )
+        }
+        for (badEffort in listOf("super", "", "high")) {
+            assertEquals(
+                "invalid",
+                saveError(
+                    store,
+                    saveRequest(
+                        7,
+                        roleDraft(
+                            id = 1,
+                            name = "阿禾",
+                            avatar = "moon",
+                            model = "custom-model",
+                            reasoningEffort = badEffort,
+                            service = serviceExisting(2),
+                        ),
+                    ),
+                ),
+            )
+        }
+        assertEquals(
+            "invalid",
+            saveError(
+                store,
+                saveRequest(
+                    7,
+                    roleDraft(
+                        id = 1,
+                        name = "阿禾",
+                        avatar = "moon",
+                        model = "deepseek-flash",
+                        reasoningEffort = missing,
+                        service = serviceExisting(1),
+                    ),
                 ),
             ),
         )
-        assertTrue(combined.getBoolean("ok"))
-        val summary = combined.getJSONObject("summary")
-        assertEquals(
-            setOf("state", "baseUrl", "model", "hasKey", "reasoningEffort", "streamEnabled", "rolePrompt"),
-            summary.keySet(),
-        )
-        assertEquals("high", summary.getString("reasoningEffort"))
-        assertFalse(summary.getBoolean("streamEnabled"))
-        assertEquals("温和\n  简洁", summary.getString("rolePrompt"))
-        assertSummary(
-            store,
-            targetBase,
-            targetModel,
-            reasoningEffort = "high",
-            streamEnabled = false,
-            rolePrompt = "温和\n  简洁",
-        )
-        val stored = JSONObject(cipher.plaintexts.last())
-        assertEquals("high", stored.getString("reasoning_effort"))
-        assertFalse(stored.getBoolean("stream_enabled"))
-        assertEquals("温和\n  简洁", stored.getString("role_prompt"))
-        assertEquals(key, store.snapshot()!!.apiKey)
-        assertFalse(store.summary().contains(key))
-
-        // 显式清空档位，不影响流式与角色。
-        assertTrue(
-            JSONObject(
-                store.save(
-                    combinedRequest(targetBase, targetModel, reasoningEffort = null),
-                ),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, targetBase, targetModel, streamEnabled = false, rolePrompt = "温和\n  简洁")
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertEquals("温和\n  简洁", store.snapshot()!!.rolePrompt)
-
-        // 显式清空角色，不影响流式；档位保持未设置。
-        assertTrue(
-            JSONObject(
-                store.save(combinedRequest(targetBase, targetModel, rolePrompt = null)),
-            ).getBoolean("ok"),
-        )
-        assertSummary(store, targetBase, targetModel, streamEnabled = false)
-        assertEquals("", store.snapshot()!!.rolePrompt)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertNull(store.snapshot()!!.reasoningEffort)
-
-        // 显式打开流式并设最高档、设置角色。
-        assertTrue(
-            JSONObject(
-                store.save(
-                    combinedRequest(
-                        targetBase,
-                        targetModel,
-                        reasoningEffort = "max",
-                        streamEnabled = true,
-                        rolePrompt = "新角色",
+        for (badStream in listOf("yes", JSONObject.NULL)) {
+            assertEquals(
+                "invalid",
+                saveError(
+                    store,
+                    saveRequest(
+                        7,
+                        roleDraft(id = 1, name = "阿禾", avatar = "moon", service = serviceExisting(2)),
+                        streamEnabled = badStream,
                     ),
                 ),
-            ).getBoolean("ok"),
-        )
-        assertSummary(
-            store,
-            targetBase,
-            targetModel,
-            reasoningEffort = "max",
-            streamEnabled = true,
-            rolePrompt = "新角色",
-        )
-
-        // 换源到非目标：档位重置、流式与角色保留、新源密钥生效。
-        val key2 = "sk-three-0002"
-        assertTrue(
-            JSONObject(
-                store.save(request("https://api.example.com/v1", "deepseek-flash", key2)),
-            ).getBoolean("ok"),
-        )
-        assertSummary(
-            store,
-            "https://api.example.com/v1",
-            "deepseek-flash",
-            streamEnabled = true,
-            rolePrompt = "新角色",
-        )
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertEquals("新角色", store.snapshot()!!.rolePrompt)
-        assertEquals(key2, store.snapshot()!!.apiKey)
-        assertFalse(store.summary().contains(key2))
-
-        // 回到目标并设置档位/关闭流式/角色，再换模型：档位重置，流式与角色保留。
-        assertTrue(
-            JSONObject(
-                store.save(
-                    combinedRequest(
-                        targetBase,
-                        targetModel,
-                        apiKey = key2,
-                        reasoningEffort = "low",
-                        streamEnabled = false,
-                        rolePrompt = " 保留角色 ",
-                    ),
-                ),
-            ).getBoolean("ok"),
-        )
-        assertSummary(
-            store,
-            targetBase,
-            targetModel,
-            reasoningEffort = "low",
-            streamEnabled = false,
-            rolePrompt = "保留角色",
-        )
-        assertTrue(
-            JSONObject(store.save(request(targetBase, "deepseek-v4-flash"))).getBoolean("ok"),
-        )
-        assertSummary(
-            store,
-            targetBase,
-            "deepseek-v4-flash",
-            streamEnabled = false,
-            rolePrompt = "保留角色",
-        )
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertEquals("保留角色", store.snapshot()!!.rolePrompt)
-        assertEquals(key2, store.snapshot()!!.apiKey)
-    }
-
-    @Test
-    fun threeSettingsLegacyAndInvalidStoredValuesKeepConfigAndKey() {
-        val store = store()
-        val key = "sk-three-old-0003"
-        val base = "https://api.deepseek.com"
-        val model = "deepseek-flash"
-        assertTrue(JSONObject(store.save(request(base, model, key))).getBoolean("ok"))
-        fun baseJson() = JSONObject()
-            .put("version", 1)
-            .put("base_url", base)
-            .put("model", model)
-            .put("api_key", key)
-
-        // 旧文件缺三项可选字段。
-        writePlaintext(baseJson())
-        assertSummary(store, base, model)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals("", store.snapshot()!!.rolePrompt)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 只含旧版流式与角色字段（缺档位）。
-        writePlaintext(baseJson().put("stream_enabled", false).put("role_prompt", "  旧角色  "))
-        assertSummary(store, base, model, streamEnabled = false, rolePrompt = "旧角色")
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals("旧角色", store.snapshot()!!.rolePrompt)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 三项字段都存在但值非法：分别按默认/空读取，保留配置密钥。
-        writePlaintext(
-            baseJson()
-                .put("stream_enabled", "yes")
-                .put("reasoning_effort", "none")
-                .put("role_prompt", "bad\u0000role"),
-        )
-        assertSummary(store, base, model)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertEquals("", store.snapshot()!!.rolePrompt)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 非目标存量：档位不生效，流式与角色照常读取。
-        writePlaintext(
-            JSONObject()
-                .put("version", 1)
-                .put("base_url", "https://api.example.com/v1")
-                .put("model", model)
-                .put("api_key", key)
-                .put("stream_enabled", false)
-                .put("reasoning_effort", "high")
-                .put("role_prompt", "非目标角色"),
-        )
-        assertSummary(
-            store,
-            "https://api.example.com/v1",
-            model,
-            streamEnabled = false,
-            rolePrompt = "非目标角色",
-        )
-        assertNull(store.snapshot()!!.reasoningEffort)
-        assertFalse(store.snapshot()!!.streamEnabled)
-        assertEquals("非目标角色", store.snapshot()!!.rolePrompt)
-        assertEquals(key, store.snapshot()!!.apiKey)
-
-        // 旧/非法存量后仍可保存并保留读取值与密钥。
-        assertTrue(
-            JSONObject(store.save(request("https://api.example.com/v1", model))).getBoolean("ok"),
-        )
-        assertSummary(
-            store,
-            "https://api.example.com/v1",
-            model,
-            streamEnabled = false,
-            rolePrompt = "非目标角色",
-        )
-        assertTrue(
-            JSONObject(
-                store.save(
-                    combinedRequest(
-                        base,
-                        model,
-                        apiKey = key,
-                        reasoningEffort = "max",
-                        streamEnabled = true,
-                        rolePrompt = "新角色",
-                    ),
-                ),
-            ).getBoolean("ok"),
-        )
-        assertSummary(
-            store,
-            base,
-            model,
-            reasoningEffort = "max",
-            streamEnabled = true,
-            rolePrompt = "新角色",
-        )
-        assertEquals(key, store.snapshot()!!.apiKey)
-    }
-
-    @Test
-    fun threeSettingsWriteFailureKeepsOldFile() {
-        var failWrites = false
-        val store = store { target, bytes ->
-            if (failWrites) throw IOException("disk full")
-            writeSettingsAtomically(target, bytes)
+            )
         }
-        val key = "sk-three-failure-0004"
-        val base = "https://api.deepseek.com"
-        val model = "deepseek-flash"
-        assertTrue(
-            JSONObject(
-                store.save(
-                    combinedRequest(
-                        base,
-                        model,
-                        apiKey = key,
-                        reasoningEffort = "high",
-                        streamEnabled = true,
-                        rolePrompt = "旧角色",
-                    ),
-                ),
-            ).getBoolean("ok"),
-        )
-        val before = settingsFile.readBytes()
-
-        failWrites = true
         assertEquals(
-            "storage",
+            "role_too_long",
             saveError(
                 store,
-                combinedRequest(
-                    base,
-                    model,
+                saveRequest(
+                    7,
+                    roleDraft(
+                        id = 1,
+                        name = "阿禾",
+                        avatar = "moon",
+                        rolePrompt = "x".repeat(2001),
+                        service = serviceExisting(2),
+                    ),
+                ),
+            ),
+        )
+        for (badPrompt in listOf(JSONObject.NULL, "bad\u0000prompt")) {
+            assertEquals(
+                "role_invalid",
+                saveError(
+                    store,
+                    saveRequest(
+                        7,
+                        roleDraft(
+                            id = 1,
+                            name = "阿禾",
+                            avatar = "moon",
+                            rolePrompt = badPrompt,
+                            service = serviceExisting(2),
+                        ),
+                    ),
+                ),
+            )
+        }
+        assertEquals(
+            "role_invalid",
+            saveError(
+                store,
+                saveRequest(
+                    7,
+                    roleDraft(id = 1, name = "阿禾", avatar = "moon", rolePrompt = missing, service = serviceExisting(2)),
+                ),
+            ),
+        )
+        assertEquals(
+            "invalid",
+            saveError(
+                store,
+                saveRequest(
+                    7,
+                    roleDraft(
+                        id = 1,
+                        name = "阿禾",
+                        avatar = "moon",
+                        rolePrompt = "x".repeat(2001),
+                        service = serviceExisting(2),
+                    ),
+                    streamEnabled = "yes",
+                ),
+            ),
+        )
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertEquals(7, summary(store).getLong("settingsVersion"))
+    }
+
+    @Test
+    fun createEditRoleSelectAndServiceKeyUpdatesAreAtomic() {
+        val store = seedDefaultConfiguredStore()
+        val created = saveOk(
+            store,
+            saveRequest(
+                1,
+                roleDraft(
+                    id = null,
+                    name = "😀".repeat(20),
+                    avatar = "star",
+                    rolePrompt = "甲设定",
+                    model = "deepseek-flash",
                     reasoningEffort = "max",
-                    streamEnabled = false,
-                    rolePrompt = "新角色",
+                    service = serviceExisting(1),
+                ),
+                streamEnabled = false,
+            ),
+        )
+        assertEquals(2, created.getLong("settingsVersion"))
+        assertEquals(1L, created.getLong("selectedRoleId"))
+        assertFalse(created.getBoolean("streamEnabled"))
+        assertEquals("甲设定", created.getString("selectedRolePrompt"))
+        assertEquals("max", roleSummary(created, 1).getString("reasoningEffort"))
+        assertEquals(1L, roleSummary(created, 1).getLong("serviceId"))
+        assertEquals(2, serviceSummary(created, 1).getInt("roleCount"))
+
+        val edited = saveOk(
+            store,
+            saveRequest(
+                2,
+                roleDraft(
+                    id = 1,
+                    name = "阿禾",
+                    avatar = "leaf",
+                    rolePrompt = "乙设定",
+                    model = "deepseek-flash",
+                    reasoningEffort = "low",
+                    service = serviceExisting(1),
                 ),
             ),
         )
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(
-            store,
-            base,
-            model,
-            reasoningEffort = "high",
-            streamEnabled = true,
-            rolePrompt = "旧角色",
-        )
-        assertEquals("high", store.snapshot()!!.reasoningEffort)
-        assertTrue(store.snapshot()!!.streamEnabled)
-        assertEquals("旧角色", store.snapshot()!!.rolePrompt)
-        assertEquals(key, store.snapshot()!!.apiKey)
+        assertEquals(3, edited.getLong("settingsVersion"))
+        assertEquals(1L, edited.getLong("selectedRoleId"))
+        assertEquals("阿禾", roleSummary(edited, 1).getString("name"))
+        assertEquals("leaf", roleSummary(edited, 1).getString("avatar"))
+        assertEquals("乙设定", edited.getString("selectedRolePrompt"))
+        assertEquals("low", roleSummary(edited, 1).getString("reasoningEffort"))
+        assertEquals(2, serviceSummary(edited, 1).getInt("roleCount"))
+        assertFalse(edited.getBoolean("streamEnabled"))
 
-        failWrites = false
+        val newServiceRole = saveOk(
+            store,
+            saveRequest(
+                3,
+                roleDraft(
+                    id = null,
+                    name = "小满",
+                    avatar = "sun",
+                    rolePrompt = "丙设定",
+                    model = "custom-model",
+                    reasoningEffort = JSONObject.NULL,
+                    service = serviceNew("https://api.example.com/v1", "sk-custom-key"),
+                ),
+            ),
+        )
+        assertEquals(4, newServiceRole.getLong("settingsVersion"))
+        assertEquals(2L, newServiceRole.getLong("selectedRoleId"))
+        assertEquals(3, newServiceRole.getJSONArray("roles").length())
+        assertEquals(2, newServiceRole.getJSONArray("services").length())
+        assertEquals(2L, roleSummary(newServiceRole, 2).getLong("serviceId"))
+        assertTrue(roleSummary(newServiceRole, 2).getBoolean("configured"))
+        assertEquals(2, serviceSummary(newServiceRole, 1).getInt("roleCount"))
+        assertEquals(1, serviceSummary(newServiceRole, 2).getInt("roleCount"))
+        assertEquals("https://api.example.com/v1", serviceSummary(newServiceRole, 2).getString("baseUrl"))
+        assertEquals("https://api.example.com", serviceSummary(newServiceRole, 2).getString("source"))
+        assertEquals(1, serviceSummary(newServiceRole, 2).getLong("credentialVersion"))
+        assertEquals("sk-custom-key", store.serviceSnapshot(2)!!.apiKey)
+
+        val withRotatedKey = saveOk(
+            store,
+            saveRequest(
+                4,
+                roleDraft(
+                    id = 2,
+                    name = "小满",
+                    avatar = "sun",
+                    rolePrompt = "丙设定",
+                    model = "custom-model",
+                    reasoningEffort = JSONObject.NULL,
+                    service = serviceExisting(2),
+                ),
+                updateServiceKey = updateKey(1, "sk-rotated"),
+            ),
+        )
+        assertEquals(5, withRotatedKey.getLong("settingsVersion"))
+        assertEquals(2L, withRotatedKey.getLong("selectedRoleId"))
+        assertEquals(2, serviceSummary(withRotatedKey, 1).getLong("credentialVersion"))
+        assertEquals(2, serviceSummary(withRotatedKey, 1).getInt("roleCount"))
+        assertEquals("sk-rotated", store.serviceSnapshot(1)!!.apiKey)
+        assertEquals(2, store.serviceSnapshot(1)!!.credentialVersion)
+        assertEquals("sk-custom-key", store.serviceSnapshot(2)!!.apiKey)
+        assertEquals("sk-custom-key", store.serviceSnapshot(2)!!.apiKey)
+        assertNull(store.serviceSnapshot(3))
+
+        val selected = selectOk(store, 1, 5)
+        assertEquals(6, selected.getLong("settingsVersion"))
+        assertEquals(1L, selected.getLong("selectedRoleId"))
+        assertEquals("乙设定", selected.getString("selectedRolePrompt"))
+        assertFalse(selected.getBoolean("streamEnabled"))
+        assertEquals("阿禾", roleSummary(selected, 1).getString("name"))
+        assertEquals("low", roleSummary(selected, 1).getString("reasoningEffort"))
+        assertEquals("stale", selectError(store, 2, 5))
+        assertEquals("role_not_found", selectError(store, 9, 6))
+        assertEquals(
+            "role_not_found",
+            saveError(
+                store,
+                saveRequest(
+                    6,
+                    roleDraft(id = 0, name = "mina", avatar = "sun", service = serviceExisting(1)),
+                ),
+            ),
+        )
+        assertEquals(
+            "stale",
+            saveError(
+                store,
+                saveRequest(
+                    5,
+                    roleDraft(id = 1, name = "新名", avatar = "moon", service = serviceExisting(1)),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun unconfiguredDefaultAllowsNoServiceAndConfiguredRoleCannotReturnToNone() {
+        writePlaintext(
+            v2Json(
+                version = 1,
+                selected = 0,
+                roles = listOf(storedRole(0, serviceId = null)),
+                services = emptyList(),
+            ),
+        )
+        val store = store()
+        val saved = saveOk(
+            store,
+            saveRequest(
+                1,
+                roleDraft(
+                    id = 0,
+                    name = "小满",
+                    avatar = "moon",
+                    rolePrompt = "默认设定",
+                    model = "deepseek-flash",
+                    reasoningEffort = JSONObject.NULL,
+                    service = serviceNone(),
+                ),
+            ),
+        )
+        assertEquals(2, saved.getLong("settingsVersion"))
+        assertEquals(0L, saved.getLong("selectedRoleId"))
+        assertEquals("小满", roleSummary(saved, 0).getString("name"))
+        assertTrue(roleSummary(saved, 0).isNull("serviceId"))
+        assertFalse(roleSummary(saved, 0).getBoolean("configured"))
+        assertEquals("默认设定", saved.getString("selectedRolePrompt"))
+        assertEquals(0, saved.getJSONArray("services").length())
+
+        val created = saveOk(
+            store,
+            saveRequest(
+                2,
+                roleDraft(
+                    id = null,
+                    name = "阿禾",
+                    avatar = "moon",
+                    service = serviceNew("https://api.example.com/v1", "sk-key"),
+                ),
+            ),
+        )
+        assertEquals(3, created.getLong("settingsVersion"))
+        assertEquals(1L, created.getLong("selectedRoleId"))
+        assertTrue(roleSummary(created, 0).isNull("serviceId"))
+        assertFalse(roleSummary(created, 0).getBoolean("configured"))
+        assertEquals(1, serviceSummary(created, 1).getInt("roleCount"))
+
+        assertEquals(
+            "service_required",
+            saveError(
+                store,
+                saveRequest(
+                    3,
+                    roleDraft(
+                        id = 1,
+                        name = "阿禾",
+                        avatar = "moon",
+                        service = serviceNone(),
+                    ),
+                ),
+            ),
+        )
+        val configuredDefault = saveOk(
+            store,
+            saveRequest(
+                3,
+                roleDraft(
+                    id = 1,
+                    name = "阿禾",
+                    avatar = "moon",
+                    service = serviceExisting(1),
+                ),
+            ),
+        )
+        assertEquals(4, configuredDefault.getLong("settingsVersion"))
+        val selectedDefault = selectOk(store, 0, 4)
+        assertEquals(5, selectedDefault.getLong("settingsVersion"))
+        val configured = saveOk(
+            store,
+            saveRequest(
+                5,
+                roleDraft(
+                    id = 0,
+                    name = "小满",
+                    avatar = "moon",
+                    rolePrompt = "默认设定",
+                    service = serviceExisting(1),
+                ),
+            ),
+        )
+        assertEquals(6, configured.getLong("settingsVersion"))
+        assertTrue(roleSummary(configured, 0).getBoolean("configured"))
+        assertEquals(
+            "service_required",
+            saveError(
+                store,
+                saveRequest(
+                    6,
+                    roleDraft(
+                        id = 0,
+                        name = "小满",
+                        avatar = "moon",
+                        rolePrompt = "默认设定",
+                        service = serviceNone(),
+                    ),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun serviceReuseCopiesKeyAndIsIndependentFromSourceUpdates() {
+        writePlaintext(
+            v2Json(
+                version = 1,
+                selected = 0,
+                roles = listOf(storedRole(0, serviceId = 1)),
+                services = listOf(storedService(1, "https://api.deepseek.com", "sk-source-key", 1)),
+            ),
+        )
+        val store = store()
+        val created = saveOk(
+            store,
+            saveRequest(
+                1,
+                roleDraft(
+                    id = null,
+                    name = "阿禾",
+                    avatar = "moon",
+                    service = serviceNew(
+                        "https://api.deepseek.com/alt",
+                        apiKey = JSONObject.NULL,
+                        reuseFromServiceId = 1L,
+                    ),
+                ),
+            ),
+        )
+        assertEquals(2, created.getLong("settingsVersion"))
+        assertEquals(1L, created.getLong("selectedRoleId"))
+        val reused = store.serviceSnapshot(2)!!
+        assertEquals("sk-source-key", reused.apiKey)
+        assertEquals("https://api.deepseek.com/alt", reused.baseUrl)
+        assertEquals("https://api.deepseek.com", reused.source)
+        assertEquals(1, reused.credentialVersion)
+        assertEquals(1, serviceSummary(created, 1).getLong("credentialVersion"))
+        assertEquals(1, serviceSummary(created, 2).getLong("credentialVersion"))
+        assertEquals(1, serviceSummary(created, 1).getInt("roleCount"))
+        assertEquals(1, serviceSummary(created, 2).getInt("roleCount"))
+
+        val updated = saveOk(
+            store,
+            saveRequest(
+                2,
+                roleDraft(
+                    id = 1,
+                    name = "阿禾",
+                    avatar = "moon",
+                    service = serviceExisting(2),
+                ),
+                updateServiceKey = updateKey(1, "sk-source-new"),
+            ),
+        )
+        assertEquals(3, updated.getLong("settingsVersion"))
+        assertEquals("sk-source-new", store.serviceSnapshot(1)!!.apiKey)
+        assertEquals(2, store.serviceSnapshot(1)!!.credentialVersion)
+        assertEquals("sk-source-key", store.serviceSnapshot(2)!!.apiKey)
+        assertEquals(1, store.serviceSnapshot(2)!!.credentialVersion)
+    }
+
+    @Test
+    fun v1SaveMigratesToV2AndPreservesLegacyFields() {
+        writePlaintext(
+            v1Json(
+                baseUrl = "https://api.deepseek.com",
+                model = "deepseek-flash",
+                apiKey = "sk-v1-secret",
+                effort = "high",
+                stream = false,
+                prompt = "旧设定",
+            ),
+        )
+        val store = store()
+        val migrated = saveOk(
+            store,
+            saveRequest(
+                0,
+                roleDraft(
+                    id = null,
+                    name = "阿禾",
+                    avatar = "moon",
+                    rolePrompt = "新设定",
+                    model = "deepseek-flash",
+                    reasoningEffort = JSONObject.NULL,
+                    service = serviceNew("https://api.example.com/v1", "sk-new-key"),
+                ),
+            ),
+        )
+        assertEquals(1, migrated.getLong("settingsVersion"))
+        assertEquals(1L, migrated.getLong("selectedRoleId"))
+        assertFalse(migrated.getBoolean("streamEnabled"))
+        assertEquals("新设定", migrated.getString("selectedRolePrompt"))
+        val defaultRole = roleSummary(migrated, 0)
+        assertEquals("mina", defaultRole.getString("name"))
+        assertEquals("旧设定", storedRolePrompt(migrated, 0))
+        assertEquals("high", defaultRole.getString("reasoningEffort"))
+        assertEquals(1L, defaultRole.getLong("serviceId"))
+        assertEquals(2L, roleSummary(migrated, 1).getLong("serviceId"))
+        assertEquals(1, serviceSummary(migrated, 1).getLong("credentialVersion"))
+        assertEquals(1, serviceSummary(migrated, 2).getLong("credentialVersion"))
+        assertEquals("sk-v1-secret", store.serviceSnapshot(1)!!.apiKey)
+        assertEquals("sk-new-key", store.serviceSnapshot(2)!!.apiKey)
+        assertEquals("https://api.deepseek.com", serviceSummary(migrated, 1).getString("baseUrl"))
+        assertEquals("https://api.example.com/v1", serviceSummary(migrated, 2).getString("baseUrl"))
+        val stored = readPlaintextFile()
+        assertEquals(2, stored.getInt("version"))
+        assertEquals(1, stored.getLong("settings_version"))
+        assertEquals(2, stored.getJSONArray("roles").length())
+    }
+
+    private fun storedRolePrompt(summary: JSONObject, id: Long): String {
+        val role = roleSummary(summary, id)
+        assertEquals(id, role.getLong("id"))
+        return if (id == summary.getLong("selectedRoleId")) {
+            summary.getString("selectedRolePrompt")
+        } else {
+            // 摘要只给当前选中角色设定；直接读取加密文件确认旧角色设定保留。
+            val roles = readPlaintextFile().getJSONArray("roles")
+            var result = ""
+            for (index in 0 until roles.length()) {
+                val obj = roles.getJSONObject(index)
+                if (obj.getLong("id") == id) result = obj.getString("role_prompt")
+            }
+            result
+        }
+    }
+
+    @Test
+    fun writeFailuresAreKnownStorageAndKeepOldFile() {
+        var failWrite = false
+        var corruptWrite = false
+        var failAfterTemp = false
+        var writeDifferentValid = false
+        val customStore = store(
+            writer = { target, bytes ->
+                if (failWrite) throw IOException("disk full")
+                if (writeDifferentValid) {
+                    writeSettingsTemp(
+                        target,
+                        envelope(
+                            v2Json(
+                                version = 99,
+                                roles = listOf(storedRole(0, serviceId = 1)),
+                                services = listOf(storedService(1)),
+                            ),
+                        ),
+                    )
+                } else if (failAfterTemp) {
+                    writeSettingsTemp(target, bytes)
+                    throw IOException("after temp")
+                } else if (corruptWrite) {
+                    val broken = bytes.copyOf()
+                    broken[broken.lastIndex] = (broken[broken.lastIndex].toInt() xor 1).toByte()
+                    writeSettingsTemp(target, broken)
+                } else {
+                    writeSettingsTemp(target, bytes)
+                }
+            },
+        )
+        val first = saveOk(
+            customStore,
+            saveRequest(
+                0,
+                roleDraft(
+                    id = 0,
+                    name = "mina",
+                    avatar = "sun",
+                    service = serviceNew("https://api.deepseek.com", "sk-old-key"),
+                ),
+            ),
+        )
+        assertEquals(1, first.getLong("settingsVersion"))
+        val before = settingsFile.readBytes()
+        val edit = saveRequest(
+            1,
+            roleDraft(
+                id = 0,
+                name = "新名",
+                avatar = "moon",
+                rolePrompt = "新设定",
+                service = serviceExisting(1),
+            ),
+        )
+        failWrite = true
+        assertEquals("storage", saveError(customStore, edit))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertEquals("mina", roleSummary(summary(customStore), 0).getString("name"))
+        assertEquals("sk-old-key", customStore.serviceSnapshot(1)!!.apiKey)
+
+        failWrite = false
+        corruptWrite = true
+        assertEquals("storage", saveError(customStore, edit))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertFalse(tempFile.exists())
+
+        corruptWrite = false
+        failAfterTemp = true
+        assertEquals("storage", saveError(customStore, edit))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertFalse(tempFile.exists())
+        failAfterTemp = false
+
+        writeDifferentValid = true
+        assertEquals("storage", saveError(customStore, edit))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertFalse(tempFile.exists())
+        writeDifferentValid = false
+
         cipher.failNextEncrypt = true
+        assertEquals("storage", saveError(customStore, edit))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+
+        assertTrue(tempFile.mkdirs())
+        assertEquals("storage", saveError(customStore, edit))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        if (tempFile.exists()) tempFile.delete()
+        assertFalse(tempFile.exists())
+        val ok = saveOk(customStore, edit)
+        assertEquals(2, ok.getLong("settingsVersion"))
+        assertEquals("新名", roleSummary(ok, 0).getString("name"))
+
+        val missingDir = File(temp.root, "missing")
+        val missingStore = ChatSettingsStore(
+            dir = missingDir,
+            cipher = cipher,
+            writer = { _, _ -> throw IOException("write failed") },
+        )
         assertEquals(
             "storage",
             saveError(
-                store,
-                combinedRequest(
-                    base,
-                    model,
-                    reasoningEffort = "low",
-                    streamEnabled = false,
-                    rolePrompt = "新角色",
+                missingStore,
+                saveRequest(
+                    0,
+                    roleDraft(
+                        id = null,
+                        name = "阿禾",
+                        avatar = "moon",
+                        service = serviceNew("https://api.example.com/v1", "sk-key"),
+                    ),
                 ),
             ),
         )
-        assertTrue(before.contentEquals(settingsFile.readBytes()))
-        assertSummary(
-            store,
-            base,
-            model,
-            reasoningEffort = "high",
-            streamEnabled = true,
-            rolePrompt = "旧角色",
-        )
+        assertFalse(File(missingDir, ChatSettingsStore.SETTINGS_FILE).exists())
+    }
 
-        assertTrue(
-            JSONObject(
-                store.save(
-                    combinedRequest(
-                        base,
-                        model,
-                        reasoningEffort = "max",
-                        streamEnabled = false,
-                        rolePrompt = "新角色",
-                    ),
-                ),
-            ).getBoolean("ok"),
+    @Test
+    fun replaceFailureIsUnknownAndDoesNotOverwrite() {
+        writePlaintext(
+            v2Json(
+                version = 1,
+                selected = 0,
+                roles = listOf(storedRole(0, name = "旧名", serviceId = 1)),
+                services = listOf(storedService(1)),
+            ),
         )
-        assertSummary(
+        val before = settingsFile.readBytes()
+        val store = store(replacer = { _, _ -> throw IOException("replace failed") })
+        val result = saveResult(
             store,
-            base,
-            model,
-            reasoningEffort = "max",
-            streamEnabled = false,
-            rolePrompt = "新角色",
+            saveRequest(
+                1,
+                roleDraft(
+                    id = 0,
+                    name = "新名",
+                    avatar = "moon",
+                    rolePrompt = "新设定",
+                    service = serviceExisting(1),
+                ),
+            ),
         )
-        assertEquals("新角色", store.snapshot()!!.rolePrompt)
+        assertFalse(result.getBoolean("ok"))
+        assertEquals("unknown", result.getString("error"))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertFalse(tempFile.exists())
+        assertEquals("旧名", roleSummary(summary(store()), 0).getString("name"))
+    }
+
+    @Test
+    fun dirSyncFailureIsUnknownLeavesReplacementAndRecheckSurvives() {
+        var failDirSync = false
+        val store = store(
+            dirSync = { dir ->
+                if (failDirSync) throw IOException("dir sync failed")
+                syncSettingsDirectory(dir)
+            },
+        )
+        saveOk(
+            store,
+            saveRequest(
+                0,
+                roleDraft(
+                    id = 0,
+                    name = "mina",
+                    avatar = "sun",
+                    service = serviceNew("https://api.deepseek.com", "sk-old-key"),
+                ),
+            ),
+        )
+        failDirSync = true
+        val result = saveResult(
+            store,
+            saveRequest(
+                1,
+                roleDraft(
+                    id = 0,
+                    name = "小满",
+                    avatar = "moon",
+                    rolePrompt = "新设定",
+                    service = serviceExisting(1),
+                ),
+            ),
+        )
+        assertFalse(result.getBoolean("ok"))
+        assertEquals("unknown", result.getString("error"))
+        val replaced = readPlaintextFile()
+        assertEquals(2, replaced.getLong("settings_version"))
+        assertEquals("小满", replaced.getJSONArray("roles").getJSONObject(0).getString("name"))
+        assertEquals("sk-old-key", replaced.getJSONArray("services").getJSONObject(0).getString("api_key"))
+        assertFalse(tempFile.exists())
+
+        val reader = store()
+        assertEquals(2, summary(reader).getLong("settingsVersion"))
+        assertEquals("小满", roleSummary(summary(reader), 0).getString("name"))
+        failDirSync = false
+        val rechecked = JSONObject(store.recheckSettings())
+        assertEquals("ok", rechecked.getString("state"))
+        assertEquals(2, rechecked.getLong("settingsVersion"))
+        assertEquals("小满", roleSummary(rechecked, 0).getString("name"))
+        assertFalse(tempFile.exists())
+
+        // 首次保存只有替换后目录同步失败，结果不明但正式文件已是新 v2，重新核实可恢复。
+        val freshDir = File(temp.root, "fresh")
+        var failFresh = true
+        val freshStore = ChatSettingsStore(
+            dir = freshDir,
+            cipher = cipher,
+            dirSync = { dir ->
+                if (failFresh) throw IOException("dir sync failed")
+                syncSettingsDirectory(dir)
+            },
+        )
+        val freshResult = saveResult(
+            freshStore,
+            saveRequest(
+                0,
+                roleDraft(
+                    id = 0,
+                    name = "mina",
+                    avatar = "sun",
+                    service = serviceNew("https://api.deepseek.com", "sk-fresh"),
+                ),
+            ),
+        )
+        assertEquals("unknown", freshResult.getString("error"))
+        assertTrue(File(freshDir, ChatSettingsStore.SETTINGS_FILE).isFile)
+        failFresh = false
+        val freshRecheck = JSONObject(freshStore.recheckSettings())
+        assertEquals("ok", freshRecheck.getString("state"))
+        assertEquals(1, freshRecheck.getLong("settingsVersion"))
+    }
+
+    @Test
+    fun recheckSyncsFileAndDirectoryAndDoesNotUseTemp() {
+        val store = store()
+        saveOk(
+            store,
+            saveRequest(
+                0,
+                roleDraft(
+                    id = 0,
+                    name = "mina",
+                    avatar = "sun",
+                    service = serviceNew("https://api.deepseek.com", "sk-key"),
+                ),
+            ),
+        )
+        val before = settingsFile.readBytes()
+        var failFileSync = false
+        var failDirSync = false
+        val checker = store(
+            dirSync = { dir ->
+                if (failDirSync) throw IOException("dir sync")
+                syncSettingsDirectory(dir)
+            },
+            fileSync = { file ->
+                if (failFileSync) throw IOException("file sync")
+                syncSettingsFile(file)
+            },
+        )
+        failFileSync = true
+        assertOnlyState(JSONObject(checker.recheckSettings()), "unreadable")
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        failFileSync = false
+        failDirSync = true
+        assertOnlyState(JSONObject(checker.recheckSettings()), "unreadable")
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        failDirSync = false
+        val ok = JSONObject(checker.recheckSettings())
+        assertSummaryShape(ok)
+        assertEquals("ok", ok.getString("state"))
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+
+        settingsFile.delete()
+        tempFile.writeBytes(envelope(v2Json(roles = listOf(storedRole(0, serviceId = 1)), services = listOf(storedService(1)))))
+        val tempBefore = tempFile.readBytes()
+        val missing = JSONObject(checker.recheckSettings())
+        assertOnlyState(missing, "missing")
+        assertFalse(settingsFile.exists())
+        assertTrue(tempBefore.contentEquals(tempFile.readBytes()))
+    }
+
+    @Test
+    fun readOnlyQueriesDoNotWrite() {
+        writePlaintext(
+            v2Json(
+                version = 3,
+                selected = 0,
+                roles = listOf(storedRole(0, prompt = "当前设定", serviceId = 1)),
+                services = listOf(storedService(1)),
+            ),
+        )
+        val store = store()
+        val before = settingsFile.readBytes()
+        repeat(3) {
+            val summary = summary(store)
+            assertSummaryShape(summary)
+            assertEquals("当前设定", summary.getString("selectedRolePrompt"))
+            assertNotNull(store.serviceSnapshot(1))
+            assertNull(store.serviceSnapshot(2))
+            val rechecked = JSONObject(store.recheckSettings())
+            assertSummaryShape(rechecked)
+        }
+        assertTrue(before.contentEquals(settingsFile.readBytes()))
+        assertFalse(tempFile.exists())
+    }
+
+    @Test
+    fun concurrentSavesWithSameVersionOneStale() {
+        val store = seedDefaultConfiguredStore()
+        val ready = CountDownLatch(2)
+        val start = CountDownLatch(1)
+        val results = CopyOnWriteArrayList<JSONObject>()
+        val requestA = saveRequest(
+            1,
+            roleDraft(id = 0, name = "甲", avatar = "sun", service = serviceExisting(1)),
+        )
+        val requestB = saveRequest(
+            1,
+            roleDraft(id = 0, name = "乙", avatar = "moon", service = serviceExisting(1)),
+        )
+        val threads = listOf(requestA, requestB).map { request ->
+            Thread {
+                ready.countDown()
+                start.await(5, TimeUnit.SECONDS)
+                results += JSONObject(store.save(request))
+            }.also { it.start() }
+        }
+        assertTrue(ready.await(5, TimeUnit.SECONDS))
+        start.countDown()
+        threads.forEach { it.join(5_000) }
+        assertEquals(2, results.size)
+        assertEquals(1, results.count { it.getBoolean("ok") })
+        assertEquals(1, results.count { !it.getBoolean("ok") && it.getString("error") == "stale" })
+        val finalSummary = summary(store)
+        assertEquals(2, finalSummary.getLong("settingsVersion"))
+        val name = roleSummary(finalSummary, 0).getString("name")
+        assertTrue(name == "甲" || name == "乙")
+        assertEquals("sk-default-key", store.serviceSnapshot(1)!!.apiKey)
+    }
+
+    @Test
+    fun upgradeFromV1IsNotReimportedAfterSave() {
+        writePlaintext(
+            v1Json(
+                baseUrl = "https://api.deepseek.com",
+                model = "deepseek-flash",
+                apiKey = "sk-v1-key",
+                stream = true,
+                prompt = "旧设定",
+            ),
+        )
+        val store = store()
+        val migrated = saveOk(
+            store,
+            saveRequest(
+                0,
+                roleDraft(
+                    id = 0,
+                    name = "阿禾",
+                    avatar = "moon",
+                    rolePrompt = "新设定",
+                    service = serviceExisting(1),
+                ),
+                streamEnabled = false,
+            ),
+        )
+        assertEquals(1, migrated.getLong("settingsVersion"))
+        assertEquals("阿禾", roleSummary(migrated, 0).getString("name"))
+        assertEquals("新设定", migrated.getString("selectedRolePrompt"))
+        assertFalse(migrated.getBoolean("streamEnabled"))
+        assertEquals("sk-v1-key", store.serviceSnapshot(1)!!.apiKey)
+        val first = settingsFile.readBytes()
+        // 已是 v2，后续读取不再重新导入 v1 字段。
+        assertEquals("阿禾", roleSummary(summary(store), 0).getString("name"))
+        assertTrue(first.contentEquals(settingsFile.readBytes()))
     }
 }
+
+private val SETTINGS_AAD = "com.jerry.mina.chat.settings:v1".toByteArray(Charsets.UTF_8)
+private val ENVELOPE_MAGIC = "MCS1".toByteArray(Charsets.US_ASCII)
 
 private class FakeSettingsCipher : SettingsCipher {
     private var key: ByteArray? = null

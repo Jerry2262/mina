@@ -38,6 +38,44 @@ pub enum ClearAction {
     Recheck,
 }
 
+/// 清除范围类型：确认时的当前角色或全部角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearScopeKind {
+    Current,
+    All,
+}
+
+/// 确认时冻结的清除范围；`targets` 升序去重，Current 恰含确认时的当前角色。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearScope {
+    pub kind: ClearScopeKind,
+    pub targets: Vec<u64>,
+}
+
+impl ClearScope {
+    pub fn current(role_id: u64) -> Self {
+        Self {
+            kind: ClearScopeKind::Current,
+            targets: vec![role_id],
+        }
+    }
+
+    /// 冻结全部角色目标；调用方保证传入确认时的全部角色 ID。
+    pub fn all(targets: impl IntoIterator<Item = u64>) -> Self {
+        let mut targets: Vec<u64> = targets.into_iter().collect();
+        targets.sort_unstable();
+        targets.dedup();
+        Self {
+            kind: ClearScopeKind::All,
+            targets,
+        }
+    }
+
+    pub fn contains(&self, role_id: u64) -> bool {
+        self.targets.binary_search(&role_id).is_ok()
+    }
+}
+
 /// 清除命令的处理结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClearResult {
@@ -57,15 +95,18 @@ pub enum ClearResult {
     Blocked,
 }
 
-/// 清除命令结果，带回控制器处理后的当前代次。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 清除命令结果，带回控制器处理后的当前代次与已知范围。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClearOutcome {
     pub clear_generation: u64,
     pub result: ClearResult,
+    /// Cleared/Restored/Incomplete/PendingVerification 带已知 scope；
+    /// NotStarted/Stale/Blocked 为 None。
+    pub scope: Option<ClearScope>,
 }
 
 /// 控制器分两步处理清除：先进入 Clearing 并发布快照，再执行阻塞工作。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClearStep {
     Started,
     Finished(ClearOutcome),

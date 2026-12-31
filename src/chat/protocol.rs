@@ -18,21 +18,6 @@ pub const MAX_STREAM_CONTENT_BYTES: usize = 256 * 1024;
 /// 角色设定上限（Unicode 标量值）。
 pub const MAX_ROLE_CHARS: usize = 2000;
 
-/// 保存设置时的角色更新：缺省由 Kotlin 保留旧值，清空写空串，值写合法文本。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RolePromptUpdate {
-    Omitted,
-    Clear,
-    Value(String),
-}
-
-impl RolePromptUpdate {
-    /// 界面显式提交角色文本；裁剪、空白清空与校验在保存前完成。
-    pub fn explicit(input: impl Into<String>) -> Self {
-        RolePromptUpdate::Value(input.into())
-    }
-}
-
 /// 思考强度档位；只允许 low/high/max，严格区分大小写且不 trim。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningEffort {
@@ -60,76 +45,176 @@ impl ReasoningEffort {
     }
 }
 
-/// 保存设置时的档位更新：缺省由 Kotlin 保留/清除，清空显式写 null，值写档位字符串。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReasoningEffortUpdate {
-    Omitted,
-    Clear,
-    Value(ReasoningEffort),
+/// 头像：本机内置四选一。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Avatar {
+    Sun,
+    Moon,
+    Leaf,
+    Star,
 }
 
-impl ReasoningEffortUpdate {
-    /// 界面显式提交：选中档位则设置，未选档位则显式清空，不触发缺省保留。
-    pub fn explicit(value: Option<ReasoningEffort>) -> Self {
+impl Avatar {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Avatar::Sun => "sun",
+            Avatar::Moon => "moon",
+            Avatar::Leaf => "leaf",
+            Avatar::Star => "star",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
-            Some(effort) => ReasoningEffortUpdate::Value(effort),
-            None => ReasoningEffortUpdate::Clear,
-        }
-    }
-}
-
-/// 来自 Kotlin 桥的设置摘要；`Ok` 时不含密钥或可逆材料。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SettingsState {
-    Ok {
-        base_url: String,
-        model: String,
-        has_key: bool,
-        /// 已保存并规范化的角色文本；未设置或清空为空串。
-        role_prompt: String,
-        /// 仅目标配置且有效档位的已保存值。
-        reasoning_effort: Option<ReasoningEffort>,
-        stream_enabled: bool,
-    },
-    Missing,
-    Unreadable,
-}
-
-impl SettingsState {
-    pub fn is_configured(&self) -> bool {
-        matches!(self, SettingsState::Ok { has_key: true, .. })
-    }
-
-    pub fn role_prompt(&self) -> &str {
-        match self {
-            SettingsState::Ok { role_prompt, .. } => role_prompt,
-            _ => "",
-        }
-    }
-
-    /// 仅目标配置且有有效档位时返回档位；非目标或未设置返回 None。
-    pub fn reasoning_effort(&self) -> Option<ReasoningEffort> {
-        match self {
-            SettingsState::Ok {
-                base_url,
-                model,
-                reasoning_effort,
-                ..
-            } if is_reasoning_effort_target(base_url, model) => *reasoning_effort,
+            "sun" => Some(Avatar::Sun),
+            "moon" => Some(Avatar::Moon),
+            "leaf" => Some(Avatar::Leaf),
+            "star" => Some(Avatar::Star),
             _ => None,
         }
     }
+}
 
-    /// 流式输出默认开启；旧配置或摘要缺少 `streamEnabled` 时按开启处理。
-    pub fn stream_enabled(&self) -> bool {
-        match self {
-            SettingsState::Ok { stream_enabled, .. } => *stream_enabled,
-            _ => true,
+/// 摘要中的角色视图；不含角色设定全文（仅当前选中角色的设定单独给出）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleSummary {
+    pub id: u64,
+    pub name: String,
+    pub avatar: Avatar,
+    pub model: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub service_id: Option<u64>,
+    pub configured: bool,
+}
+
+/// 摘要中的服务视图；绝不含密钥。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceSummary {
+    pub id: u64,
+    pub base_url: String,
+    pub source: String,
+    pub has_key: bool,
+    pub credential_version: u64,
+    pub role_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsSummary {
+    pub settings_version: u64,
+    pub selected_role_id: u64,
+    pub roles: Vec<RoleSummary>,
+    pub services: Vec<ServiceSummary>,
+    pub stream_enabled: bool,
+    pub selected_role_prompt: String,
+}
+
+impl SettingsSummary {
+    /// 文件缺失时的合成默认视图：默认角色 0 未配置，无服务。
+    pub fn missing_default() -> Self {
+        Self {
+            settings_version: 0,
+            selected_role_id: 0,
+            roles: vec![RoleSummary {
+                id: 0,
+                name: "mina".to_string(),
+                avatar: Avatar::Sun,
+                model: DEFAULT_MODEL.to_string(),
+                reasoning_effort: None,
+                service_id: None,
+                configured: false,
+            }],
+            services: Vec::new(),
+            stream_enabled: true,
+            selected_role_prompt: String::new(),
         }
     }
 }
 
-/// Rust 侧校验错误；Kotlin 的校验为权威。
+/// 来自 Kotlin 桥的设置摘要；Ok/Missing 带摘要，Missing 为合成默认摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsState {
+    Ok(SettingsSummary),
+    Missing(SettingsSummary),
+    Unreadable,
+    Newer,
+}
+
+impl SettingsState {
+    pub fn summary(&self) -> Option<&SettingsSummary> {
+        match self {
+            SettingsState::Ok(summary) | SettingsState::Missing(summary) => Some(summary),
+            SettingsState::Unreadable | SettingsState::Newer => None,
+        }
+    }
+
+    pub fn selected_role(&self) -> Option<&RoleSummary> {
+        let summary = self.summary()?;
+        summary
+            .roles
+            .iter()
+            .find(|role| role.id == summary.selected_role_id)
+    }
+
+    pub fn role(&self, id: u64) -> Option<&RoleSummary> {
+        self.summary()?.roles.iter().find(|role| role.id == id)
+    }
+
+    pub fn service(&self, id: u64) -> Option<&ServiceSummary> {
+        self.summary()?
+            .services
+            .iter()
+            .find(|service| service.id == id)
+    }
+
+    pub fn selected_role_id(&self) -> u64 {
+        self.summary()
+            .map(|summary| summary.selected_role_id)
+            .unwrap_or(0)
+    }
+
+    pub fn selected_service(&self) -> Option<&ServiceSummary> {
+        let role = self.selected_role()?;
+        self.service(role.service_id?)
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.selected_role().is_some_and(|role| role.configured)
+    }
+
+    pub fn stream_enabled(&self) -> bool {
+        self.summary()
+            .map(|summary| summary.stream_enabled)
+            .unwrap_or(true)
+    }
+
+    pub fn selected_role_prompt(&self) -> &str {
+        self.summary()
+            .map(|summary| summary.selected_role_prompt.as_str())
+            .unwrap_or("")
+    }
+
+    /// 仅当选中角色引用的服务地址+模型为官方目标且档位有效时返回档位。
+    pub fn selected_effort(&self) -> Option<ReasoningEffort> {
+        let role = self.selected_role()?;
+        let service = self.service(role.service_id?)?;
+        if is_reasoning_effort_target(&service.base_url, &role.model) {
+            role.reasoning_effort
+        } else {
+            None
+        }
+    }
+
+    pub fn requires_recheck(&self) -> bool {
+        matches!(self, SettingsState::Unreadable)
+    }
+
+    pub fn is_newer(&self) -> bool {
+        matches!(self, SettingsState::Newer)
+    }
+}
+
+/// Rust 侧规范化/低级校验错误；Kotlin 的校验为权威。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsError {
     Invalid,
@@ -140,33 +225,58 @@ pub enum SettingsError {
     RoleInvalid,
 }
 
-/// `saveSettings` 响应中的错误码。
+/// `saveSettings`/`selectRole` 的错误码（含需要重新核实的 unknown 与状态错误）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveSettingsError {
     Invalid,
+    Stale,
+    RoleNotFound,
+    NameInvalid,
+    NameDuplicate,
+    ServiceRequired,
+    ServiceNotFound,
+    ServiceDuplicate,
     KeyRequired,
-    /// 角色设定超过 2000 字（role_too_long）。
     RoleTooLong,
-    /// 角色设定包含不支持的字符（role_invalid）。
     RoleInvalid,
     Storage,
+    Unknown,
+    Unreadable,
+    Newer,
 }
 
+/// 保存表单中的服务选择。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedSettings {
-    pub base_url: String,
+pub enum ServiceChoice {
+    None,
+    Existing(u64),
+    New {
+        base_url: String,
+        api_key: Option<String>,
+        reuse_from_service_id: Option<u64>,
+    },
+}
+
+/// UI→controller→Kotlin 的角色保存草稿（设置 v2）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleSaveDraft {
+    pub role_id: Option<u64>,
+    pub name: String,
+    pub avatar: Avatar,
+    pub role_prompt: String,
     pub model: String,
-    /// 空白输入转为 `None`，请求里省略 `apiKey` 以保留同源旧密钥。
-    pub api_key: Option<String>,
-    /// 保存时提交的档位更新；决定请求 JSON 省略、写 null 或写档位。
-    pub reasoning_effort: ReasoningEffortUpdate,
-    /// `None` 时请求里省略 `streamEnabled`，由 Kotlin 保留当前值或默认开启。
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub service: ServiceChoice,
+    pub update_service_key: Option<(u64, String)>,
     pub stream_enabled: Option<bool>,
-    pub role_prompt: RolePromptUpdate,
+    pub expected_settings_version: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestConfig {
+    pub role_id: u64,
+    pub service_id: u64,
+    pub credential_version: u64,
     pub base_url: String,
     pub model: String,
     pub endpoint_url: String,
@@ -297,103 +407,247 @@ pub fn is_reasoning_effort_target(base_url: &str, model: &str) -> bool {
     base_url == DEFAULT_BASE_URL && model == DEFAULT_MODEL
 }
 
-/// 界面保存前的校验与换源密钥规则；最终由 Kotlin 校验。
-pub fn validate_settings(
+/// 角色名规范化：裁剪首尾空白，1–20 个 Unicode 标量；拒绝控制符（含换行）与双向控制符。
+pub fn normalize_role_name(input: &str) -> Result<String, SaveSettingsError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 20 {
+        return Err(SaveSettingsError::NameInvalid);
+    }
+    if trimmed.chars().any(|ch| {
+        ch.is_control()
+            || matches!(
+                ch,
+                '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{061C}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+            )
+    }) {
+        return Err(SaveSettingsError::NameInvalid);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_optional_key(input: Option<&str>) -> Result<Option<String>, SaveSettingsError> {
+    let Some(raw) = input else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    normalize_api_key(trimmed)
+        .map(Some)
+        .map_err(|_| SaveSettingsError::Invalid)
+}
+
+/// Rust 保存前预校验并生成设置 v2 保存请求 JSON（§3.2）。
+/// 校验顺序：状态/版本 → 目标角色 → 名称 → 头像 → 服务/Key → 模型 → 思考强度 → 流式 → 角色设定。
+pub fn save_role_request_json(
     current: &SettingsState,
-    base_url: &str,
-    model: &str,
-    api_key: &str,
-    stream_enabled: Option<bool>,
-    reasoning_effort: ReasoningEffortUpdate,
-    role_prompt: RolePromptUpdate,
-) -> Result<ValidatedSettings, SettingsError> {
-    let base_url = normalize_base_url(base_url)?;
-    let model = normalize_model(model)?;
-    let target = base_url == DEFAULT_BASE_URL && model == DEFAULT_MODEL;
-    // 档位设置只允许目标配置；非法组合优先于密钥要求。显式清空/缺省对非目标仍合法。
-    if matches!(reasoning_effort, ReasoningEffortUpdate::Value(_)) && !target {
-        return Err(SettingsError::Invalid);
-    }
-    let trimmed_key = api_key.trim();
-    let api_key = if trimmed_key.is_empty() {
-        None
-    } else {
-        Some(normalize_api_key(trimmed_key)?)
+    draft: &RoleSaveDraft,
+) -> Result<String, SaveSettingsError> {
+    let summary = match current {
+        SettingsState::Ok(summary) | SettingsState::Missing(summary) => summary,
+        SettingsState::Unreadable => return Err(SaveSettingsError::Unreadable),
+        SettingsState::Newer => return Err(SaveSettingsError::Newer),
     };
-    let retain_key = match current {
-        SettingsState::Ok {
-            base_url: saved_base,
-            has_key: true,
-            ..
-        } => match (origin_of(saved_base), origin_of(&base_url)) {
-            (Ok(saved_origin), Ok(new_origin)) => saved_origin == new_origin,
-            _ => false,
-        },
-        _ => false,
-    };
-    if api_key.is_none() && !retain_key {
-        return Err(SettingsError::KeyRequired);
+    if draft.expected_settings_version != summary.settings_version {
+        return Err(SaveSettingsError::Stale);
     }
-    // 角色字段位于基础地址/模型/API Key/思考强度/流式输出之后：密钥规则通过后才校验并规范化角色。
-    let role_prompt = match role_prompt {
-        RolePromptUpdate::Omitted => RolePromptUpdate::Omitted,
-        RolePromptUpdate::Clear => RolePromptUpdate::Clear,
-        RolePromptUpdate::Value(text) => {
-            let normalized = normalize_role_prompt(&text)?;
-            if normalized.is_empty() {
-                RolePromptUpdate::Clear
-            } else {
-                RolePromptUpdate::Value(normalized)
+    let target_role = match draft.role_id {
+        Some(id) => {
+            let role = summary
+                .roles
+                .iter()
+                .find(|role| role.id == id)
+                .ok_or(SaveSettingsError::RoleNotFound)?;
+            if summary.selected_role_id != id {
+                return Err(SaveSettingsError::RoleNotFound);
             }
+            Some(role)
+        }
+        None => None,
+    };
+    let name = normalize_role_name(&draft.name)?;
+    if summary
+        .roles
+        .iter()
+        .any(|role| Some(role.id) != draft.role_id && role.name == name)
+    {
+        return Err(SaveSettingsError::NameDuplicate);
+    }
+
+    let current_service_id = target_role.and_then(|role| role.service_id);
+    let (service_request, chosen_base_url) = match &draft.service {
+        ServiceChoice::None => {
+            if draft.role_id != Some(0) || current_service_id.is_some() {
+                return Err(SaveSettingsError::ServiceRequired);
+            }
+            (ServiceRequest::None, None)
+        }
+        ServiceChoice::Existing(service_id) => {
+            let service = summary
+                .services
+                .iter()
+                .find(|service| service.id == *service_id)
+                .ok_or(SaveSettingsError::ServiceNotFound)?;
+            (
+                ServiceRequest::Existing {
+                    service_id: *service_id,
+                },
+                Some(service.base_url.clone()),
+            )
+        }
+        ServiceChoice::New {
+            base_url,
+            api_key,
+            reuse_from_service_id,
+        } => {
+            let base_url = normalize_base_url(base_url).map_err(|_| SaveSettingsError::Invalid)?;
+            if summary
+                .services
+                .iter()
+                .any(|service| service.base_url == base_url)
+            {
+                return Err(SaveSettingsError::ServiceDuplicate);
+            }
+            let api_key = normalize_optional_key(api_key.as_deref())?;
+            let reuse = if api_key.is_none() {
+                match reuse_from_service_id {
+                    Some(service_id) => {
+                        let service = summary
+                            .services
+                            .iter()
+                            .find(|service| service.id == *service_id)
+                            .ok_or(SaveSettingsError::KeyRequired)?;
+                        let source =
+                            origin_of(&base_url).map_err(|_| SaveSettingsError::Invalid)?;
+                        if service.source != source {
+                            return Err(SaveSettingsError::KeyRequired);
+                        }
+                        Some(*service_id)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if api_key.is_none() && reuse.is_none() {
+                return Err(SaveSettingsError::KeyRequired);
+            }
+            (
+                ServiceRequest::New {
+                    base_url: base_url.clone(),
+                    api_key: api_key.clone(),
+                    reuse_from_service_id: reuse,
+                },
+                Some(base_url),
+            )
         }
     };
-    Ok(ValidatedSettings {
-        base_url,
-        model,
-        api_key,
-        stream_enabled,
-        reasoning_effort,
-        role_prompt,
-    })
-}
 
-pub fn save_settings_request_json(settings: &ValidatedSettings) -> String {
+    let update_service_key = match &draft.update_service_key {
+        Some((service_id, raw_key)) => {
+            if !summary
+                .services
+                .iter()
+                .any(|service| service.id == *service_id)
+            {
+                return Err(SaveSettingsError::ServiceNotFound);
+            }
+            let trimmed = raw_key.trim();
+            if trimmed.is_empty() {
+                return Err(SaveSettingsError::KeyRequired);
+            }
+            let api_key = normalize_api_key(trimmed).map_err(|_| SaveSettingsError::Invalid)?;
+            Some(UpdateServiceKeyRequest {
+                service_id: *service_id,
+                api_key,
+            })
+        }
+        None => None,
+    };
+
+    let model = normalize_model(&draft.model).map_err(|_| SaveSettingsError::Invalid)?;
+    let target = chosen_base_url
+        .as_deref()
+        .is_some_and(|base_url| is_reasoning_effort_target(base_url, &model));
+    if draft.reasoning_effort.is_some() && !target {
+        return Err(SaveSettingsError::Invalid);
+    }
+    let role_prompt = normalize_role_prompt(&draft.role_prompt).map_err(|error| match error {
+        SettingsError::RoleTooLong => SaveSettingsError::RoleTooLong,
+        SettingsError::RoleInvalid => SaveSettingsError::RoleInvalid,
+        _ => SaveSettingsError::Invalid,
+    })?;
     #[derive(Serialize)]
-    struct Request<'a> {
-        #[serde(rename = "baseUrl")]
-        base_url: &'a str,
-        model: &'a str,
-        #[serde(rename = "apiKey", skip_serializing_if = "Option::is_none")]
-        api_key: Option<&'a str>,
+    struct SaveRequest<'a> {
+        #[serde(rename = "settingsVersion")]
+        settings_version: u64,
+        role: RoleRequest<'a>,
+        #[serde(rename = "updateServiceKey", skip_serializing_if = "Option::is_none")]
+        update_service_key: Option<UpdateServiceKeyRequest>,
         #[serde(rename = "streamEnabled", skip_serializing_if = "Option::is_none")]
         stream_enabled: Option<bool>,
-        #[serde(rename = "reasoningEffort", skip_serializing_if = "Option::is_none")]
-        reasoning_effort: Option<Option<&'a str>>,
-        #[serde(rename = "rolePrompt", skip_serializing_if = "Option::is_none")]
-        role_prompt: Option<&'a str>,
     }
-    let reasoning_effort = match settings.reasoning_effort {
-        ReasoningEffortUpdate::Omitted => None,
-        ReasoningEffortUpdate::Clear => Some(None),
-        ReasoningEffortUpdate::Value(effort) => Some(Some(effort.as_str())),
+    #[derive(Serialize)]
+    struct RoleRequest<'a> {
+        id: Option<u64>,
+        name: &'a str,
+        avatar: &'a str,
+        #[serde(rename = "rolePrompt")]
+        role_prompt: &'a str,
+        model: &'a str,
+        #[serde(rename = "reasoningEffort")]
+        reasoning_effort: Option<&'a str>,
+        service: ServiceRequest,
+    }
+    #[derive(Serialize)]
+    #[serde(tag = "mode", rename_all = "lowercase")]
+    enum ServiceRequest {
+        None,
+        Existing {
+            #[serde(rename = "serviceId")]
+            service_id: u64,
+        },
+        New {
+            #[serde(rename = "baseUrl")]
+            base_url: String,
+            #[serde(rename = "apiKey")]
+            api_key: Option<String>,
+            #[serde(rename = "reuseFromServiceId")]
+            reuse_from_service_id: Option<u64>,
+        },
+    }
+    #[derive(Serialize)]
+    struct UpdateServiceKeyRequest {
+        #[serde(rename = "serviceId")]
+        service_id: u64,
+        #[serde(rename = "apiKey")]
+        api_key: String,
+    }
+    let request = SaveRequest {
+        settings_version: draft.expected_settings_version,
+        role: RoleRequest {
+            id: draft.role_id,
+            name: &name,
+            avatar: draft.avatar.as_str(),
+            role_prompt: &role_prompt,
+            model: &model,
+            reasoning_effort: draft.reasoning_effort.map(ReasoningEffort::as_str),
+            service: service_request,
+        },
+        update_service_key,
+        stream_enabled: draft.stream_enabled,
     };
-    let role_prompt = match &settings.role_prompt {
-        RolePromptUpdate::Omitted => None,
-        RolePromptUpdate::Clear => Some(""),
-        RolePromptUpdate::Value(text) => Some(text.as_str()),
-    };
-    serde_json::to_string(&Request {
-        base_url: &settings.base_url,
-        model: &settings.model,
-        api_key: settings.api_key.as_deref(),
-        stream_enabled: settings.stream_enabled,
-        reasoning_effort,
-        role_prompt,
-    })
-    .expect("settings request contains only strings")
+    serde_json::to_string(&request).map_err(|_| SaveSettingsError::Invalid)
 }
 
-/// 解析 `settingsSummary` 的 JSON；任何畸形或缺字段都按不可读处理。
+/// 解析 `settingsSummary`/`recheckSettings` 的摘要 JSON；畸形或缺字段按不可读处理。
 pub fn parse_settings_summary(json: &str) -> SettingsState {
     match serde_json::from_str::<serde_json::Value>(json) {
         Ok(value) => summary_from_value(value),
@@ -401,7 +655,7 @@ pub fn parse_settings_summary(json: &str) -> SettingsState {
     }
 }
 
-/// 解析 `saveSettings` 的 JSON 响应；畸形响应按存储失败处理。
+/// 解析 `saveSettings`/`selectRole` 的 JSON 响应；畸形响应按存储失败处理。
 pub fn parse_save_settings_response(json: &str) -> Result<SettingsState, SaveSettingsError> {
     #[derive(Deserialize)]
     struct Raw {
@@ -413,78 +667,232 @@ pub fn parse_save_settings_response(json: &str) -> Result<SettingsState, SaveSet
     if raw.ok {
         let summary = raw.summary.ok_or(SaveSettingsError::Storage)?;
         match summary_from_value(summary) {
-            state @ SettingsState::Ok { .. } => Ok(state),
-            _ => Err(SaveSettingsError::Storage),
+            SettingsState::Ok(summary) => Ok(SettingsState::Ok(summary)),
+            SettingsState::Missing(summary) => Ok(SettingsState::Missing(summary)),
+            SettingsState::Unreadable => Err(SaveSettingsError::Unreadable),
+            SettingsState::Newer => Err(SaveSettingsError::Newer),
         }
     } else {
-        Err(match raw.error.as_deref() {
-            Some("invalid") => SaveSettingsError::Invalid,
-            Some("key_required") => SaveSettingsError::KeyRequired,
-            Some("role_too_long") => SaveSettingsError::RoleTooLong,
-            Some("role_invalid") => SaveSettingsError::RoleInvalid,
-            _ => SaveSettingsError::Storage,
-        })
+        Err(save_settings_error_from_wire(raw.error.as_deref()))
+    }
+}
+
+fn save_settings_error_from_wire(code: Option<&str>) -> SaveSettingsError {
+    match code {
+        Some("invalid") => SaveSettingsError::Invalid,
+        Some("stale") => SaveSettingsError::Stale,
+        Some("role_not_found") => SaveSettingsError::RoleNotFound,
+        Some("name_invalid") => SaveSettingsError::NameInvalid,
+        Some("name_duplicate") => SaveSettingsError::NameDuplicate,
+        Some("service_required") => SaveSettingsError::ServiceRequired,
+        Some("service_not_found") => SaveSettingsError::ServiceNotFound,
+        Some("service_duplicate") => SaveSettingsError::ServiceDuplicate,
+        Some("key_required") => SaveSettingsError::KeyRequired,
+        Some("role_too_long") => SaveSettingsError::RoleTooLong,
+        Some("role_invalid") => SaveSettingsError::RoleInvalid,
+        Some("unknown") => SaveSettingsError::Unknown,
+        Some("unreadable") => SaveSettingsError::Unreadable,
+        Some("newer") => SaveSettingsError::Newer,
+        _ => SaveSettingsError::Storage,
     }
 }
 
 fn summary_from_value(value: serde_json::Value) -> SettingsState {
     #[derive(Deserialize)]
-    struct Raw {
+    struct RawSummary {
         state: String,
-        #[serde(rename = "baseUrl")]
-        base_url: Option<String>,
-        model: Option<String>,
-        #[serde(rename = "hasKey")]
-        has_key: Option<bool>,
+        #[serde(rename = "settingsVersion")]
+        settings_version: Option<u64>,
+        #[serde(rename = "selectedRoleId")]
+        selected_role_id: Option<u64>,
         #[serde(rename = "streamEnabled")]
         stream_enabled: Option<bool>,
-        #[serde(rename = "reasoningEffort")]
-        reasoning_effort: Option<serde_json::Value>,
-        #[serde(rename = "rolePrompt")]
-        role_prompt: Option<serde_json::Value>,
+        #[serde(rename = "selectedRolePrompt")]
+        selected_role_prompt: Option<String>,
+        roles: Option<Vec<RawRole>>,
+        services: Option<Vec<RawService>>,
     }
-    let Ok(raw) = serde_json::from_value::<Raw>(value) else {
+    #[derive(Deserialize)]
+    struct RawRole {
+        id: u64,
+        name: String,
+        avatar: String,
+        model: String,
+        #[serde(rename = "reasoningEffort")]
+        reasoning_effort: Option<String>,
+        #[serde(rename = "serviceId")]
+        service_id: Option<u64>,
+    }
+    #[derive(Deserialize)]
+    struct RawService {
+        id: u64,
+        #[serde(rename = "baseUrl")]
+        base_url: String,
+        source: Option<String>,
+        #[serde(rename = "hasKey")]
+        has_key: bool,
+        #[serde(rename = "credentialVersion")]
+        credential_version: Option<u64>,
+    }
+
+    let Ok(raw) = serde_json::from_value::<RawSummary>(value) else {
         return SettingsState::Unreadable;
     };
     match raw.state.as_str() {
-        "ok" => match (raw.base_url, raw.model, raw.has_key) {
-            (Some(base_url), Some(model), Some(has_key)) => {
-                let role_prompt = raw
-                    .role_prompt
-                    .as_ref()
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|text| normalize_role_prompt(text).ok())
-                    .unwrap_or_default();
-                let reasoning_effort = if is_reasoning_effort_target(&base_url, &model) {
-                    raw.reasoning_effort
-                        .as_ref()
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(ReasoningEffort::parse)
-                } else {
-                    None
-                };
-                SettingsState::Ok {
-                    base_url,
-                    model,
-                    has_key,
-                    role_prompt,
-                    stream_enabled: raw.stream_enabled.unwrap_or(true),
-                    reasoning_effort,
+        "missing" => SettingsState::Missing(SettingsSummary::missing_default()),
+        "unreadable" => SettingsState::Unreadable,
+        "newer" => SettingsState::Newer,
+        "ok" => {
+            let (Some(selected_role_id), Some(raw_roles), Some(raw_services)) =
+                (raw.selected_role_id, raw.roles, raw.services)
+            else {
+                return SettingsState::Unreadable;
+            };
+            let settings_version = raw.settings_version.unwrap_or(0);
+            let mut services: Vec<ServiceSummary> = Vec::with_capacity(raw_services.len());
+            for raw_service in raw_services {
+                if services.iter().any(|service| service.id == raw_service.id) {
+                    return SettingsState::Unreadable;
                 }
+                let Ok(base_url) = normalize_base_url(&raw_service.base_url) else {
+                    return SettingsState::Unreadable;
+                };
+                let Ok(source) = origin_of(&base_url) else {
+                    return SettingsState::Unreadable;
+                };
+                if let Some(raw_source) = raw_service.source.as_deref() {
+                    if raw_source != source {
+                        return SettingsState::Unreadable;
+                    }
+                }
+                let credential_version = raw_service.credential_version.unwrap_or(1);
+                if credential_version < 1 {
+                    return SettingsState::Unreadable;
+                }
+                if services.iter().any(|service| service.base_url == base_url) {
+                    return SettingsState::Unreadable;
+                }
+                services.push(ServiceSummary {
+                    id: raw_service.id,
+                    base_url,
+                    source,
+                    has_key: raw_service.has_key,
+                    credential_version,
+                    role_count: 0,
+                });
             }
-            _ => SettingsState::Unreadable,
-        },
-        "missing" => SettingsState::Missing,
+            let mut roles: Vec<RoleSummary> = Vec::with_capacity(raw_roles.len());
+            for raw_role in raw_roles {
+                if roles.iter().any(|role| role.id == raw_role.id) {
+                    return SettingsState::Unreadable;
+                }
+                let Ok(name) = normalize_role_name(&raw_role.name) else {
+                    return SettingsState::Unreadable;
+                };
+                if roles.iter().any(|role| role.name == name) {
+                    return SettingsState::Unreadable;
+                }
+                let Some(avatar) = Avatar::parse(&raw_role.avatar) else {
+                    return SettingsState::Unreadable;
+                };
+                let Ok(model) = normalize_model(&raw_role.model) else {
+                    return SettingsState::Unreadable;
+                };
+                let service = match raw_role.service_id {
+                    Some(id) => match services.iter().find(|service| service.id == id) {
+                        Some(service) => Some(service),
+                        None => return SettingsState::Unreadable,
+                    },
+                    None if raw_role.id == 0 => None,
+                    None => return SettingsState::Unreadable,
+                };
+                let Some(service) = service else {
+                    if raw_role.reasoning_effort.is_some() {
+                        return SettingsState::Unreadable;
+                    }
+                    roles.push(RoleSummary {
+                        id: raw_role.id,
+                        name,
+                        avatar,
+                        model,
+                        reasoning_effort: None,
+                        service_id: None,
+                        configured: false,
+                    });
+                    continue;
+                };
+                let service_id = Some(service.id);
+                let service_base = service.base_url.clone();
+                let service_has_key = service.has_key;
+                let reasoning_effort = match raw_role.reasoning_effort.as_deref() {
+                    None => None,
+                    Some(value) => {
+                        if !is_reasoning_effort_target(&service_base, &model) {
+                            return SettingsState::Unreadable;
+                        }
+                        let Some(effort) = ReasoningEffort::parse(value) else {
+                            return SettingsState::Unreadable;
+                        };
+                        Some(effort)
+                    }
+                };
+                roles.push(RoleSummary {
+                    id: raw_role.id,
+                    name,
+                    avatar,
+                    model,
+                    reasoning_effort,
+                    service_id,
+                    configured: service_has_key,
+                });
+            }
+            if roles.is_empty()
+                || !roles.iter().any(|role| role.id == 0)
+                || !roles.iter().any(|role| role.id == selected_role_id)
+            {
+                return SettingsState::Unreadable;
+            }
+            for service in &mut services {
+                service.role_count = roles
+                    .iter()
+                    .filter(|role| role.service_id == Some(service.id))
+                    .count() as u32;
+            }
+            let selected_role_prompt = match raw.selected_role_prompt.as_deref() {
+                None => String::new(),
+                Some(text) => match normalize_role_prompt(text) {
+                    Ok(text) => text,
+                    Err(_) => return SettingsState::Unreadable,
+                },
+            };
+            SettingsState::Ok(SettingsSummary {
+                settings_version,
+                selected_role_id,
+                roles,
+                services,
+                stream_enabled: raw.stream_enabled.unwrap_or(true),
+                selected_role_prompt,
+            })
+        }
         _ => SettingsState::Unreadable,
     }
 }
 
-/// 构造当前已保存配置对应的端点与请求配置。
-pub fn prepare_request_config(base_url: &str, model: &str) -> Result<RequestConfig, SettingsError> {
+/// 构造锁定角色/服务/凭据版本对应的端点与请求配置。
+pub fn prepare_request_config(
+    role_id: u64,
+    service_id: u64,
+    credential_version: u64,
+    base_url: &str,
+    model: &str,
+) -> Result<RequestConfig, SettingsError> {
     let base_url = normalize_base_url(base_url)?;
     let model = normalize_model(model)?;
     let endpoint_url = format!("{base_url}/chat/completions");
     Ok(RequestConfig {
+        role_id,
+        service_id,
+        credential_version,
         base_url,
         model,
         endpoint_url,
@@ -1216,16 +1624,23 @@ mod tests {
 
     #[test]
     fn endpoint_construction_appends_chat_completions() {
-        let config = prepare_request_config("https://example.com/v1/", "deepseek-flash").unwrap();
+        let config =
+            prepare_request_config(0, 1, 1, "https://example.com/v1/", "deepseek-flash").unwrap();
         assert_eq!(config.base_url, "https://example.com/v1");
         assert_eq!(
             config.endpoint_url,
             "https://example.com/v1/chat/completions"
         );
         assert_eq!(config.model, "deepseek-flash");
+        assert_eq!(config.role_id, 0);
+        assert_eq!(config.service_id, 1);
+        assert_eq!(config.credential_version, 1);
 
-        let config = prepare_request_config("https://example.com", "m").unwrap();
+        let config = prepare_request_config(2, 3, 4, "https://example.com", "m").unwrap();
         assert_eq!(config.endpoint_url, "https://example.com/chat/completions");
+        assert_eq!(config.role_id, 2);
+        assert_eq!(config.service_id, 3);
+        assert_eq!(config.credential_version, 4);
     }
 
     #[test]
@@ -1295,683 +1710,6 @@ mod tests {
             "high ", "max\n", "null",
         ] {
             assert_eq!(ReasoningEffort::parse(invalid), None, "{invalid:?}");
-        }
-        assert_eq!(
-            ReasoningEffortUpdate::explicit(Some(ReasoningEffort::High)),
-            ReasoningEffortUpdate::Value(ReasoningEffort::High)
-        );
-        assert_eq!(
-            ReasoningEffortUpdate::explicit(None),
-            ReasoningEffortUpdate::Clear
-        );
-        assert_ne!(ReasoningEffortUpdate::Clear, ReasoningEffortUpdate::Omitted);
-    }
-
-    #[test]
-    fn settings_validation_enforces_key_rules() {
-        let ok_saved = SettingsState::Ok {
-            base_url: "https://a.example/v1".to_string(),
-            model: "m1".to_string(),
-            has_key: true,
-            role_prompt: String::new(),
-            stream_enabled: true,
-            reasoning_effort: None,
-        };
-
-        // 首次/缺失/不可读：密钥必填。
-        for state in [SettingsState::Missing, SettingsState::Unreadable] {
-            assert_eq!(
-                validate_settings(
-                    &state,
-                    "https://a.example",
-                    "m",
-                    "  ",
-                    None,
-                    ReasoningEffortUpdate::Omitted,
-                    RolePromptUpdate::Omitted
-                ),
-                Err(SettingsError::KeyRequired)
-            );
-            let validated = validate_settings(
-                &state,
-                "https://a.example",
-                " m ",
-                " sk ",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::Omitted,
-            )
-            .unwrap();
-            assert_eq!(validated.base_url, "https://a.example");
-            assert_eq!(validated.model, "m");
-            assert_eq!(validated.api_key.as_deref(), Some("sk"));
-        }
-
-        // 同源只改路径/模型可留空密钥；换源留空必须拒绝。
-        let same = validate_settings(
-            &ok_saved,
-            "https://A.example:443/v2/",
-            "m2",
-            "",
-            None,
-            ReasoningEffortUpdate::Omitted,
-            RolePromptUpdate::Omitted,
-        )
-        .unwrap();
-        assert_eq!(same.base_url, "https://a.example/v2");
-        assert_eq!(same.api_key, None);
-        assert_eq!(
-            validate_settings(
-                &ok_saved,
-                "https://a.example:8443/v1",
-                "m2",
-                "",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::Omitted
-            ),
-            Err(SettingsError::KeyRequired)
-        );
-        assert_eq!(
-            validate_settings(
-                &ok_saved,
-                "https://b.example/v1",
-                "m2",
-                "  ",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::Omitted
-            ),
-            Err(SettingsError::KeyRequired)
-        );
-
-        // 换源或同源填写新密钥都允许并覆盖。
-        let replaced = validate_settings(
-            &ok_saved,
-            "https://b.example/v1",
-            "m2",
-            " new ",
-            None,
-            ReasoningEffortUpdate::Omitted,
-            RolePromptUpdate::Omitted,
-        )
-        .unwrap();
-        assert_eq!(replaced.api_key.as_deref(), Some("new"));
-        let replaced_same = validate_settings(
-            &ok_saved,
-            "https://a.example/v2",
-            "m2",
-            "new",
-            Some(false),
-            ReasoningEffortUpdate::Omitted,
-            RolePromptUpdate::Omitted,
-        )
-        .unwrap();
-        assert_eq!(replaced_same.api_key.as_deref(), Some("new"));
-        assert_eq!(replaced_same.stream_enabled, Some(false));
-        assert_eq!(same.stream_enabled, None);
-
-        // 已保存但无密钥时留空仍需新密钥。
-        let keyless = SettingsState::Ok {
-            base_url: "https://a.example/v1".to_string(),
-            model: "m1".to_string(),
-            has_key: false,
-            role_prompt: String::new(),
-            stream_enabled: true,
-            reasoning_effort: None,
-        };
-        assert_eq!(
-            validate_settings(
-                &keyless,
-                "https://a.example/v2",
-                "m2",
-                "",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::Omitted
-            ),
-            Err(SettingsError::KeyRequired)
-        );
-
-        // 非法字段一律 invalid。
-        assert_eq!(
-            validate_settings(
-                &ok_saved,
-                "http://a.example",
-                "m2",
-                "k",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::Omitted
-            ),
-            Err(SettingsError::Invalid)
-        );
-        assert_eq!(
-            validate_settings(
-                &ok_saved,
-                "https://a.example",
-                "",
-                "k",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::Omitted
-            ),
-            Err(SettingsError::Invalid)
-        );
-        assert_eq!(
-            validate_settings(
-                &ok_saved,
-                "https://a.example",
-                "m2",
-                "k\nk",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::Omitted
-            ),
-            Err(SettingsError::Invalid)
-        );
-    }
-
-    #[test]
-    fn reasoning_effort_validation_enforces_target_and_key_rules() {
-        let target_saved = SettingsState::Ok {
-            base_url: "https://API.DeepSeek.COM:443/".to_string(),
-            model: "  deepseek-flash  ".to_string(),
-            has_key: true,
-            role_prompt: String::new(),
-            stream_enabled: true,
-            reasoning_effort: Some(ReasoningEffort::Max),
-        };
-        for effort in [
-            ReasoningEffort::Low,
-            ReasoningEffort::High,
-            ReasoningEffort::Max,
-        ] {
-            let validated = validate_settings(
-                &target_saved,
-                "https://api.deepseek.com/",
-                "deepseek-flash",
-                "",
-                None,
-                ReasoningEffortUpdate::Value(effort),
-                RolePromptUpdate::Omitted,
-            )
-            .unwrap();
-            assert_eq!(validated.base_url, "https://api.deepseek.com");
-            assert_eq!(validated.model, "deepseek-flash");
-            assert_eq!(validated.api_key, None);
-            assert_eq!(
-                validated.reasoning_effort,
-                ReasoningEffortUpdate::Value(effort)
-            );
-        }
-        let omitted = validate_settings(
-            &target_saved,
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            "",
-            None,
-            ReasoningEffortUpdate::Omitted,
-            RolePromptUpdate::Omitted,
-        )
-        .unwrap();
-        assert_eq!(omitted.reasoning_effort, ReasoningEffortUpdate::Omitted);
-        let cleared = validate_settings(
-            &target_saved,
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            "",
-            None,
-            ReasoningEffortUpdate::Clear,
-            RolePromptUpdate::Omitted,
-        )
-        .unwrap();
-        assert_eq!(cleared.reasoning_effort, ReasoningEffortUpdate::Clear);
-        assert_eq!(target_saved.reasoning_effort(), Some(ReasoningEffort::Max));
-
-        // 非目标配置设置档位一律 invalid，且优先于密钥要求。
-        for (base, model) in [
-            ("https://api.deepseek.com/v1", "deepseek-flash"),
-            ("https://api.deepseek.com", "deepseek-v4-flash"),
-            ("https://api.example.com", "deepseek-flash"),
-        ] {
-            assert_eq!(
-                validate_settings(
-                    &SettingsState::Missing,
-                    base,
-                    model,
-                    "k",
-                    None,
-                    ReasoningEffortUpdate::Value(ReasoningEffort::Low),
-                    RolePromptUpdate::Omitted
-                ),
-                Err(SettingsError::Invalid),
-                "{base} / {model}"
-            );
-            assert_eq!(
-                validate_settings(
-                    &target_saved,
-                    base,
-                    model,
-                    "",
-                    None,
-                    ReasoningEffortUpdate::Value(ReasoningEffort::Low),
-                    RolePromptUpdate::Omitted
-                ),
-                Err(SettingsError::Invalid),
-                "{base} / {model}"
-            );
-            assert_eq!(
-                validate_settings(
-                    &SettingsState::Missing,
-                    base,
-                    model,
-                    "",
-                    None,
-                    ReasoningEffortUpdate::Value(ReasoningEffort::Low),
-                    RolePromptUpdate::Omitted
-                ),
-                Err(SettingsError::Invalid),
-                "{base} / {model}"
-            );
-        }
-        // 非目标的显式清空与缺省合法，但仍遵循密钥规则。
-        let clear_with_key = validate_settings(
-            &SettingsState::Missing,
-            "https://api.deepseek.com/v1",
-            "deepseek-flash",
-            "k",
-            None,
-            ReasoningEffortUpdate::Clear,
-            RolePromptUpdate::Omitted,
-        )
-        .unwrap();
-        assert_eq!(clear_with_key.api_key.as_deref(), Some("k"));
-        assert_eq!(
-            clear_with_key.reasoning_effort,
-            ReasoningEffortUpdate::Clear
-        );
-        let omitted_with_key = validate_settings(
-            &SettingsState::Missing,
-            "https://api.deepseek.com/v1",
-            "deepseek-flash",
-            "k",
-            None,
-            ReasoningEffortUpdate::Omitted,
-            RolePromptUpdate::Omitted,
-        )
-        .unwrap();
-        assert_eq!(
-            omitted_with_key.reasoning_effort,
-            ReasoningEffortUpdate::Omitted
-        );
-        assert_eq!(
-            validate_settings(
-                &SettingsState::Missing,
-                "https://api.deepseek.com/v1",
-                "deepseek-flash",
-                "",
-                None,
-                ReasoningEffortUpdate::Clear,
-                RolePromptUpdate::Omitted
-            ),
-            Err(SettingsError::KeyRequired)
-        );
-        let clear_same_origin = validate_settings(
-            &target_saved,
-            "https://api.deepseek.com",
-            "deepseek-v4-flash",
-            "",
-            None,
-            ReasoningEffortUpdate::Clear,
-            RolePromptUpdate::Omitted,
-        )
-        .unwrap();
-        assert_eq!(clear_same_origin.api_key, None);
-        assert_eq!(
-            clear_same_origin.reasoning_effort,
-            ReasoningEffortUpdate::Clear
-        );
-        // 目标配置设档位时密钥规则不变。
-        assert_eq!(
-            validate_settings(
-                &SettingsState::Missing,
-                "https://api.deepseek.com",
-                "deepseek-flash",
-                "",
-                None,
-                ReasoningEffortUpdate::Value(ReasoningEffort::High),
-                RolePromptUpdate::Omitted
-            ),
-            Err(SettingsError::KeyRequired)
-        );
-        assert_eq!(target_saved.reasoning_effort(), Some(ReasoningEffort::Max));
-        let non_target = SettingsState::Ok {
-            base_url: "https://api.deepseek.com/v1".to_string(),
-            model: "deepseek-flash".to_string(),
-            has_key: true,
-            role_prompt: String::new(),
-            stream_enabled: true,
-            reasoning_effort: Some(ReasoningEffort::Max),
-        };
-        assert_eq!(non_target.reasoning_effort(), None);
-    }
-
-    #[test]
-    fn settings_request_json_omits_or_includes_key() {
-        let without_key = ValidatedSettings {
-            base_url: "https://a.example/v1".to_string(),
-            model: "m".to_string(),
-            api_key: None,
-            stream_enabled: None,
-            reasoning_effort: ReasoningEffortUpdate::Omitted,
-            role_prompt: RolePromptUpdate::Omitted,
-        };
-        assert_eq!(
-            save_settings_request_json(&without_key),
-            r#"{"baseUrl":"https://a.example/v1","model":"m"}"#
-        );
-        let with_key = ValidatedSettings {
-            base_url: "https://a.example/v1".to_string(),
-            model: "m".to_string(),
-            api_key: Some("sk-1".to_string()),
-            stream_enabled: None,
-            reasoning_effort: ReasoningEffortUpdate::Omitted,
-            role_prompt: RolePromptUpdate::Omitted,
-        };
-        assert_eq!(
-            save_settings_request_json(&with_key),
-            r#"{"baseUrl":"https://a.example/v1","model":"m","apiKey":"sk-1"}"#
-        );
-        let cleared = ValidatedSettings {
-            base_url: "https://api.deepseek.com".to_string(),
-            model: "deepseek-flash".to_string(),
-            api_key: None,
-            stream_enabled: None,
-            reasoning_effort: ReasoningEffortUpdate::Clear,
-            role_prompt: RolePromptUpdate::Omitted,
-        };
-        assert_eq!(
-            save_settings_request_json(&cleared),
-            r#"{"baseUrl":"https://api.deepseek.com","model":"deepseek-flash","reasoningEffort":null}"#
-        );
-        let set_max = ValidatedSettings {
-            base_url: "https://api.deepseek.com".to_string(),
-            model: "deepseek-flash".to_string(),
-            api_key: Some("sk-1".to_string()),
-            stream_enabled: Some(false),
-            reasoning_effort: ReasoningEffortUpdate::Value(ReasoningEffort::Max),
-            role_prompt: RolePromptUpdate::Omitted,
-        };
-        assert_eq!(
-            save_settings_request_json(&set_max),
-            r#"{"baseUrl":"https://api.deepseek.com","model":"deepseek-flash","apiKey":"sk-1","streamEnabled":false,"reasoningEffort":"max"}"#
-        );
-        for (effort, wire) in [
-            (ReasoningEffort::Low, "low"),
-            (ReasoningEffort::High, "high"),
-            (ReasoningEffort::Max, "max"),
-        ] {
-            assert_eq!(effort.as_str(), wire);
-            assert_eq!(ReasoningEffort::parse(wire), Some(effort));
-        }
-        let with_stream = ValidatedSettings {
-            base_url: "https://a.example/v1".to_string(),
-            model: "m".to_string(),
-            api_key: Some("sk-1".to_string()),
-            stream_enabled: Some(false),
-            reasoning_effort: ReasoningEffortUpdate::Omitted,
-            role_prompt: RolePromptUpdate::Omitted,
-        };
-        assert_eq!(
-            save_settings_request_json(&with_stream),
-            r#"{"baseUrl":"https://a.example/v1","model":"m","apiKey":"sk-1","streamEnabled":false}"#
-        );
-        let stream_only = ValidatedSettings {
-            base_url: "https://a.example/v1".to_string(),
-            model: "m".to_string(),
-            api_key: None,
-            stream_enabled: Some(true),
-            reasoning_effort: ReasoningEffortUpdate::Omitted,
-            role_prompt: RolePromptUpdate::Omitted,
-        };
-        assert_eq!(
-            save_settings_request_json(&stream_only),
-            r#"{"baseUrl":"https://a.example/v1","model":"m","streamEnabled":true}"#
-        );
-    }
-
-    #[test]
-    fn summary_parsing_is_strict_about_state_and_fields() {
-        assert_eq!(
-            parse_settings_summary(
-                r#"{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true}"#
-            ),
-            SettingsState::Ok {
-                base_url: "https://a.example".to_string(),
-                model: "m".to_string(),
-                has_key: true,
-                role_prompt: String::new(),
-                stream_enabled: true,
-                reasoning_effort: None,
-            }
-        );
-        assert_eq!(
-            parse_settings_summary(
-                r#"{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true,"streamEnabled":false}"#
-            ),
-            SettingsState::Ok {
-                base_url: "https://a.example".to_string(),
-                model: "m".to_string(),
-                has_key: true,
-                role_prompt: String::new(),
-                stream_enabled: false,
-                reasoning_effort: None,
-            }
-        );
-        assert_eq!(SettingsState::Missing.stream_enabled(), true);
-        assert_eq!(SettingsState::Unreadable.stream_enabled(), true);
-        assert_eq!(
-            parse_settings_summary(r#"{"state":"missing"}"#),
-            SettingsState::Missing
-        );
-        assert_eq!(
-            parse_settings_summary(r#"{"state":"unreadable"}"#),
-            SettingsState::Unreadable
-        );
-        for bad in [
-            "",
-            "not json",
-            r#"{"state":"ok"}"#,
-            r#"{"state":"ok","baseUrl":"https://a.example","model":"m"}"#,
-            r#"{"state":"ok","baseUrl":1,"model":"m","hasKey":true}"#,
-            r#"{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true,"streamEnabled":"yes"}"#,
-            r#"{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true,"streamEnabled":1}"#,
-            r#"{"state":"weird"}"#,
-            "[]",
-        ] {
-            assert_eq!(
-                parse_settings_summary(bad),
-                SettingsState::Unreadable,
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn summary_reasoning_effort_is_target_only_and_optional() {
-        let target_none = parse_settings_summary(
-            r#"{"state":"ok","baseUrl":"https://api.deepseek.com","model":"deepseek-flash","hasKey":true}"#,
-        );
-        assert_eq!(
-            target_none,
-            SettingsState::Ok {
-                base_url: "https://api.deepseek.com".to_string(),
-                model: "deepseek-flash".to_string(),
-                has_key: true,
-                role_prompt: String::new(),
-                stream_enabled: true,
-                reasoning_effort: None,
-            }
-        );
-        let target_effort = |effort: &str| {
-            parse_settings_summary(&format!(
-                r#"{{"state":"ok","baseUrl":"https://api.deepseek.com","model":"deepseek-flash","hasKey":true,"reasoningEffort":"{effort}"}}"#
-            ))
-        };
-        for (wire, effort) in [
-            ("low", ReasoningEffort::Low),
-            ("high", ReasoningEffort::High),
-            ("max", ReasoningEffort::Max),
-        ] {
-            assert_eq!(
-                target_effort(wire),
-                SettingsState::Ok {
-                    base_url: "https://api.deepseek.com".to_string(),
-                    model: "deepseek-flash".to_string(),
-                    has_key: true,
-                    role_prompt: String::new(),
-                    stream_enabled: true,
-                    reasoning_effort: Some(effort),
-                }
-            );
-        }
-        // 未知/非法可选值按未设置处理，不使整份摘要不可读。
-        for extra in [
-            r#","reasoningEffort":null"#,
-            r#","reasoningEffort":"none""#,
-            r#","reasoningEffort":"medium""#,
-            r#","reasoningEffort":"LOW""#,
-            r#","reasoningEffort":" low""#,
-            r#","reasoningEffort":1"#,
-            r#","reasoningEffort":true"#,
-            r#","reasoningEffort":[]"#,
-            r#","reasoningEffort":{}"#,
-        ] {
-            assert_eq!(
-                parse_settings_summary(&format!(
-                    r#"{{"state":"ok","baseUrl":"https://api.deepseek.com","model":"deepseek-flash","hasKey":true{extra}}}"#
-                )),
-                SettingsState::Ok {
-                    base_url: "https://api.deepseek.com".to_string(),
-                    model: "deepseek-flash".to_string(),
-                    has_key: true,
-                    role_prompt: String::new(),
-                    stream_enabled: true,
-                    reasoning_effort: None,
-                },
-                "{extra}"
-            );
-        }
-        // 非目标配置即使带有效档位也视为未设置。
-        for (base, model) in [
-            ("https://api.deepseek.com/v1", "deepseek-flash"),
-            ("https://api.deepseek.com", "deepseek-v4-flash"),
-            ("https://api.deepseek.com", "deepseek-v4-pro"),
-            ("https://api.example.com", "deepseek-flash"),
-        ] {
-            assert_eq!(
-                parse_settings_summary(&format!(
-                    r#"{{"state":"ok","baseUrl":"{base}","model":"{model}","hasKey":true,"reasoningEffort":"max"}}"#
-                )),
-                SettingsState::Ok {
-                    base_url: base.to_string(),
-                    model: model.to_string(),
-                    has_key: true,
-                    role_prompt: String::new(),
-                    stream_enabled: true,
-                    reasoning_effort: None,
-                },
-                "{base} / {model}"
-            );
-        }
-        // 目标判定按规范化值；hasKey=false 不丢失有效档位。
-        assert_eq!(
-            parse_settings_summary(
-                r#"{"state":"ok","baseUrl":"https://API.DeepSeek.COM:443/","model":"  deepseek-flash  ","hasKey":false,"reasoningEffort":"high"}"#
-            ),
-            SettingsState::Ok {
-                base_url: "https://API.DeepSeek.COM:443/".to_string(),
-                model: "  deepseek-flash  ".to_string(),
-                has_key: false,
-                role_prompt: String::new(),
-                stream_enabled: true,
-                reasoning_effort: Some(ReasoningEffort::High),
-            }
-        );
-    }
-
-    #[test]
-    fn save_settings_response_parsing() {
-        let ok = parse_save_settings_response(
-            r#"{"ok":true,"summary":{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            ok,
-            SettingsState::Ok {
-                base_url: "https://a.example".to_string(),
-                model: "m".to_string(),
-                has_key: true,
-                role_prompt: String::new(),
-                stream_enabled: true,
-                reasoning_effort: None,
-            }
-        );
-        assert_eq!(
-            parse_save_settings_response(
-                r#"{"ok":true,"summary":{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true,"streamEnabled":false}}"#
-            )
-            .unwrap(),
-            SettingsState::Ok {
-                base_url: "https://a.example".to_string(),
-                model: "m".to_string(),
-                has_key: true,
-                role_prompt: String::new(),
-                stream_enabled: false,
-                reasoning_effort: None,
-            }
-        );
-        assert_eq!(
-            parse_save_settings_response(
-                r#"{"ok":true,"summary":{"state":"ok","baseUrl":"https://api.deepseek.com","model":"deepseek-flash","hasKey":true,"streamEnabled":true,"reasoningEffort":"max"}}"#
-            )
-            .unwrap(),
-            SettingsState::Ok {
-                base_url: "https://api.deepseek.com".to_string(),
-                model: "deepseek-flash".to_string(),
-                has_key: true,
-                role_prompt: String::new(),
-                stream_enabled: true,
-                reasoning_effort: Some(ReasoningEffort::Max),
-            }
-        );
-        assert_eq!(
-            parse_save_settings_response(r#"{"ok":false,"error":"invalid"}"#),
-            Err(SaveSettingsError::Invalid)
-        );
-        assert_eq!(
-            parse_save_settings_response(r#"{"ok":false,"error":"key_required"}"#),
-            Err(SaveSettingsError::KeyRequired)
-        );
-        assert_eq!(
-            parse_save_settings_response(r#"{"ok":false,"error":"storage"}"#),
-            Err(SaveSettingsError::Storage)
-        );
-        for bad in [
-            "",
-            "not json",
-            r#"{"ok":false,"error":"other"}"#,
-            r#"{"ok":false}"#,
-            r#"{"ok":true}"#,
-            r#"{"ok":true,"summary":{"state":"missing"}}"#,
-            r#"{"ok":true,"summary":"nope"}"#,
-        ] {
-            assert_eq!(
-                parse_save_settings_response(bad),
-                Err(SaveSettingsError::Storage),
-                "{bad}"
-            );
         }
     }
 
@@ -2727,450 +2465,6 @@ mod tests {
     }
 
     #[test]
-    fn role_prompt_validation_order_and_boundaries() {
-        assert_eq!(normalize_role_prompt(""), Ok(String::new()));
-        assert_eq!(normalize_role_prompt(" \t\r\n "), Ok(String::new()));
-        assert_eq!(normalize_role_prompt("\u{3000}\n"), Ok(String::new()));
-        assert_eq!(
-            normalize_role_prompt("  line1\nline2\tindented  "),
-            Ok("line1\nline2\tindented".to_string())
-        );
-        assert_eq!(
-            normalize_role_prompt("\n  line1\n  line2\n"),
-            Ok("line1\n  line2".to_string())
-        );
-
-        // 2000 个 Unicode 标量允许（即使 UTF-8 字节数超过 2000）；2001 拒绝。
-        let exact = "你".repeat(MAX_ROLE_CHARS);
-        assert_eq!(exact.chars().count(), MAX_ROLE_CHARS);
-        assert_eq!(
-            normalize_role_prompt(&format!("  {exact}  ")),
-            Ok(exact.clone())
-        );
-        assert_eq!(
-            normalize_role_prompt(&"你".repeat(MAX_ROLE_CHARS + 1)),
-            Err(SettingsError::RoleTooLong)
-        );
-        assert_eq!(
-            normalize_role_prompt(&"a".repeat(MAX_ROLE_CHARS + 1)),
-            Err(SettingsError::RoleTooLong)
-        );
-        // 全空白先于长度判定：超长全空白视为清空。
-        assert_eq!(
-            normalize_role_prompt(&" ".repeat(MAX_ROLE_CHARS + 1)),
-            Ok(String::new())
-        );
-        // 首尾裁剪后才计长度。
-        assert_eq!(
-            normalize_role_prompt(&format!(
-                "{}a{}",
-                " ".repeat(10),
-                "b".repeat(MAX_ROLE_CHARS - 1)
-            )),
-            Ok(format!("a{}", "b".repeat(MAX_ROLE_CHARS - 1)))
-        );
-
-        // 允许 LF/CR/制表符；内部其他控制字符拒绝。
-        assert_eq!(
-            normalize_role_prompt("line1\r\n\tline2"),
-            Ok("line1\r\n\tline2".to_string())
-        );
-        for bad in [
-            "\0", "a\0b", "a\u{1}b", "a\u{8}b", "a\u{b}b", "a\u{c}b", "a\u{7f}b", "a\u{85}b",
-            "a\u{9f}b", "  \0  ",
-        ] {
-            assert_eq!(
-                normalize_role_prompt(bad),
-                Err(SettingsError::RoleInvalid),
-                "{bad:?}"
-            );
-        }
-        // 长度错误优先于控制字符错误；恰好 2000 含控制字符报 role_invalid。
-        let over_with_control = format!("{}\0", "a".repeat(MAX_ROLE_CHARS));
-        assert_eq!(over_with_control.chars().count(), MAX_ROLE_CHARS + 1);
-        assert_eq!(
-            normalize_role_prompt(&over_with_control),
-            Err(SettingsError::RoleTooLong)
-        );
-        let exact_with_control = format!("{}\0", "a".repeat(MAX_ROLE_CHARS - 1));
-        assert_eq!(exact_with_control.chars().count(), MAX_ROLE_CHARS);
-        assert_eq!(
-            normalize_role_prompt(&exact_with_control),
-            Err(SettingsError::RoleInvalid)
-        );
-
-        assert_eq!(
-            RolePromptUpdate::explicit("  温和  "),
-            RolePromptUpdate::Value("  温和  ".to_string())
-        );
-        assert_eq!(
-            RolePromptUpdate::explicit(""),
-            RolePromptUpdate::Value(String::new())
-        );
-        assert_ne!(RolePromptUpdate::Clear, RolePromptUpdate::Omitted);
-    }
-
-    #[test]
-    fn role_setting_validation_follows_field_order_and_normalizes_role() {
-        let saved_with_key = SettingsState::Ok {
-            base_url: "https://a.example/v1".to_string(),
-            model: "m".to_string(),
-            has_key: true,
-            role_prompt: "旧角色".to_string(),
-            reasoning_effort: None,
-            stream_enabled: true,
-        };
-        let too_long = "a".repeat(MAX_ROLE_CHARS + 1);
-        let invalid = "bad\0role".to_string();
-
-        // 地址 → 模型 → API Key/换源 → 思考强度 → 流式输出 → 角色；首个错误优先。
-        assert_eq!(
-            validate_settings(
-                &saved_with_key,
-                "http://a.example",
-                "m",
-                "",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::explicit(too_long.as_str())
-            ),
-            Err(SettingsError::Invalid)
-        );
-        assert_eq!(
-            validate_settings(
-                &saved_with_key,
-                "https://a.example",
-                "",
-                "",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::explicit(invalid.as_str())
-            ),
-            Err(SettingsError::Invalid)
-        );
-        assert_eq!(
-            validate_settings(
-                &saved_with_key,
-                "https://a.example/v2",
-                "m",
-                "bad\nkey",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::explicit(too_long.as_str())
-            ),
-            Err(SettingsError::Invalid)
-        );
-        assert_eq!(
-            validate_settings(
-                &SettingsState::Missing,
-                "https://a.example",
-                "m",
-                "",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::explicit(too_long.as_str())
-            ),
-            Err(SettingsError::KeyRequired)
-        );
-        assert_eq!(
-            validate_settings(
-                &SettingsState::Missing,
-                "https://a.example",
-                "m",
-                "",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::explicit(invalid.as_str())
-            ),
-            Err(SettingsError::KeyRequired)
-        );
-        assert_eq!(
-            validate_settings(
-                &saved_with_key,
-                "https://b.example/v1",
-                "m",
-                "",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::explicit(invalid.as_str())
-            ),
-            Err(SettingsError::KeyRequired)
-        );
-        // 非目标显式档位 invalid 优先于密钥与角色。
-        assert_eq!(
-            validate_settings(
-                &saved_with_key,
-                "https://api.deepseek.com/v1",
-                "deepseek-flash",
-                "",
-                None,
-                ReasoningEffortUpdate::Value(ReasoningEffort::Low),
-                RolePromptUpdate::explicit(too_long.as_str())
-            ),
-            Err(SettingsError::Invalid)
-        );
-
-        // 密钥通过后校验角色；合法角色裁剪首尾空白并保留内部换行/缩进。
-        assert_eq!(
-            validate_settings(
-                &saved_with_key,
-                "https://a.example/v2",
-                "m",
-                "",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::explicit(too_long.as_str())
-            ),
-            Err(SettingsError::RoleTooLong)
-        );
-        assert_eq!(
-            validate_settings(
-                &saved_with_key,
-                "https://a.example/v2",
-                "m",
-                "k",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::explicit(invalid.as_str())
-            ),
-            Err(SettingsError::RoleInvalid)
-        );
-        let normalized = validate_settings(
-            &SettingsState::Missing,
-            "https://api.deepseek.com",
-            "deepseek-flash",
-            "k",
-            Some(false),
-            ReasoningEffortUpdate::Value(ReasoningEffort::High),
-            RolePromptUpdate::explicit("  第一行\n  第二行  "),
-        )
-        .unwrap();
-        assert_eq!(
-            normalized.role_prompt,
-            RolePromptUpdate::Value("第一行\n  第二行".to_string())
-        );
-        assert_eq!(normalized.api_key.as_deref(), Some("k"));
-        assert_eq!(normalized.stream_enabled, Some(false));
-        assert_eq!(
-            normalized.reasoning_effort,
-            ReasoningEffortUpdate::Value(ReasoningEffort::High)
-        );
-
-        let whitespace = validate_settings(
-            &saved_with_key,
-            "https://a.example/v2",
-            "m",
-            "",
-            None,
-            ReasoningEffortUpdate::Omitted,
-            RolePromptUpdate::explicit(" \n\t "),
-        )
-        .unwrap();
-        assert_eq!(whitespace.role_prompt, RolePromptUpdate::Clear);
-        let omitted = validate_settings(
-            &saved_with_key,
-            "https://a.example/v2",
-            "m",
-            "",
-            None,
-            ReasoningEffortUpdate::Omitted,
-            RolePromptUpdate::Omitted,
-        )
-        .unwrap();
-        assert_eq!(omitted.role_prompt, RolePromptUpdate::Omitted);
-        let cleared = validate_settings(
-            &saved_with_key,
-            "https://a.example/v2",
-            "m",
-            "",
-            None,
-            ReasoningEffortUpdate::Omitted,
-            RolePromptUpdate::Clear,
-        )
-        .unwrap();
-        assert_eq!(cleared.role_prompt, RolePromptUpdate::Clear);
-
-        // 2000 字边界允许；2001 字拒绝且不静默截断。
-        let exact = "你".repeat(MAX_ROLE_CHARS);
-        let max_valid = validate_settings(
-            &SettingsState::Missing,
-            "https://a.example",
-            "m",
-            "k",
-            None,
-            ReasoningEffortUpdate::Omitted,
-            RolePromptUpdate::explicit(exact.as_str()),
-        )
-        .unwrap();
-        assert_eq!(
-            max_valid.role_prompt,
-            RolePromptUpdate::Value(exact.clone())
-        );
-        assert_eq!(
-            validate_settings(
-                &SettingsState::Missing,
-                "https://a.example",
-                "m",
-                "k",
-                None,
-                ReasoningEffortUpdate::Omitted,
-                RolePromptUpdate::explicit(&"你".repeat(MAX_ROLE_CHARS + 1))
-            ),
-            Err(SettingsError::RoleTooLong)
-        );
-    }
-
-    #[test]
-    fn settings_request_json_carries_role_when_explicit() {
-        let cleared = ValidatedSettings {
-            base_url: "https://a.example/v1".to_string(),
-            model: "m".to_string(),
-            api_key: None,
-            stream_enabled: None,
-            reasoning_effort: ReasoningEffortUpdate::Omitted,
-            role_prompt: RolePromptUpdate::Clear,
-        };
-        assert_eq!(
-            save_settings_request_json(&cleared),
-            r#"{"baseUrl":"https://a.example/v1","model":"m","rolePrompt":""}"#
-        );
-        let with_role = ValidatedSettings {
-            base_url: "https://a.example/v1".to_string(),
-            model: "m".to_string(),
-            api_key: Some("sk-1".to_string()),
-            stream_enabled: Some(false),
-            reasoning_effort: ReasoningEffortUpdate::Value(ReasoningEffort::High),
-            role_prompt: RolePromptUpdate::Value("温和\n简洁 \"助手\"".to_string()),
-        };
-        assert_eq!(
-            save_settings_request_json(&with_role),
-            r#"{"baseUrl":"https://a.example/v1","model":"m","apiKey":"sk-1","streamEnabled":false,"reasoningEffort":"high","rolePrompt":"温和\n简洁 \"助手\""}"#
-        );
-        let value: serde_json::Value =
-            serde_json::from_str(&save_settings_request_json(&with_role)).unwrap();
-        assert_eq!(value["baseUrl"], "https://a.example/v1");
-        assert_eq!(value["model"], "m");
-        assert_eq!(value["apiKey"], "sk-1");
-        assert_eq!(value["streamEnabled"], false);
-        assert_eq!(value["reasoningEffort"], "high");
-        assert_eq!(value["rolePrompt"], "温和\n简洁 \"助手\"");
-        assert_eq!(value.as_object().unwrap().len(), 6);
-    }
-
-    #[test]
-    fn summary_role_prompt_is_optional_normalized_and_tolerates_invalid_values() {
-        let target = |role_json: &str| {
-            parse_settings_summary(&format!(
-                r#"{{"state":"ok","baseUrl":"https://api.example.com/v1","model":"deepseek-v4-flash","hasKey":true,"rolePrompt":{role_json}}}"#
-            ))
-        };
-        let expected = |role_prompt: String| SettingsState::Ok {
-            base_url: "https://api.example.com/v1".to_string(),
-            model: "deepseek-v4-flash".to_string(),
-            has_key: true,
-            role_prompt,
-            reasoning_effort: None,
-            stream_enabled: true,
-        };
-        let valid_json = serde_json::to_string("  第一行\n  第二行  ").unwrap();
-        assert_eq!(
-            target(&valid_json),
-            expected("第一行\n  第二行".to_string())
-        );
-        assert_eq!(target(r#""""#), expected(String::new()));
-        assert_eq!(target(r#"" \n\t ""#), expected(String::new()));
-        assert_eq!(target(r#"null"#), expected(String::new()));
-        assert_eq!(target("1"), expected(String::new()));
-        assert_eq!(target("true"), expected(String::new()));
-        assert_eq!(target("[]"), expected(String::new()));
-        assert_eq!(target("{}"), expected(String::new()));
-        let too_long = serde_json::to_string(&"a".repeat(MAX_ROLE_CHARS + 1)).unwrap();
-        assert_eq!(target(&too_long), expected(String::new()));
-        for invalid in ["bad\0role", "bad\u{0001}role", "bad\u{7f}role"] {
-            let json = serde_json::to_string(invalid).unwrap();
-            assert_eq!(target(&json), expected(String::new()), "{invalid:?}");
-        }
-        // 缺失 rolePrompt 按空；角色不依赖服务/模型目标，也不受 hasKey 影响。
-        let missing = parse_settings_summary(
-            r#"{"state":"ok","baseUrl":"https://api.example.com/v1","model":"deepseek-v4-flash","hasKey":false}"#,
-        );
-        assert_eq!(
-            missing,
-            SettingsState::Ok {
-                base_url: "https://api.example.com/v1".to_string(),
-                model: "deepseek-v4-flash".to_string(),
-                has_key: false,
-                role_prompt: String::new(),
-                reasoning_effort: None,
-                stream_enabled: true,
-            }
-        );
-        let role_kept = parse_settings_summary(
-            r#"{"state":"ok","baseUrl":"https://api.example.com/v1","model":"deepseek-v4-flash","hasKey":false,"rolePrompt":"保留角色"}"#,
-        );
-        assert_eq!(
-            role_kept,
-            SettingsState::Ok {
-                base_url: "https://api.example.com/v1".to_string(),
-                model: "deepseek-v4-flash".to_string(),
-                has_key: false,
-                role_prompt: "保留角色".to_string(),
-                reasoning_effort: None,
-                stream_enabled: true,
-            }
-        );
-        // 与 #8/#10 摘要字段共存。
-        let combined = parse_settings_summary(
-            r#"{"state":"ok","baseUrl":"https://api.deepseek.com","model":"deepseek-flash","hasKey":true,"streamEnabled":false,"reasoningEffort":"max","rolePrompt":"  角色  "}"#,
-        );
-        assert_eq!(
-            combined,
-            SettingsState::Ok {
-                base_url: "https://api.deepseek.com".to_string(),
-                model: "deepseek-flash".to_string(),
-                has_key: true,
-                role_prompt: "角色".to_string(),
-                reasoning_effort: Some(ReasoningEffort::Max),
-                stream_enabled: false,
-            }
-        );
-    }
-
-    #[test]
-    fn save_settings_response_parsing_with_role_errors() {
-        let ok = parse_save_settings_response(
-            r#"{"ok":true,"summary":{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true,"rolePrompt":"温和","streamEnabled":false,"reasoningEffort":null}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            ok,
-            SettingsState::Ok {
-                base_url: "https://a.example".to_string(),
-                model: "m".to_string(),
-                has_key: true,
-                role_prompt: "温和".to_string(),
-                reasoning_effort: None,
-                stream_enabled: false,
-            }
-        );
-        assert_eq!(
-            parse_save_settings_response(r#"{"ok":false,"error":"role_too_long"}"#),
-            Err(SaveSettingsError::RoleTooLong)
-        );
-        assert_eq!(
-            parse_save_settings_response(r#"{"ok":false,"error":"role_invalid"}"#),
-            Err(SaveSettingsError::RoleInvalid)
-        );
-        // 角色摘要字段即使出现，也不允许未知非法控制字符/超长值进入状态。
-        let too_long = serde_json::to_string(&"a".repeat(MAX_ROLE_CHARS + 1)).unwrap();
-        let sanitized = parse_save_settings_response(&format!(
-            r#"{{"ok":true,"summary":{{"state":"ok","baseUrl":"https://a.example","model":"m","hasKey":true,"rolePrompt":{too_long}}}}}"#
-        ))
-        .unwrap();
-        assert_eq!(sanitized.role_prompt(), "");
-    }
-
-    #[test]
     fn request_body_puts_optional_system_first_and_omits_empty_role() {
         let context = vec![
             ContextMessage {
@@ -3434,5 +2728,717 @@ mod tests {
             ),
             Err(ErrorCode::TooLarge)
         );
+    }
+}
+
+#[cfg(test)]
+mod role_settings_tests {
+    use super::*;
+
+    fn summary_selected_1() -> SettingsState {
+        parse_settings_summary(
+            r#"{"state":"ok","settingsVersion":3,"selectedRoleId":1,"streamEnabled":true,"selectedRolePrompt":"温和","roles":[{"id":0,"name":"mina","avatar":"sun","model":"deepseek-flash","reasoningEffort":null,"serviceId":null},{"id":1,"name":"阿禾","avatar":"moon","model":"deepseek-flash","reasoningEffort":"high","serviceId":1}],"services":[{"id":1,"baseUrl":"https://api.deepseek.com","source":"https://api.deepseek.com","hasKey":true,"credentialVersion":2,"roleCount":1}]}"#,
+        )
+    }
+
+    fn summary_selected_0_unconfigured() -> SettingsState {
+        parse_settings_summary(
+            r#"{"state":"ok","settingsVersion":3,"selectedRoleId":0,"streamEnabled":false,"selectedRolePrompt":"","roles":[{"id":0,"name":"mina","avatar":"sun","model":"deepseek-flash","reasoningEffort":null,"serviceId":null},{"id":1,"name":"阿禾","avatar":"moon","model":"deepseek-flash","reasoningEffort":"high","serviceId":1}],"services":[{"id":1,"baseUrl":"https://api.deepseek.com","source":"https://api.deepseek.com","hasKey":true,"credentialVersion":2}]}"#,
+        )
+    }
+
+    fn base_draft() -> RoleSaveDraft {
+        RoleSaveDraft {
+            role_id: Some(1),
+            name: "阿禾".to_string(),
+            avatar: Avatar::Moon,
+            role_prompt: String::new(),
+            model: "deepseek-flash".to_string(),
+            reasoning_effort: Some(ReasoningEffort::High),
+            service: ServiceChoice::Existing(1),
+            update_service_key: None,
+            stream_enabled: None,
+            expected_settings_version: 3,
+        }
+    }
+
+    #[test]
+    fn role_name_vectors_match_kotlin_rules() {
+        assert_eq!(normalize_role_name(" 阿禾 "), Ok("阿禾".to_string()));
+        let max = "角".repeat(20);
+        assert_eq!(normalize_role_name(&max), Ok(max.clone()));
+        assert_eq!(
+            normalize_role_name(&"角".repeat(21)),
+            Err(SaveSettingsError::NameInvalid)
+        );
+        for invalid in [
+            "",
+            "  \t\n ",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "a\u{0007}b",
+            "a\u{0085}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{202A}b",
+            "a\u{202E}b",
+            "a\u{2066}b",
+            "a\u{2069}b",
+            "a\u{200E}b",
+            "a\u{200F}b",
+            "a\u{061C}b",
+        ] {
+            assert_eq!(
+                normalize_role_name(invalid),
+                Err(SaveSettingsError::NameInvalid),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_v2_parses_fields_helpers_and_defaults() {
+        let state = summary_selected_1();
+        assert!(!state.requires_recheck());
+        assert!(!state.is_newer());
+        assert_eq!(state.selected_role_id(), 1);
+        assert_eq!(state.selected_role().unwrap().name, "阿禾");
+        assert_eq!(state.role(0).unwrap().name, "mina");
+        assert_eq!(state.service(1).unwrap().credential_version, 2);
+        assert_eq!(state.service(1).unwrap().role_count, 1);
+        assert!(state.role(1).unwrap().configured);
+        assert!(!state.role(0).unwrap().configured);
+        assert!(state.is_configured());
+        assert!(state.stream_enabled());
+        assert_eq!(state.selected_role_prompt(), "温和");
+        assert_eq!(state.selected_effort(), Some(ReasoningEffort::High));
+
+        let minimal = parse_settings_summary(
+            r#"{"state":"ok","selectedRoleId":0,"roles":[{"id":0,"name":"mina","avatar":"sun","model":"deepseek-flash","serviceId":1}],"services":[{"id":1,"baseUrl":"https://api.deepseek.com/","hasKey":true}]}"#,
+        );
+        let SettingsState::Ok(minimal) = minimal else {
+            panic!("expected ok summary");
+        };
+        assert_eq!(minimal.settings_version, 0);
+        assert!(minimal.stream_enabled);
+        assert_eq!(minimal.selected_role_prompt, "");
+        assert_eq!(minimal.roles[0].reasoning_effort, None);
+        assert_eq!(minimal.services[0].source, "https://api.deepseek.com");
+        assert_eq!(minimal.services[0].credential_version, 1);
+        assert!(minimal.roles[0].configured);
+
+        let missing = parse_settings_summary(r#"{"state":"missing"}"#);
+        let SettingsState::Missing(summary) = missing else {
+            panic!("expected synthetic missing summary");
+        };
+        assert_eq!(summary.settings_version, 0);
+        assert_eq!(summary.selected_role_id, 0);
+        assert_eq!(summary.roles.len(), 1);
+        assert_eq!(summary.roles[0].id, 0);
+        assert_eq!(summary.roles[0].name, "mina");
+        assert_eq!(summary.roles[0].avatar, Avatar::Sun);
+        assert_eq!(summary.roles[0].model, DEFAULT_MODEL);
+        assert!(summary.services.is_empty());
+        assert!(summary.stream_enabled);
+        assert!(parse_settings_summary(r#"{"state":"unreadable"}"#).requires_recheck());
+        assert!(parse_settings_summary(r#"{"state":"newer"}"#).is_newer());
+    }
+
+    #[test]
+    fn summary_v2_strictness_rejects_bad_shapes() {
+        let base = r#"{"state":"ok","settingsVersion":1,"selectedRoleId":0,"streamEnabled":true,"selectedRolePrompt":"","roles":[{"id":0,"name":"mina","avatar":"sun","model":"deepseek-flash","reasoningEffort":null,"serviceId":null},{"id":1,"name":"阿禾","avatar":"moon","model":"deepseek-flash","reasoningEffort":null,"serviceId":1}],"services":[{"id":1,"baseUrl":"https://api.deepseek.com","source":"https://api.deepseek.com","hasKey":true,"credentialVersion":1}]}"#;
+        assert!(matches!(parse_settings_summary(base), SettingsState::Ok(_)));
+        let long_prompt = format!(
+            "\"selectedRolePrompt\":\"{}\"",
+            "长".repeat(MAX_ROLE_CHARS + 1)
+        );
+        let replacements = [
+            ("\"reasoningEffort\":null", "\"reasoningEffort\":\"high\""),
+            ("\"reasoningEffort\":null", "\"reasoningEffort\":\"low\""),
+            ("\"serviceId\":1}", "\"serviceId\":null}"),
+            ("\"credentialVersion\":1", "\"credentialVersion\":0"),
+            ("https://api.deepseek.com", "http://api.deepseek.com"),
+            (
+                "\"source\":\"https://api.deepseek.com\"",
+                "\"source\":\"https://other.example\"",
+            ),
+            ("\"avatar\":\"moon\"", "\"avatar\":\"unknown\""),
+            ("\"name\":\"阿禾\"", "\"name\":\"mina\""),
+            ("\"name\":\"阿禾\"", "\"name\":\"阿\\u{2028}禾\""),
+            ("\"selectedRoleId\":0", "\"selectedRoleId\":9"),
+            ("\"selectedRolePrompt\":\"\"", long_prompt.as_str()),
+        ];
+        for (from, to) in replacements {
+            let bad = base.replacen(from, to, 1);
+            assert!(
+                matches!(parse_settings_summary(&bad), SettingsState::Unreadable),
+                "expected unreadable after replacing {from:?} with {to:?}"
+            );
+        }
+        let no_default = base.replacen(
+            r#"{"id":0,"name":"mina","avatar":"sun","model":"deepseek-flash","reasoningEffort":null,"serviceId":null},"#,
+            "",
+            1,
+        );
+        assert!(matches!(
+            parse_settings_summary(&no_default),
+            SettingsState::Unreadable
+        ));
+        let duplicate_service = base.replacen(
+            r#","services":[{"id":1,"baseUrl":"https://api.deepseek.com","source":"https://api.deepseek.com","hasKey":true,"credentialVersion":1}]"#,
+            r#","services":[{"id":1,"baseUrl":"https://api.deepseek.com","source":"https://api.deepseek.com","hasKey":true,"credentialVersion":1},{"id":2,"baseUrl":"https://api.deepseek.com","source":"https://api.deepseek.com","hasKey":true,"credentialVersion":1}]"#,
+            1,
+        );
+        assert!(matches!(
+            parse_settings_summary(&duplicate_service),
+            SettingsState::Unreadable
+        ));
+    }
+
+    #[test]
+    fn save_role_json_create_edit_and_service_variants() {
+        let current = summary_selected_1();
+        let mut created = base_draft();
+        created.role_id = None;
+        created.name = " 小满 ".to_string();
+        created.avatar = Avatar::Star;
+        created.role_prompt = "  新设定  ".to_string();
+        created.stream_enabled = Some(true);
+        let json = save_role_request_json(&current, &created).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["settingsVersion"], 3);
+        assert!(value["role"]["id"].is_null());
+        assert_eq!(value["role"]["name"], "小满");
+        assert_eq!(value["role"]["avatar"], "star");
+        assert_eq!(value["role"]["rolePrompt"], "新设定");
+        assert_eq!(value["role"]["model"], "deepseek-flash");
+        assert_eq!(value["role"]["reasoningEffort"], "high");
+        assert_eq!(value["role"]["service"]["mode"], "existing");
+        assert_eq!(value["role"]["service"]["serviceId"], 1);
+        assert_eq!(value["streamEnabled"], true);
+        assert!(value.get("updateServiceKey").is_none());
+
+        let mut edited = base_draft();
+        edited.name = "阿禾2".to_string();
+        edited.reasoning_effort = None;
+        edited.role_prompt = "新设定".to_string();
+        edited.update_service_key = Some((1, "  sk-rotated  ".to_string()));
+        let value: serde_json::Value =
+            serde_json::from_str(&save_role_request_json(&current, &edited).unwrap()).unwrap();
+        assert_eq!(value["role"]["id"], 1);
+        assert_eq!(value["role"]["name"], "阿禾2");
+        assert_eq!(value["role"]["reasoningEffort"], serde_json::Value::Null);
+        assert_eq!(value["role"]["service"]["mode"], "existing");
+        assert_eq!(value["updateServiceKey"]["serviceId"], 1);
+        assert_eq!(value["updateServiceKey"]["apiKey"], "sk-rotated");
+        assert!(value.get("streamEnabled").is_none());
+
+        let mut new_service = base_draft();
+        new_service.role_id = None;
+        new_service.name = "新角色".to_string();
+        new_service.reasoning_effort = None;
+        new_service.service = ServiceChoice::New {
+            base_url: " https://new.example/v1/ ".to_string(),
+            api_key: Some("  sk-new  ".to_string()),
+            reuse_from_service_id: None,
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&save_role_request_json(&current, &new_service).unwrap()).unwrap();
+        assert_eq!(value["role"]["service"]["mode"], "new");
+        assert_eq!(
+            value["role"]["service"]["baseUrl"],
+            "https://new.example/v1"
+        );
+        assert_eq!(value["role"]["service"]["apiKey"], "sk-new");
+        assert!(value["role"]["service"]["reuseFromServiceId"].is_null());
+
+        let mut reuse = new_service.clone();
+        reuse.service = ServiceChoice::New {
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: None,
+            reuse_from_service_id: Some(1),
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&save_role_request_json(&current, &reuse).unwrap()).unwrap();
+        assert!(value["role"]["service"]["apiKey"].is_null());
+        assert_eq!(value["role"]["service"]["reuseFromServiceId"], 1);
+    }
+
+    #[test]
+    fn save_role_validation_order_and_error_codes() {
+        let current = summary_selected_1();
+        let mut draft = base_draft();
+        draft.expected_settings_version = 2;
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::Stale)
+        );
+        draft.expected_settings_version = 3;
+        draft.role_id = Some(99);
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::RoleNotFound)
+        );
+        draft.role_id = Some(0);
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::RoleNotFound)
+        );
+        draft.role_id = Some(1);
+        draft.name = "mina".to_string();
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::NameDuplicate)
+        );
+        draft.name = "a\u{2028}b".to_string();
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::NameInvalid)
+        );
+        draft.name = "阿禾".to_string();
+        draft.service = ServiceChoice::None;
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::ServiceRequired)
+        );
+        draft.service = ServiceChoice::Existing(9);
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::ServiceNotFound)
+        );
+        draft.service = ServiceChoice::New {
+            base_url: "https://api.deepseek.com".to_string(),
+            api_key: Some("sk".to_string()),
+            reuse_from_service_id: None,
+        };
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::ServiceDuplicate)
+        );
+        draft.service = ServiceChoice::New {
+            base_url: "https://new.example".to_string(),
+            api_key: None,
+            reuse_from_service_id: None,
+        };
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::KeyRequired)
+        );
+        draft.service = ServiceChoice::New {
+            base_url: "https://new.example".to_string(),
+            api_key: None,
+            reuse_from_service_id: Some(1),
+        };
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::KeyRequired)
+        );
+        draft.service = ServiceChoice::Existing(1);
+        draft.update_service_key = Some((1, "  ".to_string()));
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::KeyRequired)
+        );
+        draft.update_service_key = Some((9, "sk".to_string()));
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::ServiceNotFound)
+        );
+        draft.update_service_key = None;
+        draft.model = "bad\nmodel".to_string();
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::Invalid)
+        );
+        draft.model = "deepseek-chat".to_string();
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::Invalid)
+        );
+        draft.model = "deepseek-flash".to_string();
+        draft.reasoning_effort = None;
+        draft.role_prompt = "你".repeat(MAX_ROLE_CHARS + 1);
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::RoleTooLong)
+        );
+        draft.role_prompt = "a\u{0007}b".to_string();
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::RoleInvalid)
+        );
+
+        let unconfigured = summary_selected_0_unconfigured();
+        let mut default_role = draft.clone();
+        default_role.role_id = Some(0);
+        default_role.name = "mina".to_string();
+        default_role.reasoning_effort = None;
+        default_role.role_prompt = String::new();
+        default_role.service = ServiceChoice::None;
+        let value: serde_json::Value =
+            serde_json::from_str(&save_role_request_json(&unconfigured, &default_role).unwrap())
+                .unwrap();
+        assert_eq!(value["role"]["service"]["mode"], "none");
+        default_role.reasoning_effort = Some(ReasoningEffort::Low);
+        assert_eq!(
+            save_role_request_json(&unconfigured, &default_role),
+            Err(SaveSettingsError::Invalid)
+        );
+
+        assert_eq!(
+            save_role_request_json(&SettingsState::Unreadable, &base_draft()),
+            Err(SaveSettingsError::Unreadable)
+        );
+        assert_eq!(
+            save_role_request_json(&SettingsState::Newer, &base_draft()),
+            Err(SaveSettingsError::Newer)
+        );
+    }
+
+    #[test]
+    fn save_response_parsing_maps_all_codes() {
+        let ok = parse_save_settings_response(&format!(
+            r#"{{"ok":true,"summary":{}}}"#,
+            summary_json_body()
+        ))
+        .unwrap();
+        assert!(matches!(ok, SettingsState::Ok(_)));
+        let missing =
+            parse_save_settings_response(r#"{"ok":true,"summary":{"state":"missing"}}"#).unwrap();
+        assert!(matches!(missing, SettingsState::Missing(_)));
+        let codes = [
+            ("invalid", SaveSettingsError::Invalid),
+            ("stale", SaveSettingsError::Stale),
+            ("role_not_found", SaveSettingsError::RoleNotFound),
+            ("name_invalid", SaveSettingsError::NameInvalid),
+            ("name_duplicate", SaveSettingsError::NameDuplicate),
+            ("service_required", SaveSettingsError::ServiceRequired),
+            ("service_not_found", SaveSettingsError::ServiceNotFound),
+            ("service_duplicate", SaveSettingsError::ServiceDuplicate),
+            ("key_required", SaveSettingsError::KeyRequired),
+            ("role_too_long", SaveSettingsError::RoleTooLong),
+            ("role_invalid", SaveSettingsError::RoleInvalid),
+            ("storage", SaveSettingsError::Storage),
+            ("unknown", SaveSettingsError::Unknown),
+            ("unreadable", SaveSettingsError::Unreadable),
+            ("newer", SaveSettingsError::Newer),
+            ("future_error", SaveSettingsError::Storage),
+        ];
+        for (wire, expected) in codes {
+            assert_eq!(
+                parse_save_settings_response(&format!(r#"{{"ok":false,"error":"{wire}"}}"#)),
+                Err(expected),
+                "{wire}"
+            );
+        }
+        assert_eq!(
+            parse_save_settings_response("not json"),
+            Err(SaveSettingsError::Storage)
+        );
+        assert_eq!(
+            parse_save_settings_response(r#"{"ok":true}"#),
+            Err(SaveSettingsError::Storage)
+        );
+        assert_eq!(
+            parse_save_settings_response(r#"{"ok":true,"summary":{"state":"newer"}}"#),
+            Err(SaveSettingsError::Newer)
+        );
+        assert_eq!(
+            parse_save_settings_response(r#"{"ok":true,"summary":{"state":"unreadable"}}"#),
+            Err(SaveSettingsError::Unreadable)
+        );
+    }
+
+    fn summary_json_body() -> &'static str {
+        r#"{"state":"ok","settingsVersion":3,"selectedRoleId":1,"streamEnabled":true,"selectedRolePrompt":"温和","roles":[{"id":0,"name":"mina","avatar":"sun","model":"deepseek-flash","reasoningEffort":null,"serviceId":null},{"id":1,"name":"阿禾","avatar":"moon","model":"deepseek-flash","reasoningEffort":"high","serviceId":1}],"services":[{"id":1,"baseUrl":"https://api.deepseek.com","source":"https://api.deepseek.com","hasKey":true,"credentialVersion":2}]}"#
+    }
+
+    #[test]
+    fn role_name_boundary_trim_and_line_separator_vectors() {
+        let exact = "角".repeat(20);
+        assert_eq!(normalize_role_name(&format!("  {exact}  ")), Ok(exact));
+        assert_eq!(
+            normalize_role_name(&"角".repeat(21)),
+            Err(SaveSettingsError::NameInvalid)
+        );
+        assert_eq!(normalize_role_name("\t阿禾\n"), Ok("阿禾".to_string()));
+        for separator in ['\u{2028}', '\u{2029}'] {
+            let name = format!("阿{separator}禾");
+            assert_eq!(
+                normalize_role_name(&name),
+                Err(SaveSettingsError::NameInvalid),
+                "U+{:04X}",
+                separator as u32
+            );
+        }
+    }
+
+    #[test]
+    fn summary_missing_and_optional_defaults() {
+        let missing = parse_settings_summary(r#"{"state":"missing"}"#);
+        assert!(matches!(missing, SettingsState::Missing(_)));
+        assert_eq!(missing.selected_role_id(), 0);
+        assert!(!missing.is_configured());
+        assert_eq!(missing.selected_role_prompt(), "");
+        assert!(missing.stream_enabled());
+        assert_eq!(missing.selected_effort(), None);
+
+        let state = parse_settings_summary(
+            r#"{"state":"ok","selectedRoleId":0,"roles":[{"id":0,"name":"mina","avatar":"sun","model":"deepseek-flash","serviceId":1}],"services":[{"id":1,"baseUrl":"https://new.example/v1/","hasKey":true}]}"#,
+        );
+        let SettingsState::Ok(summary) = state else {
+            panic!("expected ok");
+        };
+        assert_eq!(summary.settings_version, 0);
+        assert!(summary.stream_enabled);
+        assert_eq!(summary.selected_role_prompt, "");
+        assert_eq!(summary.services[0].base_url, "https://new.example/v1");
+        assert_eq!(summary.services[0].source, "https://new.example");
+        assert_eq!(summary.services[0].credential_version, 1);
+        assert_eq!(summary.roles[0].reasoning_effort, None);
+    }
+
+    #[test]
+    fn summary_rejects_invalid_effort_and_prompt() {
+        let base = r#"{"state":"ok","settingsVersion":1,"selectedRoleId":0,"streamEnabled":true,"selectedRolePrompt":"","roles":[{"id":0,"name":"mina","avatar":"sun","model":"deepseek-flash","reasoningEffort":null,"serviceId":1},{"id":1,"name":"阿禾","avatar":"moon","model":"deepseek-flash","reasoningEffort":null,"serviceId":1}],"services":[{"id":1,"baseUrl":"https://api.deepseek.com","source":"https://api.deepseek.com","hasKey":true,"credentialVersion":1}]}"#;
+        let invalid_effort = base.replacen(
+            "\"name\":\"阿禾\",\"avatar\":\"moon\",\"model\":\"deepseek-flash\",\"reasoningEffort\":null",
+            "\"name\":\"阿禾\",\"avatar\":\"moon\",\"model\":\"deepseek-flash\",\"reasoningEffort\":\"extreme\"",
+            1,
+        );
+        assert!(matches!(
+            parse_settings_summary(&invalid_effort),
+            SettingsState::Unreadable
+        ));
+        let non_target = base
+            .replacen(
+                "\"baseUrl\":\"https://api.deepseek.com\",\"source\":\"https://api.deepseek.com\"",
+                "\"baseUrl\":\"https://proxy.example\",\"source\":\"https://proxy.example\"",
+                1,
+            )
+            .replacen(
+                "\"reasoningEffort\":null,\"serviceId\":1}",
+                "\"reasoningEffort\":\"high\",\"serviceId\":1}",
+                1,
+            );
+        assert!(matches!(
+            parse_settings_summary(&non_target),
+            SettingsState::Unreadable
+        ));
+        let long_prompt = base.replacen(
+            "\"selectedRolePrompt\":\"\"",
+            &format!(
+                "\"selectedRolePrompt\":\"{}\"",
+                "长".repeat(MAX_ROLE_CHARS + 1)
+            ),
+            1,
+        );
+        assert!(matches!(
+            parse_settings_summary(&long_prompt),
+            SettingsState::Unreadable
+        ));
+    }
+
+    #[test]
+    fn summary_requires_default_role_and_selected_role() {
+        let base = r#"{"state":"ok","settingsVersion":1,"selectedRoleId":0,"roles":[{"id":0,"name":"mina","avatar":"sun","model":"deepseek-flash","serviceId":null},{"id":1,"name":"阿禾","avatar":"moon","model":"deepseek-flash","serviceId":1}],"services":[{"id":1,"baseUrl":"https://api.deepseek.com","hasKey":true}]}"#;
+        let missing_selected = base.replacen("\"selectedRoleId\":0", "\"selectedRoleId\":7", 1);
+        assert!(matches!(
+            parse_settings_summary(&missing_selected),
+            SettingsState::Unreadable
+        ));
+        let no_default = base.replacen(
+            r#"{"id":0,"name":"mina","avatar":"sun","model":"deepseek-flash","serviceId":null},"#,
+            "",
+            1,
+        );
+        assert!(matches!(
+            parse_settings_summary(&no_default),
+            SettingsState::Unreadable
+        ));
+        let empty_roles = base.replacen(
+            r#"[{"id":0,"name":"mina","avatar":"sun","model":"deepseek-flash","serviceId":null},{"id":1,"name":"阿禾","avatar":"moon","model":"deepseek-flash","serviceId":1}]"#,
+            "[]",
+            1,
+        );
+        assert!(matches!(
+            parse_settings_summary(&empty_roles),
+            SettingsState::Unreadable
+        ));
+    }
+
+    #[test]
+    fn summary_rejects_duplicate_or_bad_service_refs() {
+        let base = r#"{"state":"ok","settingsVersion":1,"selectedRoleId":0,"roles":[{"id":0,"name":"mina","avatar":"sun","model":"deepseek-flash","serviceId":null},{"id":1,"name":"阿禾","avatar":"moon","model":"deepseek-flash","serviceId":1}],"services":[{"id":1,"baseUrl":"https://api.deepseek.com","source":"https://api.deepseek.com","hasKey":true,"credentialVersion":1}]}"#;
+        let dangling = base.replacen("\"serviceId\":1", "\"serviceId\":9", 1);
+        assert!(matches!(
+            parse_settings_summary(&dangling),
+            SettingsState::Unreadable
+        ));
+        let non_default_no_service = base.replacen("\"serviceId\":1", "\"serviceId\":null", 1);
+        assert!(matches!(
+            parse_settings_summary(&non_default_no_service),
+            SettingsState::Unreadable
+        ));
+        let duplicate_service = base.replacen(
+            "\"services\":[",
+            "\"services\":[{\"id\":2,\"baseUrl\":\"https://api.deepseek.com\",\"hasKey\":true},",
+            1,
+        );
+        assert!(matches!(
+            parse_settings_summary(&duplicate_service),
+            SettingsState::Unreadable
+        ));
+    }
+
+    #[test]
+    fn save_role_edit_of_unselected_role_is_role_not_found() {
+        let current = summary_selected_1();
+        let mut draft = base_draft();
+        draft.role_id = Some(0);
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::RoleNotFound)
+        );
+    }
+
+    #[test]
+    fn save_role_new_service_reuse_requires_existing_same_source() {
+        let current = summary_selected_1();
+        let mut draft = base_draft();
+        draft.role_id = None;
+        draft.name = "新".to_string();
+        draft.reasoning_effort = None;
+        draft.service = ServiceChoice::New {
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: None,
+            reuse_from_service_id: Some(9),
+        };
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::KeyRequired)
+        );
+        draft.service = ServiceChoice::New {
+            base_url: "https://new.example".to_string(),
+            api_key: None,
+            reuse_from_service_id: Some(1),
+        };
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::KeyRequired)
+        );
+    }
+
+    #[test]
+    fn save_role_validation_order_and_service_required() {
+        let current = summary_selected_1();
+        let mut draft = base_draft();
+        draft.name = "a\u{2028}b".to_string();
+        draft.service = ServiceChoice::None;
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::NameInvalid)
+        );
+        draft.name = "阿禾".to_string();
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::ServiceRequired)
+        );
+        draft.role_id = Some(0);
+        draft.name = "mina".to_string();
+        draft.reasoning_effort = None;
+        draft.service = ServiceChoice::None;
+        assert_eq!(
+            save_role_request_json(&current, &draft),
+            Err(SaveSettingsError::RoleNotFound)
+        );
+    }
+
+    #[test]
+    fn save_role_response_error_states_and_unknown() {
+        assert_eq!(
+            parse_save_settings_response(r#"{"ok":false,"error":"unknown"}"#),
+            Err(SaveSettingsError::Unknown)
+        );
+        assert_eq!(
+            parse_save_settings_response(r#"{"ok":false,"error":"unreadable"}"#),
+            Err(SaveSettingsError::Unreadable)
+        );
+        assert_eq!(
+            parse_save_settings_response(r#"{"ok":false,"error":"newer"}"#),
+            Err(SaveSettingsError::Newer)
+        );
+        assert_eq!(
+            parse_save_settings_response(r#"{"ok":false,"error":"stale"}"#),
+            Err(SaveSettingsError::Stale)
+        );
+    }
+
+    #[test]
+    fn save_role_json_reuse_key_update_and_new_key_variants() {
+        let current = summary_selected_1();
+        let mut draft = base_draft();
+        draft.role_id = None;
+        draft.name = "新".to_string();
+        draft.reasoning_effort = None;
+        draft.service = ServiceChoice::New {
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: None,
+            reuse_from_service_id: Some(1),
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&save_role_request_json(&current, &draft).unwrap()).unwrap();
+        assert_eq!(value["role"]["id"], serde_json::Value::Null);
+        assert_eq!(value["role"]["service"]["mode"], "new");
+        assert_eq!(value["role"]["service"]["reuseFromServiceId"], 1);
+        assert!(value["role"]["service"]["apiKey"].is_null());
+        assert!(value.get("updateServiceKey").is_none());
+
+        draft.role_id = Some(1);
+        draft.name = "阿禾".to_string();
+        draft.service = ServiceChoice::Existing(1);
+        draft.update_service_key = Some((1, " sk-new ".to_string()));
+        let value: serde_json::Value =
+            serde_json::from_str(&save_role_request_json(&current, &draft).unwrap()).unwrap();
+        assert_eq!(
+            value["role"]["service"],
+            serde_json::json!({"mode": "existing", "serviceId": 1})
+        );
+        assert!(value["role"]["reasoningEffort"].is_null());
+        assert_eq!(value["updateServiceKey"]["serviceId"], 1);
+        assert_eq!(value["updateServiceKey"]["apiKey"], "sk-new");
+
+        draft.service = ServiceChoice::New {
+            base_url: "https://new.example".to_string(),
+            api_key: Some("sk-new".to_string()),
+            reuse_from_service_id: Some(1),
+        };
+        draft.update_service_key = None;
+        let value: serde_json::Value =
+            serde_json::from_str(&save_role_request_json(&current, &draft).unwrap()).unwrap();
+        assert_eq!(value["role"]["service"]["apiKey"], "sk-new");
+        assert!(value["role"]["service"]["reuseFromServiceId"].is_null());
+    }
+
+    #[test]
+    fn settings_state_reports_unreadable_newer_and_helpers() {
+        assert!(SettingsState::Unreadable.requires_recheck());
+        assert!(!SettingsState::Unreadable.is_newer());
+        assert_eq!(SettingsState::Unreadable.summary(), None);
+        assert_eq!(SettingsState::Unreadable.selected_role(), None);
+        assert_eq!(SettingsState::Unreadable.role(0), None);
+        assert_eq!(SettingsState::Unreadable.service(1), None);
+        assert_eq!(SettingsState::Unreadable.selected_role_id(), 0);
+        assert!(!SettingsState::Unreadable.is_configured());
+        assert!(SettingsState::Unreadable.stream_enabled());
+        assert_eq!(SettingsState::Unreadable.selected_role_prompt(), "");
+        assert_eq!(SettingsState::Unreadable.selected_effort(), None);
+        assert!(SettingsState::Newer.is_newer());
+        assert!(!SettingsState::Newer.requires_recheck());
+        let missing = SettingsState::Missing(SettingsSummary::missing_default());
+        assert!(missing.summary().is_some());
+        assert_eq!(missing.role(0).unwrap().name, "mina");
+        assert_eq!(missing.service(1), None);
     }
 }

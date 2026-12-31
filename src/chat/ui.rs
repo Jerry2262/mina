@@ -1,23 +1,23 @@
 //! 对话页、最近请求页与设置页：只渲染快照/只读查询结果并发意图；规则、存档与控制器在各自模块。
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
 
-use super::clear_ui::{retry_allowed, send_allowed};
+use super::clear_ui::{retry_allowed, send_allowed, ActionGate};
 use super::controller::{
-    ChatPhase, ChatSnapshot, ConversationView, RetryOutcome, RetryRejection, SaveSettingsOutcome,
-    SendOutcome, SendRejection, StreamProjectionState,
+    ChatPhase, ChatSnapshot, ConversationView, RetryOutcome, RetryRejection, SendOutcome,
+    SendRejection, StreamProjectionState,
 };
-use super::conversation::{ErrorCode, Role, Turn};
-use super::protocol::{
-    is_reasoning_effort_target, ReasoningEffort, ReasoningEffortUpdate, RolePromptUpdate,
-    SettingsState, DEFAULT_BASE_URL, DEFAULT_MODEL,
-};
+use super::conversation::{Role, Turn};
 use super::recent::{self, Selection};
-use super::requests::{RequestList, RequestRecord, RequestResult};
+use super::requests::{RequestList, RequestRecord, RequestResult, RequestScopeToken};
 use super::store::UnavailableReason;
+
+mod settings;
+pub use settings::SettingsPage;
 
 const STYLE_CSS: &str = include_str!("style.css");
 /// 仅在用户位于底部时跟随最新内容；跟随状态只由底部位置或用户实际向上滚动改变，
@@ -28,9 +28,22 @@ const FOLLOW_LATEST_JS: &str = r#"requestAnimationFrame(function () {
   if (!body) { return; }
   if (body.dataset.minaFollowBound !== '1') {
     body.dataset.minaFollowBound = '1';
-    body.dataset.minaFollowBottom = '1';
+    if (body.dataset.minaFollowBottom !== '0' && body.dataset.minaFollowBottom !== '1') {
+      body.dataset.minaFollowBottom = '1';
+    }
     body.__minaLastTop = body.scrollTop;
     body.__minaLastHeight = body.clientHeight;
+    var saveRoleScroll = function () {
+      if (body.dataset.roleLoading === 'true') { return; }
+      var role = body.dataset.role;
+      if (role === undefined || body.dataset.minaRoleReady !== role) { return; }
+      var map = window.__minaRoleScroll || {};
+      map[role] = {
+        top: body.scrollTop,
+        follow: body.dataset.minaFollowBottom !== '0'
+      };
+      window.__minaRoleScroll = map;
+    };
     var markUserScroll = function () {
       body.__minaUserScrolling = true;
       clearTimeout(body.__minaUserScrollTimer);
@@ -73,6 +86,7 @@ const FOLLOW_LATEST_JS: &str = r#"requestAnimationFrame(function () {
       }
       body.__minaLastTop = top;
       body.__minaLastHeight = height;
+      saveRoleScroll();
       if (body.__minaUserScrolling === true) { markUserScroll(); }
     }, { passive: true });
     new MutationObserver(function () {
@@ -101,13 +115,6 @@ const AUTO_GROW_INPUT_JS: &str = r#"requestAnimationFrame(function () {
   input.style.height = 'auto';
   input.style.height = (input.scrollHeight + 2) + 'px';
 });"#;
-/// 角色文本域从 112px 最小高度随内容增长，达到 200px 上限后由 CSS 内部滚动。
-const AUTO_GROW_ROLE_JS: &str = r#"requestAnimationFrame(function () {
-  var input = document.querySelector('#settings-role');
-  if (!input || !input.offsetParent) { return; }
-  input.style.height = 'auto';
-  input.style.height = Math.min(Math.max(input.scrollHeight + 2, 112), 200) + 'px';
-});"#;
 /// 进入最近请求页时收起软键盘；只让输入控件失焦，不影响页面控件的焦点。
 const BLUR_INPUT_JS: &str = r#"var el = document.activeElement;
 if (el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) { el.blur(); }"#;
@@ -118,7 +125,41 @@ var body = document.querySelector('.chat-body');
 if (body) {
   body.scrollTop = 0;
   body.dataset.minaFollowBottom = '1';
+  var role = body.dataset.role;
+  if (role !== undefined) {
+    var map = window.__minaRoleScroll || {};
+    map[role] = { top: 0, follow: true };
+    window.__minaRoleScroll = map;
+    body.dataset.minaRoleReady = role;
+  }
 }"#;
+
+/// 切回角色时恢复其进程内阅读位置；无记录或该角色已被清空时跟随最新。
+fn restore_role_scroll_js(role_id: u64) -> String {
+    format!(
+        r#"requestAnimationFrame(function () {{
+  var role = '{role_id}';
+  var body = document.querySelector('.chat-body');
+  if (!body) {{ return; }}
+  var map = window.__minaRoleScroll || {{}};
+  var saved = map[role];
+  var hasMessages = body.querySelector('.chat-bubble') !== null;
+  if (!saved || !hasMessages) {{
+    body.dataset.minaFollowBottom = '1';
+    body.scrollTop = body.scrollHeight;
+  }} else {{
+    body.dataset.minaFollowBottom = saved.follow ? '1' : '0';
+    body.scrollTop = saved.follow ? body.scrollHeight : (saved.top || 0);
+  }}
+  body.__minaLastTop = body.scrollTop;
+  body.__minaLastHeight = body.clientHeight;
+  map[role] = {{ top: body.scrollTop, follow: body.dataset.minaFollowBottom !== '0' }};
+  window.__minaRoleScroll = map;
+  body.dataset.minaRoleReady = role;
+  if (body.__minaScrollToLatest) {{ body.__minaScrollToLatest(false); }}
+}});"#
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoticeKind {
@@ -169,97 +210,7 @@ impl Notice {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ErrorField {
-    None,
-    All,
-    Base,
-    Model,
-    Key,
-    Role,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SettingsError {
-    text: String,
-    field: ErrorField,
-}
-
-impl SettingsError {
-    fn new(text: impl Into<String>, field: ErrorField) -> Self {
-        Self {
-            text: text.into(),
-            field,
-        }
-    }
-}
-
-fn field_invalid(error: Option<&SettingsError>, field: ErrorField) -> bool {
-    match error {
-        Some(error) => error.field == ErrorField::All || error.field == field,
-        None => false,
-    }
-}
-
-fn effort_option_class(selected: bool, disabled: bool) -> &'static str {
-    match (selected, disabled) {
-        (true, true) => {
-            "settings-radio-option settings-radio-option-selected settings-radio-option-disabled"
-        }
-        (true, false) => "settings-radio-option settings-radio-option-selected",
-        (false, true) => "settings-radio-option settings-radio-option-disabled",
-        (false, false) => "settings-radio-option",
-    }
-}
-
-/// 思考强度四档选项：DOM id、提交 value、显示标签、对应档位（None 为默认省略）。
-const EFFORT_OPTIONS: [(&str, &str, &str, Option<ReasoningEffort>); 4] = [
-    ("settings-effort-default", "default", "默认", None),
-    (
-        "settings-effort-low",
-        "low",
-        "低",
-        Some(ReasoningEffort::Low),
-    ),
-    (
-        "settings-effort-high",
-        "high",
-        "高",
-        Some(ReasoningEffort::High),
-    ),
-    (
-        "settings-effort-max",
-        "max",
-        "最高",
-        Some(ReasoningEffort::Max),
-    ),
-];
-
-fn select_effort(
-    mut reasoning_effort: Signal<Option<ReasoningEffort>>,
-    mut effort_changed: Signal<bool>,
-    enabled: bool,
-    option: Option<ReasoningEffort>,
-) {
-    if enabled {
-        reasoning_effort.set(option);
-        effort_changed.set(false);
-    }
-}
-
-fn note_effort_target_change(
-    old_target: bool,
-    new_target: bool,
-    mut reasoning_effort: Signal<Option<ReasoningEffort>>,
-    mut effort_changed: Signal<bool>,
-) {
-    if old_target != new_target {
-        reasoning_effort.set(None);
-        effort_changed.set(true);
-    }
-}
-
-fn focus_element(data: Rc<MountedData>) {
+pub(super) fn focus_element(data: Rc<MountedData>) {
     spawn(async move {
         let _ = data.set_focus(true).await;
     });
@@ -312,10 +263,46 @@ fn retry_rejection_notice(reason: RetryRejection) -> Notice {
 
 fn unavailable_text(reason: UnavailableReason) -> &'static str {
     match reason {
-        UnavailableReason::UnsupportedVersion => "本机对话来自更新版本，当前版本无法打开",
+        UnavailableReason::UnsupportedVersion => {
+            "本机对话来自更新版本，当前版本无法打开，请先更新应用"
+        }
         UnavailableReason::CorruptNotPreserved => "本机对话损坏且无法保留原文件，已停用对话",
         UnavailableReason::Storage => "无法读取本机对话",
     }
+}
+
+fn action_gate(snapshot: &ChatSnapshot, has_draft: bool, sending: bool) -> ActionGate {
+    ActionGate {
+        clear_state: snapshot.clear_state,
+        has_draft,
+        sending,
+        pending: snapshot.is_pending(),
+        role_loading: snapshot.role_loading,
+        in_flight: snapshot.in_flight_role_id.is_some(),
+        settings_ok: !snapshot.settings.requires_recheck() && !snapshot.settings.is_newer(),
+        configured: snapshot.settings.is_configured(),
+    }
+}
+
+fn input_editable(snapshot: &ChatSnapshot) -> bool {
+    !snapshot.loading
+        && !snapshot.role_loading
+        && !snapshot.clear_locks_chat()
+        && snapshot.in_flight_role_id.is_none()
+        && !snapshot.settings.requires_recheck()
+        && !snapshot.settings.is_newer()
+        && snapshot.settings.is_configured()
+}
+
+fn requests_unavailable(snapshot: &ChatSnapshot) -> bool {
+    snapshot.clear_locks_chat()
+        || snapshot.loading
+        || snapshot.role_loading
+        || snapshot.settings.requires_recheck()
+        || snapshot.settings.is_newer()
+        || snapshot.corrupted()
+        || matches!(&snapshot.conversation, ConversationView::Loading)
+        || matches!(&snapshot.conversation, ConversationView::Unavailable(_))
 }
 
 fn bubble_class(role: Role) -> &'static str {
@@ -325,15 +312,16 @@ fn bubble_class(role: Role) -> &'static str {
     }
 }
 
-fn speaker_label(role: Role) -> &'static str {
+fn speaker_label(role: Role, role_name: &str) -> String {
     match role {
-        Role::User => "你：",
-        Role::Assistant => "mina：",
+        Role::User => "你：".to_string(),
+        Role::Assistant => format!("{role_name}："),
     }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct ScrollKey {
+    role_id: u64,
     message_count: usize,
     phase: ChatPhase,
     turn: Option<Turn>,
@@ -346,6 +334,7 @@ fn scroll_key(snapshot: &ChatSnapshot) -> ScrollKey {
         _ => None,
     };
     ScrollKey {
+        role_id: snapshot.selected_role_id,
         message_count: snapshot.messages().len(),
         phase: snapshot.phase(),
         turn,
@@ -359,7 +348,7 @@ fn scroll_key(snapshot: &ChatSnapshot) -> ScrollKey {
     }
 }
 
-fn back_icon() -> Element {
+pub(super) fn back_icon() -> Element {
     rsx! {
         svg {
             class: "icon",
@@ -383,44 +372,75 @@ pub fn ChatPage(
     visible: bool,
     snapshot: Signal<ChatSnapshot>,
     sending: Signal<bool>,
+    drafts: Signal<HashMap<u64, String>>,
     clear_reset_epoch: Signal<u64>,
     on_open_settings: EventHandler<()>,
 ) -> Element {
-    let mut draft = use_signal(String::new);
+    let mut drafts = drafts;
     let mut notice = use_signal(|| Option::<Notice>::None);
     let mut sending = sending;
     let mut last_scroll_key = use_signal(|| Option::<ScrollKey>::None);
     let last_clear_reset = use_hook(|| Rc::new(Cell::new(*clear_reset_epoch.peek())));
+    let last_role = use_hook(|| Rc::new(Cell::new(Option::<u64>::None)));
+    let was_role_loading = use_hook(|| Rc::new(Cell::new(false)));
 
     // 使用当前 Dioxus 移动后端的 WebView 句柄执行静态滚动/输入框自适应脚本；
     // 不依赖新 Cargo feature，也不读取或发送任何对话内容。
     let window = dioxus::mobile::use_window();
+    // 切换/加载完成后恢复该角色进程内阅读位置；首次进入或角色已被清空时跟随最新。
+    let restore_window = window.clone();
+    use_effect(move || {
+        let snap = snapshot();
+        if snap.loading || snap.role_loading {
+            if snap.role_loading {
+                was_role_loading.set(true);
+            }
+            return;
+        }
+        let role_id = snap.selected_role_id;
+        let changed = last_role.get() != Some(role_id);
+        let loading_finished = was_role_loading.get();
+        if changed || loading_finished {
+            last_role.set(Some(role_id));
+            was_role_loading.set(false);
+            if changed {
+                notice.set(None);
+            }
+            last_scroll_key.set(Some(scroll_key(&snap)));
+            let _ = restore_window
+                .webview
+                .evaluate_script(&restore_role_scroll_js(role_id));
+        }
+    });
     let scroll_window = window.clone();
     use_effect(move || {
         // 始终读取快照，保持对消息数量、phase、turn 与流式投影变化的订阅；隐藏时不滚动。
         let snap = snapshot();
-        if !visible {
+        if !visible || snap.loading || snap.role_loading {
             return;
         }
         let key = scroll_key(&snap);
         let previous = last_scroll_key();
-        if previous.as_ref() != Some(&key) {
-            let force = key.phase == ChatPhase::Waiting
-                && previous
-                    .as_ref()
-                    .map_or(true, |previous| previous.phase != ChatPhase::Waiting);
-            last_scroll_key.set(Some(key));
-            let _ = scroll_window.webview.evaluate_script(if force {
-                FORCE_LATEST_JS
-            } else {
-                FOLLOW_LATEST_JS
-            });
+        let Some(previous) = previous else {
+            return;
+        };
+        // 角色切换由上面的恢复 effect 处理；这里只跟随同一角色后续内容变化。
+        if previous.role_id != key.role_id || previous == key {
+            return;
         }
+        let force = key.phase == ChatPhase::Waiting && previous.phase != ChatPhase::Waiting;
+        last_scroll_key.set(Some(key));
+        let _ = scroll_window.webview.evaluate_script(if force {
+            FORCE_LATEST_JS
+        } else {
+            FOLLOW_LATEST_JS
+        });
     });
 
     let grow_window = window.clone();
     use_effect(move || {
-        let _ = draft();
+        let _ = drafts();
+        let _ = snapshot().selected_role_id;
         let _ = grow_window.webview.evaluate_script(AUTO_GROW_INPUT_JS);
     });
 
@@ -430,10 +450,22 @@ pub fn ChatPage(
         let epoch = clear_reset_epoch();
         if last_clear_reset.get() != epoch {
             last_clear_reset.set(epoch);
-            draft.set(String::new());
+            let snap = snapshot();
+            let role_id = snap.selected_role_id;
+            drafts.write().remove(&role_id);
             notice.set(None);
-            last_scroll_key.set(None);
+            sending.set(false);
+            last_scroll_key.set(Some(scroll_key(&snap)));
             let _ = reset_window.webview.evaluate_script(RESET_CHAT_VIEW_JS);
+        }
+    });
+
+    // 切换角色先收起键盘；旧输入/草稿随 role_loading 隐藏，不进入新角色页面。
+    let blur_window = window.clone();
+    use_effect(move || {
+        let snap = snapshot();
+        if snap.role_loading {
+            let _ = blur_window.webview.evaluate_script(BLUR_INPUT_JS);
         }
     });
 
@@ -444,7 +476,13 @@ pub fn ChatPage(
             return;
         };
         while let Some(next) = events.recv().await {
-            if next.clear_generation < snapshot.peek().clear_generation {
+            let (current_clear_generation, current_timeline_generation) = {
+                let current = snapshot.peek();
+                (current.clear_generation, current.timeline_generation)
+            };
+            if next.clear_generation < current_clear_generation
+                || next.timeline_generation < current_timeline_generation
+            {
                 continue;
             }
             snapshot.set(next);
@@ -452,10 +490,33 @@ pub fn ChatPage(
     });
 
     let snap = snapshot();
+    let role_id = snap.selected_role_id;
+    let role_name = snap
+        .settings
+        .selected_role()
+        .map(|role| role.name.clone())
+        .unwrap_or_else(|| "mina".to_string());
+    let assistant_label = format!("{role_name}：");
+    let settings_ok = !snap.settings.requires_recheck() && !snap.settings.is_newer();
+    let configured = snap.settings.is_configured();
     let phase = snap.phase();
     let pending = snap.is_pending();
     let processing = matches!(phase, ChatPhase::Waiting | ChatPhase::Streaming);
-    let busy = sending() || pending;
+    let in_flight = snap.in_flight_role_id.is_some();
+    let other_busy_prompt = if snap.loading || snap.role_loading {
+        None
+    } else {
+        snap.in_flight_role_id
+            .filter(|id| *id != role_id)
+            .map(|id| {
+                let name = snap
+                    .settings
+                    .role(id)
+                    .map(|role| role.name.clone())
+                    .unwrap_or_else(|| "其他角色".to_string());
+                format!("{name}正在等回复，结束后可发送")
+            })
+    };
     let settings_enabled = snap.settings_enabled() && !sending() && !snap.clear_locks_chat();
     let messages = snap.messages();
     let stream_projection = snap.stream();
@@ -486,23 +547,25 @@ pub fn ChatPage(
     };
     let streaming_node = streaming_text.map(|text| {
         let text = text.to_string();
+        let label = assistant_label.clone();
         rsx! {
             div {
                 class: "chat-bubble chat-bubble-assistant chat-bubble-streaming",
-                span { class: "sr-only", "mina：" }
+                span { class: "sr-only", "{label}" }
                 "{text}"
             }
         }
     });
     let failed_partial_node = failed_partial.map(|text| {
         let text = text.to_string();
+        let label = assistant_label.clone();
         rsx! {
             div {
                 class: "chat-partial",
                 div { class: "chat-partial-badge", "未完成 · 未保存" }
                 div {
                     class: "chat-bubble chat-bubble-assistant chat-bubble-partial",
-                    span { class: "sr-only", "mina：" }
+                    span { class: "sr-only", "{label}" }
                     "{text}"
                 }
             }
@@ -514,7 +577,8 @@ pub fn ChatPage(
     };
     let failure_text = snap.failure_message().unwrap_or("");
     let corrupted = snap.corrupted();
-    let draft_value = draft();
+    let draft_map = drafts();
+    let draft_value = draft_map.get(&role_id).cloned().unwrap_or_default();
     let notice_node = notice().map(|notice| {
         let class = notice.class();
         let role = notice.role();
@@ -533,12 +597,28 @@ pub fn ChatPage(
             | ChatPhase::Streaming
     );
     let aria_hidden = if visible { "false" } else { "true" };
-    let send_disabled = !send_allowed(
-        snap.clear_state,
-        !draft_value.trim().is_empty(),
-        sending(),
-        pending,
-    );
+    let send_gate = action_gate(&snap, !draft_value.trim().is_empty(), sending());
+    let send_disabled = !send_allowed(send_gate);
+    let retry_allowed_now = retry_allowed(action_gate(&snap, false, sending()));
+    let input_disabled = sending()
+        || pending
+        || in_flight
+        || snap.clear_locks_chat()
+        || snap.role_loading
+        || !settings_ok
+        || !configured;
+    let loading_text = if snap.role_loading {
+        "正在读取对话…"
+    } else {
+        "正在读取本机对话与配置"
+    };
+    let empty_text = format!("还没有对话，和{role_name}说点什么吧");
+    let role_loading_attr = if snap.loading || snap.role_loading {
+        "true"
+    } else {
+        "false"
+    };
+    let messages_label = format!("{role_name}的对话记录");
     let open_settings = move |_| {
         if settings_enabled {
             on_open_settings.call(());
@@ -553,7 +633,9 @@ pub fn ChatPage(
 
             div {
                 class: "chat-body",
-                if corrupted {
+                "data-role": "{role_id}",
+                "data-role-loading": "{role_loading_attr}",
+                if corrupted && phase != ChatPhase::Loading {
                     div {
                         class: "chat-banner",
                         role: "status",
@@ -565,14 +647,14 @@ pub fn ChatPage(
                     div {
                         class: "chat-messages",
                         role: "log",
-                        aria_label: "对话记录",
+                        aria_label: "{messages_label}",
                         aria_live: "polite",
                         aria_busy: "{aria_busy}",
                         for message in messages.iter() {
                             div {
                                 key: "{message.id}",
                                 class: bubble_class(message.role),
-                                span { class: "sr-only", "{speaker_label(message.role)}" }
+                                span { class: "sr-only", "{speaker_label(message.role, &role_name)}" }
                                 "{message.text}"
                             }
                         }
@@ -585,7 +667,7 @@ pub fn ChatPage(
                         class: "chat-state-block",
                         role: "status",
                         aria_live: "polite",
-                        p { class: "chat-state-message", "正在读取本机对话与配置" }
+                        p { class: "chat-state-message", "{loading_text}" }
                     }
                 }
                 if phase == ChatPhase::Unavailable {
@@ -621,27 +703,11 @@ pub fn ChatPage(
                         }
                     }
                 }
-                if phase == ChatPhase::ConfigUnreadable {
-                    div {
-                        class: "chat-state-block",
-                        role: "alert",
-                        p {
-                            class: "chat-state-message chat-state-message-error",
-                            "配置不可读，请重新设置"
-                        }
-                        button {
-                            class: "chat-primary primary-button",
-                            disabled: !settings_enabled,
-                            onclick: open_settings,
-                            "去设置"
-                        }
-                    }
-                }
                 if phase == ChatPhase::Empty {
                     div {
                         class: "chat-state-block",
                         role: "status",
-                        p { class: "chat-state-message", "还没有对话，和 mina 说点什么吧" }
+                        p { class: "chat-state-message", "{empty_text}" }
                     }
                 }
                 if processing {
@@ -655,37 +721,57 @@ pub fn ChatPage(
                 }
                 if phase == ChatPhase::Failed {
                     div { class: "chat-failure", role: "alert", "{failure_text}" }
-                    if retry_allowed(snap.clear_state, sending(), pending) {
+                    if retry_allowed_now {
                         button {
                             class: "chat-retry primary-button",
                             disabled: sending(),
                             onclick: move |_| {
-                                let (generation, allowed) = {
+                                let (current_role_id, timeline_generation, clear_generation, allowed) = {
                                     let snap = snapshot.peek();
                                     (
+                                        snap.selected_role_id,
+                                        snap.timeline_generation,
                                         snap.clear_generation,
                                         retry_allowed(
-                                            snap.clear_state,
-                                            sending(),
-                                            snap.is_pending(),
+                                            action_gate(&snap, false, sending()),
                                         ),
                                     )
                                 };
-                                if !allowed {
+                                if !allowed || current_role_id != role_id {
                                     return;
                                 }
                                 sending.set(true);
                                 notice.set(None);
-                                let rx = super::request_retry(generation);
+                                let rx = super::request_retry(
+                                    current_role_id,
+                                    timeline_generation,
+                                    clear_generation,
+                                );
                                 spawn(async move {
                                     match rx.await {
                                         Ok(RetryOutcome::Accepted { .. }) => {}
                                         Ok(RetryOutcome::Rejected(RetryRejection::Stale)) => {}
                                         Ok(RetryOutcome::Rejected(reason)) => {
-                                            notice.set(Some(retry_rejection_notice(reason)));
+                                            let current = snapshot.peek();
+                                            if current.selected_role_id == current_role_id
+                                                && current.timeline_generation
+                                                    == timeline_generation
+                                                && current.clear_generation == clear_generation
+                                            {
+                                                notice.set(Some(retry_rejection_notice(reason)));
+                                            }
                                         }
                                         Err(_) => {
-                                            notice.set(Some(Notice::error("应用内部错误，请重试")));
+                                            let current = snapshot.peek();
+                                            if current.selected_role_id == current_role_id
+                                                && current.timeline_generation
+                                                    == timeline_generation
+                                                && current.clear_generation == clear_generation
+                                            {
+                                                notice.set(Some(Notice::error(
+                                                    "应用内部错误，请重试",
+                                                )));
+                                            }
                                         }
                                     }
                                     sending.set(false);
@@ -695,11 +781,29 @@ pub fn ChatPage(
                         }
                     }
                 }
+                if let Some(prompt) = other_busy_prompt.as_ref() {
+                    if !input_visible {
+                        div {
+                            class: "chat-busy-prompt",
+                            role: "status",
+                            aria_live: "polite",
+                            "{prompt}"
+                        }
+                    }
+                }
             }
 
             if input_visible {
                 div {
                     class: "chat-input-area",
+                    if let Some(prompt) = other_busy_prompt.as_ref() {
+                        div {
+                            class: "chat-busy-prompt",
+                            role: "status",
+                            aria_live: "polite",
+                            "{prompt}"
+                        }
+                    }
                     {notice_node}
                     div {
                         class: "chat-input-row",
@@ -709,51 +813,84 @@ pub fn ChatPage(
                             placeholder: "输入消息…",
                             aria_label: "输入消息",
                             value: "{draft_value}",
-                            disabled: busy || snap.clear_locks_chat(),
+                            disabled: input_disabled,
                             oninput: move |event| {
-                                if snapshot.peek().clear_locks_chat() {
+                                let snap = snapshot.peek();
+                                if snap.selected_role_id != role_id
+                                    || sending()
+                                    || snap.is_pending()
+                                    || !input_editable(&snap)
+                                {
                                     return;
                                 }
-                                draft.set(event.value());
+                                drafts.write().insert(role_id, event.value());
                             },
                         }
                         button {
                             class: "chat-send primary-button",
                             disabled: send_disabled,
                             onclick: move |_| {
-                                let text = draft();
+                                let snap = snapshot.peek();
+                                if snap.selected_role_id != role_id {
+                                    return;
+                                }
+                                let text = {
+                                    let guard = drafts.read();
+                                    guard.get(&role_id).cloned().unwrap_or_default()
+                                };
                                 if text.trim().is_empty() {
                                     return;
                                 }
-                                let (generation, allowed) = {
-                                    let snap = snapshot.peek();
-                                    (
-                                        snap.clear_generation,
-                                        send_allowed(
-                                            snap.clear_state,
-                                            true,
-                                            sending(),
-                                            snap.is_pending(),
-                                        ),
-                                    )
-                                };
-                                if !allowed {
+                                if !send_allowed(action_gate(&snap, true, sending())) {
                                     return;
                                 }
+                                let timeline_generation = snap.timeline_generation;
+                                let clear_generation = snap.clear_generation;
+                                let sent_text = text.clone();
                                 sending.set(true);
                                 notice.set(None);
-                                let rx = super::request_send(text, generation);
+                                let rx = super::request_send(
+                                    text,
+                                    role_id,
+                                    timeline_generation,
+                                    clear_generation,
+                                );
                                 spawn(async move {
+                                    let mut drafts = drafts;
                                     match rx.await {
                                         Ok(SendOutcome::Accepted { .. }) => {
-                                            draft.set(String::new());
+                                            let unchanged = {
+                                                let guard = drafts.read();
+                                                guard.get(&role_id).is_some_and(|draft| {
+                                                    draft == &sent_text
+                                                })
+                                            };
+                                            if unchanged {
+                                                drafts.write().remove(&role_id);
+                                            }
                                         }
                                         Ok(SendOutcome::Rejected(SendRejection::Stale)) => {}
                                         Ok(SendOutcome::Rejected(reason)) => {
-                                            notice.set(Some(send_rejection_notice(reason)));
+                                            let current = snapshot.peek();
+                                            if current.selected_role_id == role_id
+                                                && current.timeline_generation
+                                                    == timeline_generation
+                                                && current.clear_generation == clear_generation
+                                            {
+                                                notice.set(Some(send_rejection_notice(reason)));
+                                            }
                                         }
                                         Err(_) => {
-                                            notice.set(Some(Notice::error("应用内部错误，请重试")));
+                                            let current = snapshot.peek();
+                                            if current.selected_role_id == role_id
+                                                && current.timeline_generation
+                                                    == timeline_generation
+                                                && current.clear_generation == clear_generation
+                                            {
+                                                notice.set(Some(Notice::error(
+                                                    "应用内部错误，请重试",
+                                                )));
+                                            }
                                         }
                                     }
                                     sending.set(false);
@@ -895,7 +1032,7 @@ pub fn RecentRequestsPage(
 ) -> Element {
     let mut layer_open = layer_open;
     let mut list_state = use_signal(|| RequestListState::Loading);
-    let mut list_applied = use_signal(|| Option::<(u64, u64, u64)>::None);
+    let mut list_applied = use_signal(|| Option::<(RequestScopeToken, u64)>::None);
     let mut selected = use_signal(|| Option::<Selection>::None);
     let mut detail = use_signal(|| Option::<RequestRecord>::None);
     let mut detail_unavailable = use_signal(|| Option::<u64>::None);
@@ -903,90 +1040,79 @@ pub fn RecentRequestsPage(
     let mut selector_ref = use_signal(|| Option::<Rc<MountedData>>::None);
     let mut title_ref = use_signal(|| Option::<Rc<MountedData>>::None);
     let layer_was_open = use_hook(|| Rc::new(RefCell::new(false)));
-    let list_timeline = use_hook(|| Rc::new(Cell::new(Option::<u64>::None)));
-    let list_epoch = use_hook(|| Rc::new(Cell::new(0u64)));
+    let last_token = use_hook(|| Rc::new(Cell::new(Option::<RequestScopeToken>::None)));
 
     let window = dioxus::mobile::use_window();
     use_effect(move || {
         let _ = window.webview.evaluate_script(BLUR_INPUT_JS);
     });
 
-    let timeline = use_memo(move || snapshot().timeline_id);
-    let query_key = use_memo(move || {
+    let current_token = use_memo(move || {
         let snap = snapshot();
-        (
-            snap.timeline_id,
-            snap.request_revision,
-            snap.clear_generation,
-        )
+        RequestScopeToken {
+            role_id: snap.selected_role_id,
+            timeline_generation: snap.timeline_generation,
+            clear_generation: snap.clear_generation,
+        }
     });
-    let clear_locked = use_memo(move || snapshot().clear_locks_chat());
+    let query_key = use_memo(move || (current_token(), snapshot().request_revision));
+    let unavailable = use_memo(move || requests_unavailable(&snapshot()));
     let selected_id = use_memo(move || selected().map(|selection| selection.request_id));
 
-    // 时间线变化：清空旧时间线的选择、详情与展开项，回到加载态后重新查询。
+    // 角色/时间线/清除代次变化：清空旧归属的选择、详情与展开项，回到加载态后重新查询。
     use_effect(move || {
-        let _ = timeline();
-        list_state.set(RequestListState::Loading);
-        list_applied.set(None);
-        selected.set(None);
-        detail.set(None);
-        detail_unavailable.set(None);
-        expanded.set(ExpandedSections::default());
-        layer_open.set(false);
+        let token = current_token();
+        if last_token.get() != Some(token) {
+            last_token.set(Some(token));
+            list_state.set(RequestListState::Loading);
+            list_applied.set(None);
+            selected.set(None);
+            detail.set(None);
+            detail_unavailable.set(None);
+            expanded.set(ExpandedSections::default());
+            layer_open.set(false);
+        }
     });
 
-    // 列表查询：挂载、时间线变化与修订号变化时按需读取；丢弃旧时间线/旧修订响应。
+    // 列表查询：挂载、角色/时间线/清除代次与修订号变化时按需读取；丢弃旧 token/旧修订响应。
     use_effect(move || {
-        let (timeline_id, revision, generation) = query_key();
-        if clear_locked() {
+        let (token, revision) = query_key();
+        if unavailable() {
+            list_state.set(RequestListState::Unavailable);
             return;
         }
-        if list_timeline.get() != Some(timeline_id) {
-            list_timeline.set(Some(timeline_id));
-            list_epoch.set(list_epoch.get().wrapping_add(1));
-        }
-        let epoch = list_epoch.get();
-        let epoch_guard = list_epoch.clone();
         let mut list_state = list_state;
         let mut list_applied = list_applied;
         let mut selected = selected;
         spawn(async move {
-            let response = super::request_list().await;
-            if epoch_guard.get() != epoch {
-                return;
-            }
-            let (current_timeline, current_revision, current_generation, clear_locked) = {
+            let response = super::request_list(token).await;
+            let (current_token, current_revision, current_unavailable) = {
                 let snap = snapshot.peek();
                 (
-                    snap.timeline_id,
+                    RequestScopeToken {
+                        role_id: snap.selected_role_id,
+                        timeline_generation: snap.timeline_generation,
+                        clear_generation: snap.clear_generation,
+                    },
                     snap.request_revision,
-                    snap.clear_generation,
-                    snap.clear_locks_chat(),
+                    requests_unavailable(&snap),
                 )
             };
-            if clear_locked
-                || current_timeline != timeline_id
-                || current_revision != revision
-                || current_generation != generation
-            {
+            if current_unavailable || current_token != token || current_revision != revision {
                 return;
             }
-            let applied = *list_applied.peek();
-            if let Some((applied_timeline, applied_revision, applied_generation)) = applied {
-                if applied_timeline == timeline_id
-                    && applied_generation == generation
-                    && applied_revision > revision
-                {
+            if let Some((applied_token, applied_revision)) = *list_applied.peek() {
+                if applied_token == token && applied_revision > revision {
                     return;
                 }
             }
             match response {
                 Ok(view) => {
-                    if view.clear_generation != generation {
+                    if view.token != token {
                         return;
                     }
                     let list = view.list;
-                    list_applied.set(Some((timeline_id, revision, generation)));
+                    list_applied.set(Some((token, revision)));
                     let current_selection = *selected.peek();
                     let next_selection = recent::reconcile_selection(&list, current_selection);
                     let empty = list.entries.is_empty();
@@ -1014,42 +1140,41 @@ pub fn RecentRequestsPage(
         expanded.set(ExpandedSections::default());
     });
 
-    // 详情查询：选择或修订号变化时按需读取；只接受当前时间线、当前选择且不旧于已显示版本的结果。
+    // 详情查询：选择、角色/时间线/清除代次或修订号变化时按需读取；只接受当前 token/选择且不旧于已显示版本的结果。
     use_effect(move || {
         let Some(request_id) = selected_id() else {
             return;
         };
-        let (timeline_id, revision, generation) = query_key();
-        if clear_locked() {
+        let (token, revision) = query_key();
+        if unavailable() {
             return;
         }
         let mut detail = detail;
         let mut detail_unavailable = detail_unavailable;
         spawn(async move {
-            let response = super::request_detail(request_id).await;
+            let response = super::request_detail(request_id, token).await;
             let current_selection = *selected.peek();
             if current_selection.map(|selection| selection.request_id) != Some(request_id) {
                 return;
             }
-            let (current_timeline, current_revision, current_generation, clear_locked) = {
+            let (current_token, current_revision, current_unavailable) = {
                 let snap = snapshot.peek();
                 (
-                    snap.timeline_id,
+                    RequestScopeToken {
+                        role_id: snap.selected_role_id,
+                        timeline_generation: snap.timeline_generation,
+                        clear_generation: snap.clear_generation,
+                    },
                     snap.request_revision,
-                    snap.clear_generation,
-                    snap.clear_locks_chat(),
+                    requests_unavailable(&snap),
                 )
             };
-            if clear_locked
-                || current_timeline != timeline_id
-                || current_revision != revision
-                || current_generation != generation
-            {
+            if current_unavailable || current_token != token || current_revision != revision {
                 return;
             }
             match response {
                 Ok(view) => {
-                    if view.clear_generation != generation || view.id != request_id {
+                    if view.token != token || view.id != request_id {
                         return;
                     }
                     match view.record {
@@ -1086,7 +1211,7 @@ pub fn RecentRequestsPage(
 
     // 列表离开可用状态（加载、空或不可用）时，选择层不再渲染，同步关闭层状态。
     use_effect(move || {
-        let ready = !clear_locked()
+        let ready = !unavailable()
             && matches!(
                 &list_state(),
                 RequestListState::Ready(list) if !list.entries.is_empty()
@@ -1132,7 +1257,7 @@ pub fn RecentRequestsPage(
     let expanded_value = expanded();
     let layer_is_open = layer_open();
     let retention = recent::retention_text();
-    let (groups, list_loading, list_unavailable, list_empty, has_evicted) = if clear_locked() {
+    let (groups, list_loading, list_unavailable, list_empty, has_evicted) = if unavailable() {
         (Vec::new(), false, true, false, false)
     } else {
         match &list_snapshot {
@@ -1614,453 +1739,6 @@ pub fn RecentRequestsPage(
             div { class: "request-scroll",
                 p { class: "request-retention", "{retention}" }
                 {body_node}
-            }
-        }
-    }
-}
-
-/// 设置页：打开时读取当前摘要预填；API Key 只显示本次新输入（单行可见文本，
-/// 关闭自动填充、拼写、自动纠正与自动大写，不自动读取剪贴板），已保存密钥不回显；
-/// 思考强度按当前表单的目标配置实时判定，换源/换模型回到默认并显式提交档位或清空；
-/// 角色设定支持多行回读/修改/清空，保存时按当前输入显式提交；
-/// 保存期间禁用输入和返回；顶栏返回语义为“返回对话”。
-#[component]
-pub fn SettingsPage(
-    snapshot: Signal<ChatSnapshot>,
-    on_close: EventHandler<()>,
-    on_saved: EventHandler<()>,
-    on_saving_change: EventHandler<bool>,
-) -> Element {
-    let initial = snapshot.peek().settings.clone();
-    let initial_stream_enabled = initial.stream_enabled();
-    let initial_reasoning_effort = initial.reasoning_effort();
-    let initial_role_prompt = initial.role_prompt().to_string();
-    let (initial_base_url, initial_model) = match initial {
-        SettingsState::Ok {
-            base_url, model, ..
-        } => (base_url, model),
-        _ => (DEFAULT_BASE_URL.to_string(), DEFAULT_MODEL.to_string()),
-    };
-    let mut base_url = use_signal(|| initial_base_url);
-    let mut model = use_signal(|| initial_model);
-    let mut api_key = use_signal(String::new);
-    let mut stream_enabled = use_signal(|| initial_stream_enabled);
-    let reasoning_effort = use_signal(|| initial_reasoning_effort);
-    let effort_changed = use_signal(|| false);
-    let mut role_prompt = use_signal(|| initial_role_prompt);
-    let mut saving = use_signal(|| false);
-    let mut error = use_signal(|| Option::<SettingsError>::None);
-    let role_window = dioxus::mobile::use_window();
-    use_effect(move || {
-        let _ = role_prompt();
-        let _ = role_window.webview.evaluate_script(AUTO_GROW_ROLE_JS);
-    });
-
-    let snap = snapshot();
-    let has_saved_key = matches!(&snap.settings, SettingsState::Ok { has_key: true, .. });
-    let base_value = base_url();
-    let model_value = model();
-    let key_value = api_key();
-    let role_value = role_prompt();
-    let stream_on = stream_enabled();
-    let stream_state = if stream_on {
-        "开启（默认）"
-    } else {
-        "关闭"
-    };
-    let stream_checked_attr = if stream_on { "true" } else { "false" };
-    let stream_switch_class = if stream_on {
-        "settings-switch settings-switch-on"
-    } else {
-        "settings-switch"
-    };
-    let error_value = error();
-    let base_invalid = field_invalid(error_value.as_ref(), ErrorField::Base);
-    let model_invalid = field_invalid(error_value.as_ref(), ErrorField::Model);
-    let key_invalid = field_invalid(error_value.as_ref(), ErrorField::Key);
-    let role_invalid = field_invalid(error_value.as_ref(), ErrorField::Role);
-    let base_invalid_attr = if base_invalid { "true" } else { "false" };
-    let model_invalid_attr = if model_invalid { "true" } else { "false" };
-    let key_invalid_attr = if key_invalid { "true" } else { "false" };
-    let role_invalid_attr = if role_invalid { "true" } else { "false" };
-    let role_describedby = if role_invalid {
-        "settings-role-hint settings-role-limit settings-error"
-    } else {
-        "settings-role-hint settings-role-limit"
-    };
-    let error_node = error_value.map(|error| {
-        let text = error.text;
-        rsx! {
-            div {
-                id: "settings-error",
-                class: "settings-error",
-                role: "alert",
-                aria_live: "assertive",
-                "{text}"
-            }
-        }
-    });
-    let saving_value = saving();
-    let effort_value = reasoning_effort();
-    let effort_changed_value = effort_changed();
-    let effort_target = is_reasoning_effort_target(&base_value, &model_value);
-    let effort_disabled = saving_value || !effort_target;
-    let effort_group_disabled_attr = if effort_disabled { "true" } else { "false" };
-    let rejected_failure =
-        snap.failed_turn().and_then(|turn| turn.error) == Some(ErrorCode::Rejected);
-    let show_rejection_guidance = effort_target && effort_value.is_some() && rejected_failure;
-    let mut effort_described_by = Vec::new();
-    if effort_target {
-        effort_described_by.push("settings-effort-helper");
-        if effort_changed_value {
-            effort_described_by.push("settings-effort-changed");
-        }
-    } else {
-        effort_described_by.push("settings-effort-unavailable");
-    }
-    if show_rejection_guidance {
-        effort_described_by.push("settings-effort-guidance");
-    }
-    let effort_describedby = effort_described_by.join(" ");
-    let save_label = if saving_value {
-        "正在保存…"
-    } else {
-        "保存"
-    };
-    let key_placeholder = if has_saved_key {
-        "已保存，留空则保持不变"
-    } else {
-        "请输入 API Key"
-    };
-    let effort_options = EFFORT_OPTIONS.into_iter().map(|(id, value, label, option)| {
-        let selected = effort_value == option;
-        rsx! {
-            label {
-                key: "{id}",
-                class: effort_option_class(selected, effort_disabled),
-                input {
-                    id: "{id}",
-                    class: "sr-only settings-radio-input",
-                    r#type: "radio",
-                    name: "settings-effort",
-                    value: "{value}",
-                    checked: selected,
-                    disabled: effort_disabled,
-                    onchange: move |_| {
-                        select_effort(reasoning_effort, effort_changed, !effort_disabled, option);
-                    },
-                    onclick: move |_| {
-                        select_effort(reasoning_effort, effort_changed, !effort_disabled, option);
-                    },
-                }
-                span { class: "settings-radio-mark", aria_hidden: "true" }
-                span { class: "settings-radio-text", "{label}" }
-            }
-        }
-    });
-
-    rsx! {
-        div {
-            class: "settings-root",
-            div {
-                class: "settings-top-bar",
-                button {
-                    class: "icon-button settings-back",
-                    aria_label: "返回对话",
-                    disabled: saving_value,
-                    onmounted: move |event| focus_element(event.data()),
-                    onclick: move |_| {
-                        if !saving() {
-                            on_close.call(());
-                        }
-                    },
-                    {back_icon()}
-                }
-                h1 { class: "page-title", "设置" }
-            }
-            div {
-                class: "settings-form",
-                div {
-                    class: "settings-field",
-                    label {
-                        class: "settings-label",
-                        r#for: "settings-base-url",
-                        "基础地址"
-                    }
-                    input {
-                        id: "settings-base-url",
-                        class: "settings-input",
-                        r#type: "url",
-                        autocomplete: "off",
-                        aria_invalid: "{base_invalid_attr}",
-                        value: "{base_value}",
-                        disabled: saving_value,
-                        oninput: move |event| {
-                            let next = event.value();
-                            let old_target =
-                                is_reasoning_effort_target(&base_url(), &model());
-                            let new_target =
-                                is_reasoning_effort_target(&next, &model());
-                            base_url.set(next);
-                            note_effort_target_change(
-                                old_target,
-                                new_target,
-                                reasoning_effort,
-                                effort_changed,
-                            );
-                        },
-                    }
-                    div {
-                        class: "settings-hint",
-                        "应用会追加 /chat/completions，只支持 HTTPS"
-                    }
-                }
-                div {
-                    class: "settings-field",
-                    label {
-                        class: "settings-label",
-                        r#for: "settings-model",
-                        "模型名"
-                    }
-                    input {
-                        id: "settings-model",
-                        class: "settings-input",
-                        r#type: "text",
-                        autocomplete: "off",
-                        aria_invalid: "{model_invalid_attr}",
-                        value: "{model_value}",
-                        disabled: saving_value,
-                        oninput: move |event| {
-                            let next = event.value();
-                            let old_target =
-                                is_reasoning_effort_target(&base_url(), &model());
-                            let new_target =
-                                is_reasoning_effort_target(&base_url(), &next);
-                            model.set(next);
-                            note_effort_target_change(
-                                old_target,
-                                new_target,
-                                reasoning_effort,
-                                effort_changed,
-                            );
-                        },
-                    }
-                }
-                div {
-                    class: "settings-field",
-                    div {
-                        class: "settings-label-row",
-                        label {
-                            class: "settings-label",
-                            r#for: "settings-api-key",
-                            "API Key"
-                        }
-                        if has_saved_key {
-                            span { class: "settings-key-saved", "已保存" }
-                        }
-                    }
-                    input {
-                        id: "settings-api-key",
-                        class: "settings-input",
-                        r#type: "text",
-                        autocomplete: "off",
-                        autocorrect: "off",
-                        autocapitalize: "off",
-                        spellcheck: "false",
-                        inputmode: "text",
-                        aria_invalid: "{key_invalid_attr}",
-                        placeholder: key_placeholder,
-                        value: "{key_value}",
-                        disabled: saving_value,
-                        oninput: move |event| api_key.set(event.value()),
-                    }
-                }
-                div {
-                    class: "settings-field settings-effort-field",
-                    div {
-                        id: "settings-effort-label",
-                        class: "settings-label",
-                        "思考强度"
-                    }
-                    div {
-                        class: "settings-radio-options",
-                        role: "radiogroup",
-                        aria_labelledby: "settings-effort-label",
-                        aria_describedby: "{effort_describedby}",
-                        aria_disabled: "{effort_group_disabled_attr}",
-                        {effort_options}
-                    }
-                    if effort_target {
-                        div {
-                            id: "settings-effort-helper",
-                            class: "settings-hint",
-                            "模型默认档位为高。"
-                        }
-                        if effort_changed_value {
-                            div {
-                                id: "settings-effort-changed",
-                                class: "settings-effort-notice",
-                                role: "status",
-                                aria_live: "polite",
-                                "基础地址或模型名已变化：思考强度已回到默认。"
-                            }
-                        }
-                    } else {
-                        div {
-                            id: "settings-effort-unavailable",
-                            class: "settings-effort-notice",
-                            role: "status",
-                            aria_live: "polite",
-                            if effort_changed_value {
-                                div { "基础地址或模型名已变化：思考强度已回到默认。" }
-                            }
-                            div { "仅 DeepSeek 官方 Flash 支持此设置。" }
-                        }
-                    }
-                    if show_rejection_guidance {
-                        div {
-                            id: "settings-effort-guidance",
-                            class: "settings-hint",
-                            "如果请求被拒绝，可将思考强度改回默认后手动重试。"
-                        }
-                    }
-                }
-                div {
-                    class: "settings-field",
-                    div {
-                        class: "settings-label-row",
-                        label {
-                            class: "settings-label",
-                            r#for: "settings-streaming",
-                            "流式输出"
-                        }
-                        div {
-                            class: "settings-toggle-group",
-                            span { class: "settings-toggle-state", "{stream_state}" }
-                            button {
-                                id: "settings-streaming",
-                                class: "{stream_switch_class}",
-                                r#type: "button",
-                                role: "switch",
-                                aria_checked: "{stream_checked_attr}",
-                                aria_label: "流式输出",
-                                aria_describedby: "settings-streaming-hint",
-                                disabled: saving_value,
-                                onclick: move |_| {
-                                    if !saving() {
-                                        stream_enabled.set(!stream_enabled());
-                                    }
-                                },
-                                span {
-                                    class: "settings-switch-track",
-                                    span { class: "settings-switch-knob" }
-                                }
-                            }
-                        }
-                    }
-                    div {
-                        id: "settings-streaming-hint",
-                        class: "settings-hint",
-                        "开启后逐步显示回复，关闭后一次显示完整回复。"
-                    }
-                }
-                div {
-                    class: "settings-field",
-                    label {
-                        class: "settings-label",
-                        r#for: "settings-role",
-                        "角色设定"
-                    }
-                    textarea {
-                        id: "settings-role",
-                        class: "settings-textarea",
-                        placeholder: "例如：说话温和、简洁的陪伴者。",
-                        aria_invalid: "{role_invalid_attr}",
-                        aria_describedby: "{role_describedby}",
-                        value: "{role_value}",
-                        disabled: saving_value,
-                        oninput: move |event| role_prompt.set(event.value()),
-                    }
-                    div {
-                        id: "settings-role-hint",
-                        class: "settings-hint",
-                        "描述你希望 mina 保持的身份、语气或回答方式；留空则使用默认设置。"
-                    }
-                    div {
-                        id: "settings-role-limit",
-                        class: "settings-hint",
-                        "最多 2000 字"
-                    }
-                }
-                {error_node}
-                button {
-                    class: "settings-save primary-button",
-                    disabled: saving_value,
-                    onclick: move |_| {
-                        if saving() {
-                            return;
-                        }
-                        saving.set(true);
-                        error.set(None);
-                        on_saving_change.call(true);
-                        let rx = super::request_save_settings_with_stream_and_effort_and_role(
-                            base_url(),
-                            model(),
-                            api_key(),
-                            Some(stream_enabled()),
-                            ReasoningEffortUpdate::explicit(reasoning_effort()),
-                            RolePromptUpdate::explicit(role_prompt()),
-                        );
-                        spawn(async move {
-                            let outcome = rx.await;
-                            saving.set(false);
-                            on_saving_change.call(false);
-                            match outcome {
-                                Ok(SaveSettingsOutcome::Saved(_)) => {
-                                    api_key.set(String::new());
-                                    on_saved.call(());
-                                }
-                                Ok(SaveSettingsOutcome::Invalid) => {
-                                    error.set(Some(SettingsError::new(
-                                        "配置无效，请检查基础地址、模型名和 API Key",
-                                        ErrorField::All,
-                                    )));
-                                }
-                                Ok(SaveSettingsOutcome::KeyRequired) => {
-                                    error.set(Some(SettingsError::new(
-                                        "更换基础地址后需要重新输入 API Key",
-                                        ErrorField::Key,
-                                    )));
-                                }
-                                Ok(SaveSettingsOutcome::RoleTooLong) => {
-                                    error.set(Some(SettingsError::new(
-                                        "角色设定最多 2000 字",
-                                        ErrorField::Role,
-                                    )));
-                                }
-                                Ok(SaveSettingsOutcome::RoleInvalid) => {
-                                    error.set(Some(SettingsError::new(
-                                        "角色设定包含不支持的字符",
-                                        ErrorField::Role,
-                                    )));
-                                }
-                                Ok(SaveSettingsOutcome::Busy) => {
-                                    error.set(Some(SettingsError::new(
-                                        "请求进行中，请稍后再试",
-                                        ErrorField::None,
-                                    )));
-                                }
-                                Ok(SaveSettingsOutcome::Storage) | Err(_) => {
-                                    error.set(Some(SettingsError::new(
-                                        "保存失败，请稍后重试",
-                                        ErrorField::None,
-                                    )));
-                                }
-                            }
-                        });
-                    },
-                    "{save_label}"
-                }
             }
         }
     }
