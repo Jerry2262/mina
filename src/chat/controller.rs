@@ -11398,8 +11398,17 @@ mod tests {
                 ..
             }
         ));
+        // 目录枚举顺序由文件系统决定：故障必须命中 role-1 目录实际首个可删除项
+        //（跳过 revision）；若首个是 gen-1 目录，故障在递归删除前触发，任意顺序都不先删快照。
+        let memory_dir = harness.memory_role_dir(1);
+        let first_clearable = fs::read_dir(&memory_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .find(|name| name != "revision")
+            .expect("role-1 记忆目录应有可清理条目");
         harness.set_memory_faults(MemoryStoreFaults {
-            fail_clear_remove: Some("current".to_string()),
+            fail_clear_remove: Some(first_clearable),
             ..MemoryStoreFaults::default()
         });
         let snapshot = harness.controller.snapshot();
