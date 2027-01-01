@@ -13054,6 +13054,11 @@ mod tests {
             "t_x1",
             "batch-x",
         );
+        // 目标转交区 revision 已变化（0→1），但所选条目的去重结果未变（仍为新副本）。
+        let target_before_confirm = harness.controller.transfer_store.load(2).unwrap();
+        assert_eq!(target_before_confirm.revision, 1);
+        assert_eq!(target_before_confirm.copies.len(), 1);
+        assert!(preview.items[0].duplicate.is_none());
         seed_memory_entries(
             &harness,
             2,
@@ -16062,5 +16067,251 @@ mod tests {
             0
         );
         assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+    }
+
+    #[test]
+    fn transfer_confirm_rejects_changed_dedupe_and_cleans_preview() {
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        harness.set_profile("档案正文");
+        let entry = seeded.entries[0].clone();
+        let token = harness.controller.memory_scope_token();
+        let sends_before = harness.sends().len();
+        let settings_before = harness.controller.snapshot().settings;
+        assert_eq!(
+            harness.controller.request_profile(),
+            ProfileReadOutcome::Loaded {
+                text: "档案正文".to_string()
+            }
+        );
+
+        // 预览时目标为空：1 条新副本。
+        let (_, preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        assert_eq!(preview.new_count, 1);
+        assert_eq!(preview.duplicate_count, 0);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+
+        // 确认前目标新增与所选内容+原始归属相同、来源链不同的副本（A→C→B）。
+        seed_transfer_copy(
+            &mut harness,
+            (2, "小满"),
+            (3, "阿星"),
+            &entry,
+            "t_ac",
+            "batch-ac",
+        );
+        let c_snapshot = harness.controller.transfer_store.load(3).unwrap();
+        let received = c_snapshot.copies[0].clone();
+        let from = TransferRole {
+            id: 3,
+            name: "阿星".to_string(),
+        };
+        let to = TransferRole {
+            id: 1,
+            name: "阿禾".to_string(),
+        };
+        let batch = Batch {
+            from: &from,
+            to: &to,
+            at: "2026-12-31T12:00:00Z",
+            id: "batch-acb",
+        };
+        let pairs = vec![(TransferSource::Received(&received), "t_acb".to_string())];
+        let existing = harness.controller.transfer_store.load(1).unwrap();
+        assert_eq!(existing.revision, 0);
+        let rows = batch.preview(&pairs, &existing.copies).unwrap();
+        let copies = batch.confirm(&rows, &pairs, &existing.copies).unwrap();
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .append(1, existing.revision, "batch-acb", copies),
+            MemoryCommit::Committed { memory_revision: 1 }
+        );
+        let target_before_confirm = harness.controller.transfer_store.load(1).unwrap();
+        assert_eq!(target_before_confirm.revision, 1);
+        assert_eq!(target_before_confirm.copies.len(), 1);
+        assert_eq!(
+            target_before_confirm.copies[0].origin.original_role.name,
+            "小满"
+        );
+        assert_eq!(target_before_confirm.copies[0].origin.chain.len(), 2);
+
+        // 目标去重结果变化：整批不写、提示重新预览；预览清理；源/目标/档案/设定不变；不发模型请求。
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::DuplicatesChanged)
+        );
+        let target_after = harness.controller.transfer_store.load(1).unwrap();
+        assert_eq!(target_after.revision, 1);
+        assert_eq!(target_after.copies, target_before_confirm.copies);
+        assert_eq!(target_after.copies.len(), 1);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(harness.sends().len(), sends_before);
+        assert_eq!(harness.controller.snapshot().settings, settings_before);
+        assert!(harness.save_requests().is_empty());
+        assert!(harness.profile_save_requests().is_empty());
+        assert_eq!(
+            harness.controller.request_profile(),
+            ProfileReadOutcome::Loaded {
+                text: "档案正文".to_string()
+            }
+        );
+        match harness.memory_store().load(2) {
+            MemoryLoad::Ready(snapshot) => {
+                assert_eq!(snapshot.memory_revision, 1);
+                assert_eq!(snapshot.entries.len(), 1);
+                assert_eq!(snapshot.entries[0], entry);
+            }
+            other => panic!("source memory load failed: {other:?}"),
+        }
+
+        // 重查不触发模型请求，也不改写档案/设定。
+        assert!(matches!(
+            harness.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::Rechecked {
+                memory_availability: MemoryAvailability::Ready,
+                resolution: None,
+                transfer_resolution: None,
+                ..
+            }
+        ));
+        assert_eq!(harness.sends().len(), sends_before);
+        assert_eq!(harness.controller.snapshot().settings, settings_before);
+        assert!(harness.save_requests().is_empty());
+        assert!(harness.profile_save_requests().is_empty());
+
+        // 目标删除已有相同副本：预览时全重复，确认前去重变为“新副本”，仍按 DuplicatesChanged 整批不写。
+        let (_, duplicate_preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        assert!(duplicate_preview.all_duplicates);
+        assert_eq!(duplicate_preview.new_count, 0);
+        assert_eq!(duplicate_preview.duplicate_count, 1);
+        assert!(duplicate_preview.any_different_route);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        let target = harness.controller.transfer_store.load(1).unwrap();
+        assert_eq!(
+            harness.controller.transfer_store.correct(
+                1,
+                target.revision,
+                "t_acb",
+                UserCorrectionAction::Remove,
+                None,
+                None,
+                "2026-12-31T12:00:01Z"
+            ),
+            MemoryCommit::Committed { memory_revision: 2 }
+        );
+        let removed_target = harness.controller.transfer_store.load(1).unwrap();
+        assert_eq!(removed_target.revision, 2);
+        assert_eq!(removed_target.copies.len(), 1);
+        assert_eq!(removed_target.copies[0].entry.state, MemoryState::Removed);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, duplicate_preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::DuplicatesChanged)
+        );
+        let after_removed_confirm = harness.controller.transfer_store.load(1).unwrap();
+        assert_eq!(after_removed_confirm.revision, removed_target.revision);
+        assert_eq!(after_removed_confirm.copies, removed_target.copies);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, duplicate_preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(harness.sends().len(), sends_before);
+        assert_eq!(harness.controller.snapshot().settings, settings_before);
+        assert!(harness.save_requests().is_empty());
+        assert!(harness.profile_save_requests().is_empty());
+    }
+
+    #[test]
+    fn transfer_confirm_removed_source_is_source_changed_without_model_requests() {
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        harness.set_profile("档案正文");
+        let entry = seeded.entries[0].clone();
+        let token = harness.controller.memory_scope_token();
+        let sends_before = harness.sends().len();
+        let settings_before = harness.controller.snapshot().settings;
+        let (_, preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        assert_eq!(preview.new_count, 1);
+
+        // 确认前源条目被移除（非更正）：SourceChanged，整批不写、预览清理、不发模型/不改档案设定。
+        assert!(matches!(
+            harness.controller.request_memory_correct(
+                token,
+                "m_0".to_string(),
+                UserCorrectionAction::Remove,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::Updated { .. }
+        ));
+        let new_token = harness.controller.memory_scope_token();
+        assert_ne!(new_token.memory_revision, token.memory_revision);
+        assert_eq!(
+            confirm_transfer(&mut harness, new_token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::SourceChanged)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, new_token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::Stale)
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert!(harness
+            .controller
+            .transfer_store
+            .load(1)
+            .unwrap()
+            .copies
+            .is_empty());
+        match harness.memory_store().load(2) {
+            MemoryLoad::Ready(snapshot) => {
+                assert_eq!(snapshot.entries.len(), 1);
+                assert_eq!(snapshot.entries[0].state, MemoryState::Removed);
+                assert!(snapshot.entries[0].title.is_empty());
+                assert!(snapshot.entries[0].body.is_empty());
+            }
+            other => panic!("source memory load failed: {other:?}"),
+        }
+        assert_eq!(harness.sends().len(), sends_before);
+        assert_eq!(harness.controller.snapshot().settings, settings_before);
+        assert!(harness.save_requests().is_empty());
+        assert!(harness.profile_save_requests().is_empty());
+        assert_eq!(
+            harness.controller.request_profile(),
+            ProfileReadOutcome::Loaded {
+                text: "档案正文".to_string()
+            }
+        );
+        assert!(matches!(
+            harness.controller.request_memory_recheck(new_token),
+            MemoryRecheckOutcome::Rechecked {
+                memory_availability: MemoryAvailability::Ready,
+                resolution: None,
+                transfer_resolution: None,
+                ..
+            }
+        ));
+        assert_eq!(harness.sends().len(), sends_before);
+        assert!(harness.save_requests().is_empty());
+        assert!(harness.profile_save_requests().is_empty());
     }
 }
