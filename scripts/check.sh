@@ -16,7 +16,7 @@ usage() {
   apk               构建、校验并冻结 release APK 到 .local/artifacts/candidate-*/dist/
   device            同 apk，再在自动化 AVD 上运行 tests/device/smoke.py <APK>
   chat              构建调试包（testDebugUnitTest + assembleDebug），再在自动化 AVD 上运行
-                    tests/device/chat.py <APK>（本地 HTTPS 假服务聊天验收）
+                    tests/device/roles_29.py <APK>（v0.1.7 多角色调试基线，本地 HTTPS 假服务，需 Node.js 22+）
   run               同 apk，再在 PC 可见窗口模拟器安装并启动同一份签名包（保留数据）
   -h, --help        显示本帮助
 
@@ -96,7 +96,7 @@ if [[ $mode == chat ]]; then
     echo "调试包（不冻结为发布候选）：$apk"
     echo "$digest  $(basename "$apk")"
     bash scripts/emulator.sh start
-    uv run --no-project --python 3.12 --with uiautomator2==3.15.4 python tests/device/chat.py "$apk"
+    uv run --no-project --python 3.12 --with uiautomator2==3.15.4 python tests/device/roles_29.py "$apk"
     exit 0
 fi
 

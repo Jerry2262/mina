@@ -77,6 +77,9 @@ VERIFYING = '正在校验安装包…'
 VALIDATED = '安装包验证通过，等待确认安装'
 CHECK_STAGES = (CHECKING, CONNECTING_SOURCE, READING_METADATA)
 ACTION_LABELS = (CHECK, DOWNLOAD, RECHECK, REDOWNLOAD, CONTINUE_INSTALL)
+BUTTON_LABELS = (CHECK, DOWNLOAD, RECHECK, REDOWNLOAD, CONTINUE_INSTALL, CANCEL) + READY_ACTIONS
+# 安装确认的两个动作都不得由本脚本点击；只在失败安全边界内断言后取消。
+FORBIDDEN_CLICKS = frozenset({READY_ACTIONS[0], READY_ACTIONS[1], '允许', '允许安装'})
 # 检查阶段网络失败的持续说明（#45）。标题与说明在同一个状态节点，以换行分隔；
 # UI XML 的属性空白可能被归一化为空格，比较前统一归一化。
 NETWORK_FAILURE = (
@@ -239,8 +242,9 @@ def normalize_status(text):
 
 def snapshot(device):
     """一次读取维护页/对话框的当前状态、按钮、进度条与标题。"""
-    info = {'status': None, 'progress': None, 'buttons': {},
+    info = {'status': None, 'statusNodes': [], 'progress': None, 'buttons': {},
             'dialogTitle': False, 'texts': set()}
+    statuses = []
     for node in pkg_nodes(device):
         class_name = node.get('class') or ''
         text = (node.get('text') or '').strip()
@@ -249,27 +253,68 @@ def snapshot(device):
             info['texts'].add(text)
         normalized = normalize_status(text)
         if normalized and is_status_text(normalized):
-            info['status'] = normalized
+            statuses.append(normalized)
         if desc == PROGRESS_DESC:
             info['progress'] = {
                 'class': class_name.rsplit('.', 1)[-1],
                 'bounds': node.get('bounds'),
             }
-        if text in (CHECK, DOWNLOAD, RECHECK, REDOWNLOAD, CONTINUE_INSTALL, CANCEL) + READY_ACTIONS:
-            info['buttons'][text] = {
+        # 以真实 Button 节点、文案完全相等来收集每个按钮；同名多个节点不折叠，交给 helper 拒绝。
+        if text in BUTTON_LABELS and class_name.endswith('Button'):
+            info['buttons'].setdefault(text, []).append({
                 'enabled': node.get('enabled') != 'false',
                 'clickable': node.get('clickable') == 'true',
-            }
+                'bounds': node.get('bounds'),
+                'resourceId': node.get('resource-id') or '',
+            })
         if text == READY_TITLE:
             info['dialogTitle'] = True
+    info['statusNodes'] = statuses
+    require(len(statuses) <= 1,
+            f'维护页应只有一条状态说明，实际：{statuses!r}')
+    if statuses:
+        info['status'] = statuses[0]
     return info
 
 
+def button_nodes(snap, label):
+    return snap['buttons'].get(label, [])
+
+
+def has_button(snap, label):
+    return bool(button_nodes(snap, label))
+
+
+def button_entry(snap, label):
+    """要求界面恰有一个该文案的 Button 节点，返回 enabled/clickable。"""
+    nodes = button_nodes(snap, label)
+    require(len(nodes) == 1, f'按钮“{label}”应唯一，实际 {len(nodes)} 个')
+    return nodes[0]
+
+
+def action_labels(snap):
+    return [label for label in ACTION_LABELS if has_button(snap, label)]
+
+
 def click(session, label, timeout=10):
-    node = find_text_node(session.device, (label,), timeout=timeout)
-    require(node.get('enabled') != 'false', f'控件不可用：{label}')
-    require(node.get('clickable') == 'true', f'控件不可点击：{label}')
-    session.device.click(*node_center(node))
+    require(label not in FORBIDDEN_CLICKS,
+            f'脚本禁止点击安装或系统授权入口：{label}')
+    deadline = time.monotonic() + timeout
+    while True:
+        nodes = [node for node in pkg_nodes(session.device)
+                 if (node.get('text') or '').strip() == label
+                 and (node.get('class') or '').endswith('Button')]
+        require(len(nodes) <= 1,
+                f'按钮“{label}”不唯一：{len(nodes)} 个；拒绝按文案猜测点击')
+        if nodes:
+            node = nodes[0]
+            require(node.get('enabled') != 'false', f'控件不可用：{label}')
+            require(node.get('clickable') == 'true', f'控件不可点击：{label}')
+            session.device.click(*node_center(node))
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'未找到唯一按钮：{label}')
+        time.sleep(0.1)
 
 
 def open_maintenance(session, timeout=15):
@@ -341,19 +386,28 @@ class DeviceNetwork:
         until(lambda: self._active() is None,
               '关闭网络后设备仍有默认网络，无法验证离线失败', 15, interval=0.5)
 
-    def restore(self):
+    def restore(self, observe=None):
+        def tick():
+            if observe is not None:
+                observe()
+
         if self.initial['wifi_on'] == '1':
             # 恢复 wifi 为默认网络，再还原初始移动数据开关。
             self._toggle('data', False)
             self._toggle('wifi', True)
             try:
-                until(lambda: self.transport() == 'WIFI',
-                      '恢复 wifi 为默认网络失败', 30, interval=1)
+                deadline = time.monotonic() + 30
+                while self.transport() != 'WIFI':
+                    tick()
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('恢复 wifi 为默认网络失败')
+                    time.sleep(1)
             finally:
                 self._toggle('data', self.initial['mobile_data'] == '1')
         else:
             self._toggle('wifi', False)
             self._toggle('data', self.initial['mobile_data'] == '1')
+        tick()
 
     def verify_restored(self, timeout=10):
         until(lambda: self.settings() == self.initial,
@@ -363,11 +417,24 @@ class DeviceNetwork:
         until(lambda: self._active() is not None,
               '恢复初始网络后设备仍无默认网络', timeout, interval=1)
 
-    def online(self, timeout=45):
-        self.restore()
-        until(lambda: self._active() is not None,
-              '恢复网络后设备没有默认网络', timeout, interval=1)
-        until(self._validated, '恢复网络后系统未验证网络可用', timeout, interval=1)
+    def online(self, timeout=45, observe=None):
+        def tick():
+            if observe is not None:
+                observe()
+
+        self.restore(observe=observe)
+        deadline = time.monotonic() + timeout
+        while self._active() is None:
+            tick()
+            if time.monotonic() >= deadline:
+                raise TimeoutError('恢复网络后设备没有默认网络')
+            time.sleep(1)
+        while not self._validated():
+            tick()
+            if time.monotonic() >= deadline:
+                raise TimeoutError('恢复网络后系统未验证网络可用')
+            time.sleep(1)
+        tick()
 
 class Observations:
     def __init__(self, target):
@@ -387,7 +454,13 @@ class Observations:
             '未点击“安装/去设置”，未打开系统安装器或真正安装目标版本；安装确认后的系统安装'
             '流程不在本次自动化覆盖范围。',
             '无法从 release 包网络侧直接观测“确认下载前不请求安装包”，只断言发现版本后'
-            '保持确认状态且无进度条、无自动下载或安装确认。',
+            '保持确认状态且无进度条、无自动下载或安装确认；脚本不从网络层统计请求次数。',
+            '恢复联网观察只覆盖界面/状态边界：脚本要求在恢复过程及恢复后观察窗口内保持'
+            '失败说明与唯一主按钮、无进度无安装确认，观察到变化即失败；该窗口不证明'
+            '网络层请求为零。',
+            '设备脚本覆盖检查阶段网络失败与成功下载/校验/确认取消；下载中断、存储不足、'
+            '服务端 HTTP、校验失败、安装准备失败及已验证包回退由 JVM 单元测试覆盖，'
+            '未在设备注入或点击系统授权。',
             '模拟器 wifi 虚拟网络不受 emulator network speed/delay 影响，蜂窝限速又会'
             '导致 GitHub HTTPS 读超时；下载真实字节进度在正常 wifi 大包下载中采样，'
             '未在设备上验证带宽受限弱网；校验失败/节流等分支由 JVM 单测覆盖。',
@@ -397,6 +470,8 @@ class Observations:
             'UIAutomator 约 0.2-0.3 秒抓取一次；比这更短的中间阶段可能未被采样。脚本'
             '要求点击后立即出现持续状态且等待期间状态节点不消失，未采到的瞬间阶段在'
             'unobservedStages 中逐项列出。',
+            '按钮按真实 Button 节点、文案完全相等且唯一匹配，并拒绝安装/系统授权入口；'
+            '同名重复按钮或状态节点会判失败而不是折叠成一项。',
         ]
 
     def start_phase(self, name):
@@ -418,13 +493,14 @@ class Observations:
         self.seen.add(status)
         if self.phase is not None:
             self.phases[self.phase].append(status)
-        buttons = snap['buttons']
-        require(any(label in buttons for label in ACTION_LABELS),
-                '维护页缺少更新操作按钮')
+        require(action_labels(snap), '维护页缺少更新操作按钮')
+        for label, nodes in snap['buttons'].items():
+            require(len(nodes) == 1,
+                    f'按钮“{label}”应唯一，实际 {len(nodes)} 个')
         if is_busy(status):
-            require(CHECK in buttons and not buttons[CHECK]['enabled'],
+            require(has_button(snap, CHECK) and not button_entry(snap, CHECK)['enabled'],
                     f'{status} 期间“{CHECK}”按钮应禁用')
-            require(all(label not in buttons
+            require(all(not has_button(snap, label)
                         for label in (DOWNLOAD, RECHECK, REDOWNLOAD, CONTINUE_INSTALL)),
                     f'{status} 期间不应显示下载或失败恢复按钮')
         match = PROGRESS_PATTERN.fullmatch(status)
@@ -464,6 +540,7 @@ class UpdateRun:
         self.scenarios = []
         self.ready_action = None
         self.ready_status_visible = None
+        self.network_restore_observation = None
 
     def pass_scenario(self, name):
         self.scenarios.append(name)
@@ -479,7 +556,7 @@ class UpdateRun:
             status = snap['status']
             if status == INITIAL:
                 require(snap['progress'] is None, '初始状态不应显示进度条')
-                require(snap['buttons'].get(CHECK, {}).get('enabled'),
+                require(button_entry(snap, CHECK)['enabled'],
                         '初始状态“检查更新”应可用')
                 return snap
             if status is not None:
@@ -527,11 +604,20 @@ class UpdateRun:
             time.sleep(0.03)
 
     def require_available(self, snap, context):
-        button = snap['buttons'].get(DOWNLOAD, {})
-        require(button.get('clickable') and button.get('enabled'),
+        button = button_entry(snap, DOWNLOAD)
+        require(button['clickable'] and button['enabled'],
                 f'{context}缺少可点击的“{DOWNLOAD}”按钮')
-        require(snap['buttons'].get(CHECK, {}).get('enabled'),
+        require(button_entry(snap, CHECK)['enabled'],
                 f'{context}“{CHECK}”按钮应恢复可用')
+
+    def found_ready(self, snap):
+        """发现新版本的状态与唯一可点击“下载”、可用“检查更新”在同一快照中都出现。"""
+        if snap['status'] != found_text(self.target):
+            return False
+        downloads = button_nodes(snap, DOWNLOAD)
+        checks = button_nodes(snap, CHECK)
+        return (len(downloads) == 1 and downloads[0]['enabled'] and downloads[0]['clickable']
+                and len(checks) == 1 and checks[0]['enabled'])
 
     def run(self):
         self.session.launch()
@@ -551,7 +637,7 @@ class UpdateRun:
             CHECK, lambda status: status in CHECK_STAGES,
             '点击检查更新后未立即显示进行中状态')
         snap = self.wait_until(
-            lambda s: s['status'] == found_text(self.target),
+            self.found_ready,
             f'真实 GitHub 更新信息未导致“发现新版本 {self.target["versionName"]}”', 30)
         observed = [stage for stage in CHECK_STAGES
                     if stage in obs.phase_statuses('check-online')]
@@ -589,13 +675,13 @@ class UpdateRun:
         snap = self.wait_until(
             lambda s: s['status'] == NETWORK_FAILURE,
             '离线检查未显示检查阶段的网络失败说明', 45)
-        require(snap['buttons'].get(RECHECK, {}).get('clickable')
-                and snap['buttons'].get(RECHECK, {}).get('enabled'),
+        require(button_entry(snap, RECHECK)['clickable']
+                and button_entry(snap, RECHECK)['enabled'],
                 '检查失败后缺少可点击的“重新检查”主按钮')
-        require(CHECK not in snap['buttons'],
+        require(not has_button(snap, CHECK),
                 '检查失败时不应显示额外的“检查更新”按钮')
-        require(DOWNLOAD not in snap['buttons'], '检查失败时不应显示“下载”按钮')
-        require([label for label in ACTION_LABELS if label in snap['buttons']] == [RECHECK],
+        require(not has_button(snap, DOWNLOAD), '检查失败时不应显示“下载”按钮')
+        require(action_labels(snap) == [RECHECK],
                 '检查失败应只有一个匹配的“重新检查”主按钮')
         require(snap['progress'] is None, '失败后不应保留进度条')
         require(not snap['dialogTitle'], '失败后不应出现安装确认')
@@ -604,24 +690,55 @@ class UpdateRun:
         obs.note(snap)
         require(snap['status'] == NETWORK_FAILURE,
                 'Toast 时长后维护页未保留失败说明')
-        require(snap['buttons'].get(RECHECK, {}).get('clickable'),
+        require(button_entry(snap, RECHECK)['clickable'],
                 'Toast 消失后“重新检查”不可用')
-        require(CHECK not in snap['buttons'],
+        require(not has_button(snap, CHECK),
                 '失败说明持续期间显示了额外“检查更新”')
-        require([label for label in ACTION_LABELS if label in snap['buttons']] == [RECHECK],
+        require(action_labels(snap) == [RECHECK],
                 '失败说明持续期间应仍只有一个“重新检查”主按钮')
         require(snap['progress'] is None and not snap['dialogTitle'],
                 '失败状态出现了进度条或安装确认')
         session.device.screenshot(str(self.out / 'offline-failure.png'))
         (self.out / 'offline-failure.xml').write_text(session.device.dump_hierarchy())
 
-        self.network.online()
+        # 恢复联网期间及恢复后固定窗口持续观察：避免未观察空窗被写成“不自动重试”。
+        obs.start_phase('network-restored')
+        restored_samples = []
+        restored_started = time.monotonic()
+
+        def observe_restored():
+            observed_snap = snapshot(session.device)
+            obs.note(observed_snap)
+            require(observed_snap['status'] == NETWORK_FAILURE,
+                    f'恢复联网后自动重试或状态变化：{observed_snap["status"]!r}')
+            require(action_labels(observed_snap) == [RECHECK],
+                    f'恢复联网后操作按钮变化：{action_labels(observed_snap)!r}')
+            require(observed_snap['progress'] is None
+                    and not observed_snap['dialogTitle'],
+                    '恢复联网观察期间出现进度或安装确认')
+            restored_samples.append(observed_snap['status'])
+
+        self.network.online(timeout=45, observe=observe_restored)
+        window_end = time.monotonic() + 3.0
+        while time.monotonic() < window_end:
+            observe_restored()
+            time.sleep(0.25)
+        require(len(restored_samples) >= 3,
+                f'恢复联网观察窗口样本不足：{len(restored_samples)}')
+        self.network_restore_observation = {
+            'durationSeconds': round(time.monotonic() - restored_started, 2),
+            'samples': len(restored_samples),
+            'allStatus': NETWORK_FAILURE,
+            'onlyAction': RECHECK,
+            'autoRetryObserved': False,
+            'note': '只观察维护页状态/按钮；未从网络层统计请求次数',
+        }
         obs.start_phase('retry-check')
         self.expect_immediate(
             RECHECK, lambda status: status in CHECK_STAGES,
             '点击“重新检查”后未立即重新显示进行中状态')
         snap = self.wait_until(
-            lambda s: s['status'] == found_text(self.target),
+            self.found_ready,
             '恢复网络后点“重新检查”未发现新版本', 30)
         observed = [stage for stage in CHECK_STAGES
                     if stage in obs.phase_statuses('retry-check')]
@@ -632,6 +749,8 @@ class UpdateRun:
         self.pass_scenario(
             '离线检查：显示检查阶段的持续失败说明（旧版本仍可使用、未安装新包、没有已验证安装包），'
             '匹配主按钮“重新检查”在 Toast 消失后仍可用且不显示额外“检查更新”；'
+            f'恢复联网期间观察 {self.network_restore_observation["durationSeconds"]}s/'
+            f'{self.network_restore_observation["samples"]} 次无自动重试；'
             f'恢复网络后点击主按钮重新检查并发现新版本（观察到：{"、".join(observed)}）')
 
     def scenario_download_validate_cancel(self):
@@ -670,10 +789,10 @@ class UpdateRun:
         require(snap['status'] is None or snap['status'] == VALIDATED,
                 f'安装确认时出现意外状态：{snap["status"]!r}')
         self.ready_status_visible = snap['status'] == VALIDATED
-        require(CANCEL in snap['buttons'] and snap['buttons'][CANCEL]['clickable'],
+        require(has_button(snap, CANCEL) and button_entry(snap, CANCEL)['clickable'],
                 '安装确认缺少可点击的“取消”')
         actions = [label for label in READY_ACTIONS
-                   if snap['buttons'].get(label, {}).get('clickable')]
+                   if has_button(snap, label) and button_entry(snap, label)['clickable']]
         require(len(actions) == 1,
                 f'安装确认应只提供一个安装入口（安装或去设置），实际：{actions}')
         self.ready_action = actions[0]
@@ -690,8 +809,7 @@ class UpdateRun:
         obs.start_phase('cancel-ready')
         click(session, CANCEL)
         snap = self.wait_until(
-            lambda s: s['status'] == found_text(self.target)
-            and not s['dialogTitle'],
+            lambda s: self.found_ready(s) and not s['dialogTitle'],
             '取消安装确认后未回到发现新版本', 10)
         require(not snap['dialogTitle'], '取消后安装确认对话框未关闭')
         require(snap['progress'] is None, '取消后不应残留进度')
@@ -741,8 +859,10 @@ class UpdateRun:
             },
             'readyActionAvailable': self.ready_action,
             'readyStatusVisibleWithDialog': self.ready_status_visible,
+            'networkRestoreObservation': self.network_restore_observation,
             'installClicked': False,
             'installerOpened': False,
+            'forbiddenInstallOrAuthorizationClicked': False,
             'limitations': self.obs.limitations,
         }
 
