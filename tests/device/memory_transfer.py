@@ -171,11 +171,11 @@ class MemoryRun:
 
     def _ensure_detail_topic(self, title, topic):
         """核心条目直接可见；明细条目需先展开索引主题后才能纠正。"""
-        if title in mh.page_text(self.session):
+        if mh.detail_topic_visible(self.session, title, topic):
             return
-        if not mh.page_exists(self.session, '.memory-topic-detail'):
+        if not mh.topic_expanded(self.session, topic):
             mh.open_index_topic(self.session, topic)
-        until(lambda: title in (mh.try_page_text(self.session) or ''),
+        until(lambda: mh.detail_topic_visible(self.session, title, topic),
               f'记忆明细主题未展开：{topic}', 10)
 
     def _recent_record_check(self, range_text, *, present=(), absent=(), expand=True,
@@ -460,7 +460,7 @@ class MemoryRun:
         s = self.session
         mh.switch_role(s, TARGET)
         record = mh.send_chat_turn(
-            s, self.server, TARGET, f'普通问候-{self.token}', '好的，收到。',
+            s, self.server, TARGET, '今天心情不错', '好的，收到。',
             key=self.key, model=self.model, allow_memory=True,
             profile_marker=self.profile_marker)
         require(not record.violations, '目标基线聊天请求校验失败')
@@ -824,7 +824,7 @@ class MemoryRun:
         # 普通对话 + 不回显的假回复，避免把对话原文误当转交副本。
         mh.switch_role(s, THIRD)
         record = mh.send_chat_turn(
-            s, self.server, THIRD, f'普通聊天C-{self.token}', '普通回复。',
+            s, self.server, THIRD, '今天天气怎么样', '今天天气不错。',
             key=self.key, model=self.model, allow_memory=True,
             profile_marker=self.profile_marker)
         _no_markers(record.body_text, (self.a, self.a_body_marker, self.b,
@@ -852,7 +852,7 @@ class MemoryRun:
 
         mh.switch_role(s, FOURTH)
         record = mh.send_chat_turn(
-            s, self.server, FOURTH, f'普通聊天D-{self.token}', '普通回复。',
+            s, self.server, FOURTH, '晚饭吃点什么', '晚饭吃面。',
             key=self.key, model=self.model, allow_memory=True,
             profile_marker=self.profile_marker)
         _no_markers(record.body_text, (self.a, self.a_body_marker, self.b,
