@@ -52,12 +52,29 @@ impl TransferSnapshot {
             })
     }
 
-    /// 供 #32 有效记忆视图按转交顺序取投影；无效链、非事实或来源不可确认返回 None。
-    /// 与 `context_selection::TransferProjection` 的 `(entry, 来源标签, 完整链)` 形状一致。
+    /// 仅测试保留的旧批量投影：事实、来源可确认且链有效返回 Some；非事实返回 None。
+    /// #32 选取请使用 `selection_projections`，避免把已移除/已纠正误记为来源无法确认。
+    #[cfg(test)]
     pub fn projections(&self, holder: u64) -> Vec<Option<(&MemoryEntry, String, String)>> {
         self.copies
             .iter()
             .map(|copy| copy.projection(holder))
+            .collect()
+    }
+
+    /// #32 选取投影：非事实副本（retracted/removed）返回 Some，保留原 state 供 #32 记
+    /// Corrected/Removed；事实但来源不可确认或链无效返回 None；holder 不符时全部 None。
+    /// 与 `context_selection::TransferProjection` 的 `(entry, 来源标签, 完整链)` 形状一致。
+    pub fn selection_projections(
+        &self,
+        holder: u64,
+    ) -> Vec<Option<(&MemoryEntry, String, String)>> {
+        if self.role_id != holder {
+            return vec![None; self.copies.len()];
+        }
+        self.copies
+            .iter()
+            .map(|copy| copy.selection_projection(holder))
             .collect()
     }
 }
@@ -88,7 +105,7 @@ pub fn effective_memory<'a>(
     Some(EffectiveMemory {
         native,
         native_revision: native.native_revision,
-        transfers: transfer.projections(holder),
+        transfers: transfer.selection_projections(holder),
         memory_revision: memory::combined_memory_revision(
             native.memory_revision,
             transfer.revision,
@@ -111,17 +128,26 @@ pub struct TransferStore {
     // 目标清除作废的待查批次：重新检查只报告未保留，不重写。
     discarded: HashMap<u64, Option<String>>,
     #[cfg(test)]
-    fault: Option<Fault>,
+    fault: Option<TransferFault>,
 }
 
 #[cfg(test)]
-#[derive(PartialEq)]
-enum Fault {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransferFault {
     ParentSync,
     Write,
     Sync,
     Recheck,
     ClearSync,
+}
+
+#[cfg(test)]
+impl TransferStore {
+    /// 控制器主机测试注入：ParentSync/Write 触发 NotCommitted，Sync/Recheck 触发 Unknown，
+    /// ClearSync 触发清除 Incomplete。生产构建不存在该入口。
+    pub(crate) fn set_fault_for_test(&mut self, fault: Option<TransferFault>) {
+        self.fault = fault;
+    }
 }
 
 /// 不把异常、目录或符号链接当成缺失的普通文件。
@@ -169,7 +195,7 @@ impl TransferStore {
         }
         // 上次首次建目录可能在父目录同步前失败；重试时也必须同步。
         #[cfg(test)]
-        if self.fault == Some(Fault::ParentSync) {
+        if self.fault == Some(TransferFault::ParentSync) {
             return Err(Error::Storage);
         }
         dir_sync(parent).then_some(()).ok_or(Error::Storage)
@@ -327,7 +353,7 @@ impl TransferStore {
             return MemoryCommit::NotCommitted;
         };
         #[cfg(test)]
-        if self.fault == Some(Fault::Write) {
+        if self.fault == Some(TransferFault::Write) {
             return MemoryCommit::NotCommitted;
         }
         if write_file_atomic(&self.file(role), &bytes).is_err() {
@@ -343,7 +369,7 @@ impl TransferStore {
             },
         );
         #[cfg(test)]
-        if self.fault == Some(Fault::Sync) {
+        if self.fault == Some(TransferFault::Sync) {
             return MemoryCommit::Unknown;
         }
         self.resolve(role)
@@ -374,7 +400,7 @@ impl TransferStore {
 
     fn resolve(&mut self, role: u64) -> MemoryCommit {
         #[cfg(test)]
-        if self.fault == Some(Fault::Recheck) {
+        if self.fault == Some(TransferFault::Recheck) {
             return MemoryCommit::Unknown;
         }
         if present(&self.root, true) != Ok(true) || !dir_sync(&self.root) {
@@ -441,7 +467,7 @@ impl TransferStore {
         let bytes = serde_json::to_vec(&empty).map_err(|_| Error::Storage)?;
         write_file_atomic(&path, &bytes).map_err(|_| Error::Storage)?;
         #[cfg(test)]
-        if self.fault == Some(Fault::ClearSync) {
+        if self.fault == Some(TransferFault::ClearSync) {
             return Err(Error::Storage);
         }
         dir_sync(&self.root).then_some(()).ok_or(Error::Storage)
@@ -452,12 +478,17 @@ impl TransferStore {
 mod tests {
     use super::super::memory_transfer::{tests::native, Batch, Role};
     use super::*;
+    use serde_json::Value;
     use std::sync::atomic::{AtomicU64, Ordering};
     use MemoryClearOutcome::{Cleared, Incomplete};
     use MemoryCommit::{Committed, NotCommitted, Unknown};
 
     const SENT: &str = "2026-12-22T15:10:20Z";
     const NOW: &str = "2026-12-23T15:10:20Z";
+    const CREATED: &str = "2026-12-20T09:00:00Z";
+    const LATER: &str = "2026-12-23T09:00:00Z";
+    const FORWARD: &str = "2026-12-24T09:00:00Z";
+    const CONTINUE: &str = "2026-12-25T09:00:00Z";
 
     struct Temp(PathBuf);
     impl Temp {
@@ -486,6 +517,14 @@ mod tests {
             id,
             name: format!("角色{id}"),
         }
+    }
+
+    fn source_entry(title: &str, body: &str, tag: &str) -> MemoryEntry {
+        let mut entry = native();
+        entry.title = title.into();
+        entry.body = body.into();
+        entry.tags = vec![tag.into()];
+        entry
     }
 
     fn copies(to: u64, batch_id: &str) -> Vec<TransferCopy> {
@@ -606,6 +645,600 @@ mod tests {
         let effective = effective_memory(Some(&native), Some(&unverified), 1).unwrap();
         assert!(effective.transfers[0].is_none());
         assert!(effective.transfers[1].is_some());
+
+        // effective_memory 使用 selection_projections：非事实保留状态，事实来源不可确认仍为 None。
+        assert_eq!(
+            store.correct(1, 1, "t_1", UserCorrectionAction::Remove, None, None, NOW),
+            Committed { memory_revision: 2 }
+        );
+        let removed = store.load(1).unwrap();
+        let effective = effective_memory(Some(&native), Some(&removed), 1).unwrap();
+        assert_eq!(
+            effective.transfers[0].as_ref().unwrap().0.state,
+            memory::MemoryState::Removed
+        );
+        assert!(effective.transfers[1].is_some());
+    }
+
+    #[test]
+    fn selection_projections_keep_non_fact_and_hide_unconfirmed_or_invalid_facts() {
+        let tmp = Temp::new();
+        let mut store = tmp.store();
+        assert_eq!(
+            store.append(1, 0, "one", copies(1, "one")),
+            Committed { memory_revision: 1 }
+        );
+        let loaded = store.load(1).unwrap();
+        assert!(loaded.projections(1).iter().all(Option::is_some));
+        assert!(loaded.selection_projections(1).iter().all(Option::is_some));
+        assert!(loaded.projections(2).iter().all(Option::is_none));
+        assert!(loaded.selection_projections(2).iter().all(Option::is_none));
+
+        assert_eq!(
+            store.correct(1, 1, "t_1", UserCorrectionAction::Remove, None, None, NOW),
+            Committed { memory_revision: 2 }
+        );
+        assert_eq!(
+            store.correct(1, 2, "t_2", UserCorrectionAction::Mistaken, None, None, NOW),
+            Committed { memory_revision: 3 }
+        );
+        let loaded = store.load(1).unwrap();
+        assert!(loaded.projections(1).iter().all(Option::is_none));
+        let selection = loaded.selection_projections(1);
+        assert_eq!(selection.len(), 2);
+        assert_eq!(
+            selection[0].as_ref().unwrap().0.state,
+            memory::MemoryState::Removed
+        );
+        assert_eq!(
+            selection[1].as_ref().unwrap().0.state,
+            memory::MemoryState::Retracted
+        );
+        // 错误持有角色即使是非事实副本也全部 None。
+        assert!(loaded.selection_projections(2).iter().all(Option::is_none));
+
+        // 事实但来源不可确认：None。
+        let mut unverified_source = native();
+        unverified_source.source.verified = false;
+        let batch = Batch {
+            from: &role(0),
+            to: &role(1),
+            at: SENT,
+            id: "unverified",
+        };
+        let selected = [(Source::Native(&unverified_source), "t_u".into())];
+        let preview = batch.preview(&selected, &[]).unwrap();
+        let unverified = batch.confirm(&preview, &selected, &[]).unwrap();
+        assert_eq!(
+            store.append(1, 3, "unverified", unverified),
+            Committed { memory_revision: 4 }
+        );
+        let loaded = store.load(1).unwrap();
+        assert!(loaded.projections(1)[2].is_none());
+        assert!(loaded.selection_projections(1)[2].is_none());
+
+        // 事实但链无效：旧 projections 与 selection_projections 都 None。
+        let tmp = Temp::new();
+        let mut store = tmp.store();
+        assert_eq!(
+            store.append(1, 0, "one", copies(1, "one")),
+            Committed { memory_revision: 1 }
+        );
+        let mut invalid = store.load(1).unwrap();
+        invalid.copies[0].origin.chain.clear();
+        assert!(invalid.projections(1)[0].is_none());
+        assert!(invalid.selection_projections(1)[0].is_none());
+    }
+
+    #[test]
+    fn test_fault_setter_covers_controller_failure_modes() {
+        let tmp = Temp::new();
+        let mut store = tmp.store();
+        store.set_fault_for_test(Some(TransferFault::ParentSync));
+        assert_eq!(store.append(1, 0, "one", copies(1, "one")), NotCommitted);
+        store.set_fault_for_test(Some(TransferFault::Write));
+        assert_eq!(store.append(1, 0, "one", copies(1, "one")), NotCommitted);
+        store.set_fault_for_test(None);
+        assert_eq!(
+            store.append(1, 0, "one", copies(1, "one")),
+            Committed { memory_revision: 1 }
+        );
+        store.set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(store.append(2, 0, "two", copies(2, "two")), Unknown);
+        store.set_fault_for_test(None);
+        assert_eq!(
+            store.recheck(2, Some("two")),
+            Committed { memory_revision: 1 }
+        );
+        store.set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            store.correct(2, 1, "t_1", UserCorrectionAction::Remove, None, None, NOW),
+            Unknown
+        );
+        store.set_fault_for_test(Some(TransferFault::Recheck));
+        assert_eq!(store.recheck(2, None), Unknown);
+        store.set_fault_for_test(None);
+        assert_eq!(store.recheck(2, None), Committed { memory_revision: 2 });
+        store.set_fault_for_test(Some(TransferFault::ClearSync));
+        assert_eq!(store.clear_role(2), Incomplete);
+        store.set_fault_for_test(None);
+        assert_eq!(store.clear_role(2), Cleared);
+    }
+
+    #[test]
+    fn pending_and_clear_on_one_role_never_affect_another_role() {
+        let tmp = Temp::new();
+        let mut store = tmp.store();
+        store.set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(store.append(1, 0, "ab", copies(1, "ab")), Unknown);
+        store.set_fault_for_test(None);
+        // A→C 写入与读取不受 A→B 结果不明锁定影响。
+        assert_eq!(
+            store.append(2, 0, "ac", copies(2, "ac")),
+            Committed { memory_revision: 1 }
+        );
+        assert_eq!(store.load(2).unwrap().copies.len(), 2);
+        assert!(store.locked(1));
+        assert_eq!(store.load(1).err(), Some(Error::Storage));
+
+        let batch = Batch {
+            from: &role(2),
+            to: &role(0),
+            at: SENT,
+            id: "a-owned",
+        };
+        let selected = [(Source::Native(&native()), "t_a".into())];
+        let preview = batch.preview(&selected, &[]).unwrap();
+        let owned = batch.confirm(&preview, &selected, &[]).unwrap();
+        assert_eq!(
+            store.append(0, 0, "a-owned", owned),
+            Committed { memory_revision: 1 }
+        );
+        let b_file = fs::read(store.file(1)).unwrap();
+        let c_file = fs::read(store.file(2)).unwrap();
+        assert_eq!(store.clear_role(0), Cleared);
+        assert_eq!(fs::read(store.file(1)).unwrap(), b_file);
+        assert_eq!(fs::read(store.file(2)).unwrap(), c_file);
+        assert!(store.locked(1));
+        assert_eq!(store.load(2).unwrap().copies.len(), 2);
+        assert_eq!(
+            store.recheck(1, Some("ab")),
+            Committed { memory_revision: 1 }
+        );
+        assert_eq!(store.load(1).unwrap().copies.len(), 2);
+    }
+
+    #[test]
+    fn two_pending_roles_recheck_and_clear_independently() {
+        let tmp = Temp::new();
+        let mut store = tmp.store();
+        store.set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(store.append(1, 0, "ab", copies(1, "ab")), Unknown);
+        store.set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(store.append(2, 0, "ac", copies(2, "ac")), Unknown);
+        store.set_fault_for_test(None);
+        assert!(store.locked(1) && store.locked(2));
+        assert_eq!(
+            store.recheck(1, Some("ab")),
+            Committed { memory_revision: 1 }
+        );
+        assert!(!store.locked(1));
+        assert!(store.locked(2));
+        assert_eq!(store.load(1).unwrap().copies.len(), 2);
+        assert_eq!(store.load(2).err(), Some(Error::Storage));
+        assert_eq!(store.clear_role(1), Cleared);
+        assert!(store.locked(2));
+        assert_eq!(
+            store.recheck(2, Some("ac")),
+            Committed { memory_revision: 1 }
+        );
+        assert!(!store.locked(2));
+        assert_eq!(store.load(2).unwrap().copies.len(), 2);
+    }
+
+    #[test]
+    fn clearing_every_role_removes_all_transfer_content() {
+        let tmp = Temp::new();
+        let mut store = tmp.store();
+        for role in 1..=3 {
+            assert_eq!(
+                store.append(role, 0, "one", copies(role, "one")),
+                Committed { memory_revision: 1 }
+            );
+        }
+        for role in 1..=3 {
+            assert_eq!(store.clear_role(role), Cleared);
+            assert!(store.load(role).unwrap().copies.is_empty());
+        }
+        for role in 1..=3 {
+            let loaded = store.load(role).unwrap();
+            assert_eq!(loaded.revision, 2);
+            assert!(loaded.copies.is_empty());
+        }
+    }
+
+    #[test]
+    fn mixed_native_and_received_sources_share_batch_and_continue_transfer() {
+        let tmp = Temp::new();
+        let mut store = tmp.store();
+        let roles = [
+            Role {
+                id: 0,
+                name: "小满".into(),
+            },
+            Role {
+                id: 1,
+                name: "阿禾".into(),
+            },
+            Role {
+                id: 2,
+                name: "阿星".into(),
+            },
+            Role {
+                id: 3,
+                name: "阿远".into(),
+            },
+            Role {
+                id: 4,
+                name: "阿明".into(),
+            },
+        ];
+        let b_native = native();
+        let a_source = source_entry("去公园", "2026/12/20 去河边/公园", "河边");
+        let c_source = source_entry("喜欢绿茶", "你喜欢喝绿茶。", "绿茶");
+        let ab = Batch {
+            from: &roles[0],
+            to: &roles[1],
+            at: SENT,
+            id: "ab",
+        }
+        .preview(&[(Source::Native(&a_source), "t_ab".into())], &[])
+        .unwrap()
+        .remove(0)
+        .copy;
+        let cb = Batch {
+            from: &roles[2],
+            to: &roles[1],
+            at: SENT,
+            id: "cb",
+        }
+        .preview(&[(Source::Native(&c_source), "t_cb".into())], &[])
+        .unwrap()
+        .remove(0)
+        .copy;
+        let (ab_corrected, _) = memory_transfer::correct(
+            &ab,
+            UserCorrectionAction::Changed,
+            None,
+            Some("上周"),
+            LATER,
+        )
+        .unwrap();
+        assert!(ab_corrected.corrected_here);
+
+        let mixed = Batch {
+            from: &roles[1],
+            to: &roles[3],
+            at: FORWARD,
+            id: "mixed",
+        };
+        let selected = [
+            (Source::Native(&b_native), "t_b".into()),
+            (Source::Received(&ab_corrected), "t_a".into()),
+            (Source::Received(&cb), "t_c".into()),
+        ];
+        let preview = mixed.preview(&selected, &[]).unwrap();
+        assert!(preview.iter().all(|row| row.duplicate.is_none()));
+        let copies = mixed.confirm(&preview, &selected, &[]).unwrap();
+        assert_eq!(copies.len(), 3);
+        assert_eq!(
+            store.append(3, 0, "mixed", copies),
+            Committed { memory_revision: 1 }
+        );
+        let loaded = store.load(3).unwrap();
+        assert_eq!(loaded.copies.len(), 3);
+        assert!(loaded.projections(3).iter().all(Option::is_some));
+        assert!(loaded.selection_projections(3).iter().all(Option::is_some));
+        for copy in &loaded.copies {
+            assert_eq!(copy.origin.transferred_from.id, 1);
+            let hop = copy.origin.chain.last().unwrap();
+            assert_eq!((hop.from.id, hop.to.id), (1, 3));
+            assert_eq!(hop.transferred_at, FORWARD);
+            assert_eq!(hop.batch_id, "mixed");
+            assert_eq!(hop.to, roles[3]);
+        }
+        let b_copy = &loaded.copies[0];
+        assert_eq!(b_copy.origin.original_role.id, 1);
+        assert_eq!(b_copy.origin.chain.len(), 1);
+        assert_eq!(
+            b_copy.origin.chain[0].attribution,
+            memory_transfer::Attribution::Transfer
+        );
+        let a_copy = &loaded.copies[1];
+        assert_eq!(a_copy.origin.original_role.id, 0);
+        assert_eq!(a_copy.origin.chain.len(), 2);
+        assert_eq!(a_copy.origin.chain[0].batch_id, "ab");
+        assert_eq!(
+            a_copy.origin.chain[1].attribution,
+            memory_transfer::Attribution::CorrectedTransfer
+        );
+        assert_eq!(a_copy.entry.recorded_at, LATER);
+        assert_eq!(a_copy.origin.original_recorded_at, CREATED);
+        let c_copy = &loaded.copies[2];
+        assert_eq!(c_copy.origin.original_role.id, 2);
+        assert_eq!(c_copy.origin.chain.len(), 2);
+        assert_eq!(c_copy.origin.chain[0].batch_id, "cb");
+        assert_eq!(
+            c_copy.origin.chain[1].attribution,
+            memory_transfer::Attribution::Transfer
+        );
+
+        // 继续转交：D→E 保留 A→B→D→E 完整链与原始形成时间。
+        let continue_batch = Batch {
+            from: &roles[3],
+            to: &roles[4],
+            at: CONTINUE,
+            id: "continue",
+        };
+        let selected = [(Source::Received(&loaded.copies[1]), "t_e".into())];
+        let preview = continue_batch.preview(&selected, &[]).unwrap();
+        let forwarded = continue_batch.confirm(&preview, &selected, &[]).unwrap();
+        assert_eq!(
+            store.append(4, 0, "continue", forwarded),
+            Committed { memory_revision: 1 }
+        );
+        let final_copy = &store.load(4).unwrap().copies[0];
+        assert_eq!(final_copy.origin.original_role.id, 0);
+        assert_eq!(final_copy.origin.transferred_from.id, 3);
+        assert_eq!(final_copy.origin.chain.len(), 3);
+        assert_eq!(final_copy.origin.chain[2].from.id, 3);
+        assert_eq!(final_copy.origin.chain[2].to.id, 4);
+        assert_eq!(
+            final_copy.origin.chain[2].attribution,
+            memory_transfer::Attribution::Transfer
+        );
+        assert_eq!(final_copy.entry.recorded_at, LATER);
+        assert_eq!(final_copy.origin.original_recorded_at, CREATED);
+        assert!(final_copy.projection(4).is_some());
+
+        // 混合来源写入后，重复 B 原生副本全部重复：confirm 返回 None。
+        let dup = Batch {
+            from: &roles[1],
+            to: &roles[3],
+            at: "2026-12-26T09:00:00Z",
+            id: "dup",
+        };
+        let selected = [(Source::Native(&b_native), "t_dup".into())];
+        let preview = dup.preview(&selected, &loaded.copies).unwrap();
+        assert!(preview[0].duplicate.is_some());
+        assert!(dup.confirm(&preview, &selected, &loaded.copies).is_none());
+    }
+
+    #[test]
+    fn batch_ids_and_chains_coexist_and_duplicate_batch_ids_are_rejected() {
+        let tmp = Temp::new();
+        let mut store = tmp.store();
+        assert_eq!(
+            store.append(1, 0, "one", copies(1, "one")),
+            Committed { memory_revision: 1 }
+        );
+        let existing = store.load(1).unwrap().copies;
+        let a_source = source_entry("去公园", "2026/12/20 去河边/公园", "河边");
+        let c_source = source_entry("喜欢绿茶", "你喜欢喝绿茶。", "绿茶");
+        let batch_two = Batch {
+            from: &role(0),
+            to: &role(1),
+            at: SENT,
+            id: "two",
+        };
+        let selected = [(Source::Native(&a_source), "t_3".into())];
+        let preview = batch_two.preview(&selected, &existing).unwrap();
+        let two = batch_two.confirm(&preview, &selected, &existing).unwrap();
+        assert_eq!(
+            store.append(1, 1, "two", two),
+            Committed { memory_revision: 2 }
+        );
+        let existing = store.load(1).unwrap().copies;
+        let batch_three = Batch {
+            from: &role(2),
+            to: &role(1),
+            at: LATER,
+            id: "three",
+        };
+        let selected = [(Source::Native(&c_source), "t_4".into())];
+        let preview = batch_three.preview(&selected, &existing).unwrap();
+        let three = batch_three.confirm(&preview, &selected, &existing).unwrap();
+        assert_eq!(
+            store.append(1, 2, "three", three),
+            Committed { memory_revision: 3 }
+        );
+        let loaded = store.load(1).unwrap();
+        assert_eq!(loaded.copies.len(), 4);
+        let batches: Vec<_> = loaded
+            .copies
+            .iter()
+            .map(|copy| copy.origin.chain.last().unwrap().batch_id.as_str())
+            .collect();
+        assert_eq!(batches, ["one", "one", "two", "three"]);
+        assert_ne!(
+            loaded.copies[2].origin.original_role.id,
+            loaded.copies[3].origin.original_role.id
+        );
+        assert!(loaded.selection_projections(1).iter().all(Option::is_some));
+        let dup = Batch {
+            from: &role(0),
+            to: &role(1),
+            at: SENT,
+            id: "one",
+        };
+        assert!(dup
+            .preview(&[(Source::Native(&a_source), "t_5".into())], &loaded.copies)
+            .is_none());
+        assert_eq!(store.append(1, 3, "one", copies(1, "one")), NotCommitted);
+        assert_eq!(store.load(1).unwrap().revision, 3);
+    }
+
+    #[test]
+    fn unparseable_or_incomplete_json_is_corrupt_or_newer_and_preserved() {
+        let tmp = Temp::new();
+        let mut store = tmp.store();
+        assert_eq!(
+            store.append(1, 0, "one", copies(1, "one")),
+            Committed { memory_revision: 1 }
+        );
+        let base = serde_json::to_value(store.load(1).unwrap()).unwrap();
+        let path = store.file(1);
+        let cases: Vec<(&str, fn(&mut Value), Error)> = vec![
+            (
+                "missing batch_id",
+                |v| {
+                    v["copies"][0]["origin"]["chain"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("batch_id");
+                },
+                Error::Corrupt,
+            ),
+            (
+                "missing original_recorded_at",
+                |v| {
+                    v["copies"][0]["origin"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("original_recorded_at");
+                },
+                Error::Corrupt,
+            ),
+            (
+                "missing attribution",
+                |v| {
+                    v["copies"][0]["origin"]["chain"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("attribution");
+                },
+                Error::Corrupt,
+            ),
+            (
+                "missing origin",
+                |v| {
+                    v["copies"][0].as_object_mut().unwrap().remove("origin");
+                },
+                Error::Corrupt,
+            ),
+            (
+                "unknown hop field",
+                |v| {
+                    v["copies"][0]["origin"]["chain"][0]["unexpected"] = Value::Bool(true);
+                },
+                Error::Corrupt,
+            ),
+            (
+                "unknown snapshot field",
+                |v| {
+                    v["unexpected"] = Value::Bool(true);
+                },
+                Error::Corrupt,
+            ),
+            (
+                "newer version",
+                |v| {
+                    v["version"] = Value::from(2);
+                },
+                Error::Newer,
+            ),
+        ];
+        for (name, mutate, expected) in cases {
+            let mut value = base.clone();
+            mutate(&mut value);
+            let bytes = serde_json::to_vec(&value).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(store.load(1).err(), Some(expected), "{name}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{name}");
+            assert!(store.role_clear_block(1).is_some(), "{name}");
+        }
+        fs::write(&path, b"{").unwrap();
+        assert_eq!(store.load(1).err(), Some(Error::Corrupt));
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        let native = MemorySnapshot::empty();
+        assert!(effective_memory(Some(&native), None, 1).is_none());
+    }
+
+    #[test]
+    fn parseable_chain_mismatch_loads_but_rejects_projection_and_can_be_corrected() {
+        let tmp = Temp::new();
+        let mut store = tmp.store();
+        let a_to_b = copies(1, "ab");
+        let b_copy = a_to_b[0].clone();
+        let batch_bc = Batch {
+            from: &role(1),
+            to: &role(2),
+            at: LATER,
+            id: "bc",
+        };
+        let selected = [(Source::Received(&b_copy), "t_c".into())];
+        let preview = batch_bc.preview(&selected, &[]).unwrap();
+        let c_copies = batch_bc.confirm(&preview, &selected, &[]).unwrap();
+        assert_eq!(
+            store.append(2, 0, "bc", c_copies),
+            Committed { memory_revision: 1 }
+        );
+        let base = serde_json::to_value(store.load(2).unwrap()).unwrap();
+        let path = store.file(2);
+        let cases: Vec<(&str, fn(&mut Value))> = vec![
+            ("transferred_from", |v| {
+                v["copies"][0]["origin"]["transferred_from"]["id"] = Value::from(99);
+            }),
+            ("original_source_verified", |v| {
+                v["copies"][0]["origin"]["original_source_verified"] = Value::Bool(false);
+            }),
+            ("last_to", |v| {
+                v["copies"][0]["origin"]["chain"][1]["to"]["id"] = Value::from(99);
+            }),
+            ("time_order", |v| {
+                v["copies"][0]["origin"]["chain"][1]["transferred_at"] =
+                    Value::from("2026-12-20T09:00:00Z");
+            }),
+            ("cycle", |v| {
+                v["copies"][0]["origin"]["chain"][1]["to"]["id"] = Value::from(0);
+            }),
+            ("label", |v| {
+                v["copies"][0]["entry"]["source"]["label"] = Value::from("另一个标签");
+            }),
+        ];
+        for (name, mutate) in cases {
+            let mut value = base.clone();
+            mutate(&mut value);
+            let bytes = serde_json::to_vec(&value).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let loaded = store
+                .load(2)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(loaded.revision, 1, "{name}");
+            assert!(!Source::Received(&loaded.copies[0]).candidate(2), "{name}");
+            assert!(loaded.copies[0].projection(2).is_none(), "{name}");
+            assert!(loaded.selection_projections(2)[0].is_none(), "{name}");
+            let origin_before = serde_json::to_value(&loaded.copies[0].origin).unwrap();
+            assert_eq!(
+                store.correct(2, 1, "t_c", UserCorrectionAction::Remove, None, None, NOW),
+                Committed { memory_revision: 2 },
+                "{name}"
+            );
+            let after = store.load(2).unwrap();
+            assert_eq!(after.revision, 2, "{name}");
+            assert_eq!(
+                after.copies[0].entry.state,
+                memory::MemoryState::Removed,
+                "{name}"
+            );
+            assert_eq!(
+                serde_json::to_value(&after.copies[0].origin).unwrap(),
+                origin_before,
+                "{name}"
+            );
+            assert!(after.projections(2)[0].is_none(), "{name}");
+            assert!(after.selection_projections(2)[0].is_some(), "{name}");
+        }
     }
 
     #[test]
@@ -621,7 +1254,7 @@ mod tests {
             Committed { memory_revision: 1 }
         );
         let other = fs::read(store.file(2)).unwrap();
-        store.fault = Some(Fault::ClearSync);
+        store.fault = Some(TransferFault::ClearSync);
         assert_eq!(store.clear_role(1), Incomplete);
         assert!(store.locked(1));
         assert_eq!(store.load(1).err(), Some(Error::Storage));
@@ -646,9 +1279,9 @@ mod tests {
     fn unknown_batch_and_incomplete_clear_stay_locked_until_retry_succeeds() {
         let tmp = Temp::new();
         let mut store = tmp.store();
-        store.fault = Some(Fault::Sync);
+        store.fault = Some(TransferFault::Sync);
         assert_eq!(store.append(1, 0, "one", copies(1, "one")), Unknown);
-        store.fault = Some(Fault::ClearSync);
+        store.fault = Some(TransferFault::ClearSync);
         assert_eq!(store.clear_role(1), Incomplete);
         assert!(store.locked(1));
         assert_eq!(store.load(1).err(), Some(Error::Storage));
@@ -670,7 +1303,7 @@ mod tests {
     fn recheck_reads_storage_instead_of_trusting_cached_after() {
         let tmp = Temp::new();
         let mut store = tmp.store();
-        store.fault = Some(Fault::Sync);
+        store.fault = Some(TransferFault::Sync);
         assert_eq!(store.append(1, 0, "one", copies(1, "one")), Unknown);
         store.fault = None;
         // 存储实际仍是未提交前的空快照；不能因内存缓存了 after 就报成功。
@@ -688,7 +1321,7 @@ mod tests {
     fn parent_sync_and_pre_rename_failures_never_commit_or_replace_old_data() {
         let tmp = Temp::new();
         let mut store = tmp.store();
-        store.fault = Some(Fault::ParentSync);
+        store.fault = Some(TransferFault::ParentSync);
         assert_eq!(store.append(1, 0, "one", copies(1, "one")), NotCommitted);
         assert!(!store.file(1).exists());
         store.fault = None;
@@ -697,7 +1330,7 @@ mod tests {
             Committed { memory_revision: 1 }
         );
         let saved = fs::read(store.file(1)).unwrap();
-        store.fault = Some(Fault::Write);
+        store.fault = Some(TransferFault::Write);
         assert_eq!(
             store.correct(1, 1, "t_1", UserCorrectionAction::Remove, None, None, NOW),
             NotCommitted
@@ -719,7 +1352,7 @@ mod tests {
     fn post_rename_failure_locks_only_target_until_exact_batch_is_durable() {
         let tmp = Temp::new();
         let mut store = tmp.store();
-        store.fault = Some(Fault::Sync);
+        store.fault = Some(TransferFault::Sync);
         assert_eq!(store.append(1, 0, "one", copies(1, "one")), Unknown);
         assert!(store.locked(1));
         assert!(store.load(1).is_err());
@@ -732,7 +1365,7 @@ mod tests {
             store.append(1, 1, "other", copies(1, "other")),
             NotCommitted
         );
-        store.fault = Some(Fault::Recheck);
+        store.fault = Some(TransferFault::Recheck);
         assert_eq!(store.recheck(1, Some("one")), Unknown);
         store.fault = None;
         assert_eq!(
@@ -753,7 +1386,7 @@ mod tests {
     fn missing_partial_and_conflicting_batches_are_never_rewritten() {
         let tmp = Temp::new();
         let mut store = tmp.store();
-        store.fault = Some(Fault::Sync);
+        store.fault = Some(TransferFault::Sync);
         assert_eq!(store.append(1, 0, "one", copies(1, "one")), Unknown);
         store.fault = None;
         let path = store.file(1);
@@ -784,12 +1417,12 @@ mod tests {
     fn clear_discards_unknown_batch_and_temp_even_after_sync_retry() {
         let tmp = Temp::new();
         let mut store = tmp.store();
-        store.fault = Some(Fault::Sync);
+        store.fault = Some(TransferFault::Sync);
         assert_eq!(store.append(1, 0, "one", copies(1, "one")), Unknown);
         let path = store.file(1);
         let stale = path.with_extension("json.tmp");
         fs::copy(&path, &stale).unwrap();
-        store.fault = Some(Fault::ClearSync);
+        store.fault = Some(TransferFault::ClearSync);
         assert_eq!(store.clear_role(1), Incomplete);
         assert!(!stale.exists());
         store.fault = None;
@@ -862,7 +1495,7 @@ mod tests {
     fn target_lock_is_released_only_by_the_matching_recheck() {
         let tmp = Temp::new();
         let mut store = tmp.store();
-        store.fault = Some(Fault::Sync);
+        store.fault = Some(TransferFault::Sync);
         assert_eq!(store.append(1, 0, "one", copies(1, "one")), Unknown);
         store.fault = None;
         assert!(store.locked(1) && !store.locked(2));
@@ -880,7 +1513,7 @@ mod tests {
             Committed { memory_revision: 1 }
         );
         assert!(!store.locked(1));
-        store.fault = Some(Fault::Sync);
+        store.fault = Some(TransferFault::Sync);
         assert_eq!(
             store.correct(1, 1, "t_1", UserCorrectionAction::Remove, None, None, NOW),
             Unknown
@@ -1029,7 +1662,7 @@ mod tests {
             store.append(1, 0, "one", copies(1, "one")),
             Committed { memory_revision: 1 }
         );
-        store.fault = Some(Fault::Sync);
+        store.fault = Some(TransferFault::Sync);
         assert_eq!(
             store.correct(
                 1,

@@ -32,6 +32,11 @@ pub use self::controller::{
     MemoryWriteOutcome, MemoryWriteRejection, ProfileReadOutcome, ProfileSaveOutcome,
     ProfileSaveRejection, RecheckRolesOutcome, RetryOutcome, RetryRejection, RoleSaveOutcome,
     RoleSaveRejection, SendOutcome, SendRejection, SwitchOutcome, SwitchRejection,
+    TransferCandidateView, TransferCandidatesOutcome, TransferConfirmOutcome,
+    TransferConfirmRejection, TransferCopyView, TransferDiscardOutcome, TransferDuplicateView,
+    TransferGroupView, TransferHopView, TransferOriginView, TransferPendingView, TransferPreview,
+    TransferPreviewItemView, TransferPreviewOutcome, TransferPreviewRejection,
+    TransferRecheckOutcome, TransferTargetView, TransferTargetsOutcome,
 };
 pub use self::memory::{
     MemoryEntry, MemoryEntrySummary, MemoryEntryView, MemoryError, MemoryKind, MemoryLinks,
@@ -1398,6 +1403,37 @@ enum Command {
         token: MemoryScopeToken,
         reply: oneshot::Sender<MemoryProposalDiscardOutcome>,
     },
+    MemoryTransferCandidates {
+        token: MemoryScopeToken,
+        reply: oneshot::Sender<TransferCandidatesOutcome>,
+    },
+    MemoryTransferTargets {
+        token: MemoryScopeToken,
+        entry_ids: Vec<String>,
+        reply: oneshot::Sender<TransferTargetsOutcome>,
+    },
+    MemoryTransferPreview {
+        token: MemoryScopeToken,
+        entry_ids: Vec<String>,
+        target_role_id: u64,
+        reply: oneshot::Sender<TransferPreviewOutcome>,
+    },
+    MemoryTransferConfirm {
+        token: MemoryScopeToken,
+        preview_id: u64,
+        reply: oneshot::Sender<TransferConfirmOutcome>,
+    },
+    MemoryTransferRecheck {
+        token: MemoryScopeToken,
+        target_role_id: u64,
+        reply: oneshot::Sender<TransferRecheckOutcome>,
+    },
+    MemoryTransferDiscard {
+        token: MemoryScopeToken,
+        target_role_id: Option<u64>,
+        preview_id: Option<u64>,
+        reply: oneshot::Sender<TransferDiscardOutcome>,
+    },
     MemoryExtractionList {
         token: RequestScopeToken,
         reply: oneshot::Sender<MemoryExtractionListView>,
@@ -1515,6 +1551,7 @@ fn worker_loop(
     let mut controller = ChatController::new(
         store,
         MemoryStore::new(crate::platform::no_backup_dir().join("memory")),
+        transfer_store::TransferStore::new(&crate::platform::no_backup_dir()),
         Box::new(android::AndroidSettingsGateway),
         Box::new(android::AndroidTransportGateway),
     );
@@ -1684,6 +1721,60 @@ fn worker_loop(
                 if controller.snapshot() != last_sent {
                     publish_snapshot(&hub, &mut last_sent, &controller);
                 }
+                let _ = reply.send(outcome);
+            }
+            Command::MemoryTransferCandidates { token, reply } => {
+                let _ = reply.send(controller.request_memory_transfer_candidates(token));
+            }
+            Command::MemoryTransferTargets {
+                token,
+                entry_ids,
+                reply,
+            } => {
+                let _ = reply.send(controller.request_memory_transfer_targets(token, entry_ids));
+            }
+            Command::MemoryTransferPreview {
+                token,
+                entry_ids,
+                target_role_id,
+                reply,
+            } => {
+                let _ = reply.send(controller.request_memory_transfer_preview(
+                    token,
+                    entry_ids,
+                    target_role_id,
+                ));
+            }
+            Command::MemoryTransferConfirm {
+                token,
+                preview_id,
+                reply,
+            } => {
+                let outcome = controller.request_memory_transfer_confirm(token, preview_id);
+                if controller.snapshot() != last_sent {
+                    publish_snapshot(&hub, &mut last_sent, &controller);
+                }
+                let _ = reply.send(outcome);
+            }
+            Command::MemoryTransferRecheck {
+                token,
+                target_role_id,
+                reply,
+            } => {
+                let outcome = controller.request_memory_transfer_recheck(token, target_role_id);
+                if controller.snapshot() != last_sent {
+                    publish_snapshot(&hub, &mut last_sent, &controller);
+                }
+                let _ = reply.send(outcome);
+            }
+            Command::MemoryTransferDiscard {
+                token,
+                target_role_id,
+                preview_id,
+                reply,
+            } => {
+                let outcome =
+                    controller.request_memory_transfer_discard(token, target_role_id, preview_id);
                 let _ = reply.send(outcome);
             }
             Command::MemoryExtractionList { token, reply } => {
@@ -2141,6 +2232,135 @@ pub fn request_memory_proposal_discard(
         }
         None => {
             let _ = reply.send(MemoryProposalDiscardOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_transfer_candidates(
+    token: MemoryScopeToken,
+) -> oneshot::Receiver<TransferCandidatesOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime
+                .cmd_tx
+                .send(Command::MemoryTransferCandidates { token, reply });
+        }
+        None => {
+            let _ = reply.send(TransferCandidatesOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_transfer_targets(
+    token: MemoryScopeToken,
+    entry_ids: Vec<String>,
+) -> oneshot::Receiver<TransferTargetsOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::MemoryTransferTargets {
+                token,
+                entry_ids,
+                reply,
+            });
+        }
+        None => {
+            let _ = reply.send(TransferTargetsOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_transfer_preview(
+    token: MemoryScopeToken,
+    entry_ids: Vec<String>,
+    target_role_id: u64,
+) -> oneshot::Receiver<TransferPreviewOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::MemoryTransferPreview {
+                token,
+                entry_ids,
+                target_role_id,
+                reply,
+            });
+        }
+        None => {
+            let _ = reply.send(TransferPreviewOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_transfer_confirm(
+    token: MemoryScopeToken,
+    preview_id: u64,
+) -> oneshot::Receiver<TransferConfirmOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::MemoryTransferConfirm {
+                token,
+                preview_id,
+                reply,
+            });
+        }
+        None => {
+            let _ = reply.send(TransferConfirmOutcome::Rejected(
+                TransferConfirmRejection::Busy,
+            ));
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_transfer_recheck(
+    token: MemoryScopeToken,
+    target_role_id: u64,
+) -> oneshot::Receiver<TransferRecheckOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::MemoryTransferRecheck {
+                token,
+                target_role_id,
+                reply,
+            });
+        }
+        None => {
+            let _ = reply.send(TransferRecheckOutcome::Busy);
+        }
+    }
+    rx
+}
+
+#[cfg(target_os = "android")]
+pub fn request_memory_transfer_discard(
+    token: MemoryScopeToken,
+    target_role_id: Option<u64>,
+    preview_id: Option<u64>,
+) -> oneshot::Receiver<TransferDiscardOutcome> {
+    let (reply, rx) = oneshot::channel();
+    match RUNTIME.get() {
+        Some(runtime) => {
+            let _ = runtime.cmd_tx.send(Command::MemoryTransferDiscard {
+                token,
+                target_role_id,
+                preview_id,
+                reply,
+            });
+        }
+        None => {
+            let _ = reply.send(TransferDiscardOutcome::Busy);
         }
     }
     rx

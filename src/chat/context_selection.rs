@@ -653,10 +653,15 @@ pub fn select(
 mod tests {
     use super::super::conversation::ErrorCode;
     use super::super::memory::{
-        apply_proposal_selection, apply_user_correction, MemoryProposalDraft, ProposedEntry,
-        SourceRef, UserCorrectionAction,
+        apply_proposal_selection, apply_user_correction, MemoryLinks, MemoryProposalDraft,
+        MemorySource, ProposedEntry, SourceRef, UserCorrectionAction,
     };
+    use super::super::memory_transfer::{
+        self, Batch, Role as TransferRole, Source as TransferSource, TransferCopy,
+    };
+    use super::super::protocol::build_request_body_with_references;
     use super::*;
+    use serde_json::Value;
 
     const NOW: &str = "2026-12-31T10:00:00Z";
 
@@ -724,6 +729,108 @@ mod tests {
                 .sum::<usize>();
         assert_eq!(actual, plan.used);
         assert!(actual <= MAX_CONTEXT_CHARS);
+    }
+
+    const T1: &str = "2026-12-21T09:00:00Z";
+    const T2: &str = "2026-12-22T09:00:00Z";
+    const T3: &str = "2026-12-23T09:00:00Z";
+    const T4: &str = "2026-12-24T09:00:00Z";
+
+    fn transfer_roles() -> [TransferRole; 4] {
+        [
+            TransferRole {
+                id: 0,
+                name: "小满".into(),
+            },
+            TransferRole {
+                id: 1,
+                name: "阿禾".into(),
+            },
+            TransferRole {
+                id: 2,
+                name: "阿星".into(),
+            },
+            TransferRole {
+                id: 3,
+                name: "阿远".into(),
+            },
+        ]
+    }
+
+    fn transfer_source() -> MemoryEntry {
+        MemoryEntry {
+            id: "m_src".into(),
+            version: 1,
+            title: "喜欢乌龙茶".into(),
+            body: "你平时更喜欢喝乌龙茶。".into(),
+            kind: MemoryKind::UserStatement,
+            state: MemoryState::Current,
+            time: "长期".into(),
+            recorded_at: "2026-12-20T09:00:00Z".into(),
+            participants: vec!["你".into()],
+            source: MemorySource {
+                label: "对话整理（第 1 轮）".into(),
+                kind: MemorySourceKind::Organize,
+                refs: Vec::new(),
+                verified: true,
+            },
+            tags: vec!["乌龙茶".into()],
+            links: MemoryLinks::default(),
+            scope: MemoryScope::Detail,
+            transferable: true,
+        }
+    }
+
+    fn three_hop_copy(source: &MemoryEntry, roles: &[TransferRole; 4]) -> TransferCopy {
+        let b = Batch {
+            from: &roles[0],
+            to: &roles[1],
+            at: T1,
+            id: "batch-ab",
+        }
+        .preview(&[(TransferSource::Native(source), "t_b".into())], &[])
+        .unwrap()
+        .remove(0)
+        .copy;
+        let c = Batch {
+            from: &roles[1],
+            to: &roles[2],
+            at: T2,
+            id: "batch-bc",
+        }
+        .preview(&[(TransferSource::Received(&b), "t_c".into())], &[])
+        .unwrap()
+        .remove(0)
+        .copy;
+        Batch {
+            from: &roles[2],
+            to: &roles[3],
+            at: T3,
+            id: "batch-cd",
+        }
+        .preview(&[(TransferSource::Received(&c), "t_d".into())], &[])
+        .unwrap()
+        .remove(0)
+        .copy
+    }
+
+    fn begin_turn(text: &str) -> Conversation {
+        let mut chat = Conversation::new();
+        chat.begin_new_turn(text).unwrap();
+        chat
+    }
+
+    fn request_body(plan: &Selection) -> String {
+        build_request_body_with_references(
+            "https://api.example.com",
+            "model",
+            &plan.selected,
+            false,
+            None,
+            "角色设定",
+            plan.references(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1178,6 +1285,373 @@ mod tests {
         assert!(plan.memory[0].contains("正文：先前的记忆"));
         assert!(!plan.memory[0].contains(&entry.id));
         assert!(plan.history.is_empty());
+        check_budget(&plan);
+    }
+
+    #[test]
+    fn three_hop_transfer_reaches_selection_and_request_with_readable_attribution() {
+        let roles = transfer_roles();
+        let source = transfer_source();
+        let copy = three_hop_copy(&source, &roles);
+        let projection = copy.projection(3);
+        let empty = MemorySnapshot::empty();
+        let chat = begin_turn("乌龙茶");
+        let plan = select(&chat, "档案", Some(&empty), &[projection]).unwrap();
+        assert_eq!(plan.profile.as_deref(), Some("档案"));
+        assert_eq!(plan.memory_status, Status::Included);
+        assert_eq!(plan.memory.len(), 1);
+        let text = &plan.memory[0];
+        for expected in [
+            "标题：喜欢乌龙茶",
+            "类型：用户陈述",
+            "状态：current（当前）",
+            "形成时间：2026-12-20T09:00:00Z",
+            "来源：来自角色『小满』的记忆（迁移；经角色『阿禾』转交；经角色『阿星』转交）",
+            "迁移归属：",
+            "原角色：小满",
+            "原形成时间：2026-12-20T09:00:00Z",
+            "原来源可确认：是",
+            "直接来源：阿星",
+            "转交时间：2026-12-23T09:00:00Z",
+            "转交链：",
+            "小满 → 阿禾（2026-12-21T09:00:00Z，转交）",
+            "阿禾 → 阿星（2026-12-22T09:00:00Z，转交）",
+            "阿星 → 阿远（2026-12-23T09:00:00Z，转交）",
+            "独立副本，本角色没有亲历。",
+            "内容是用户当时的陈述。",
+            "正文：你平时更喜欢喝乌龙茶。",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
+        }
+        for forbidden in [
+            "m_src",
+            "t_b",
+            "t_c",
+            "t_d",
+            "batch-ab",
+            "batch-bc",
+            "batch-cd",
+            "对话整理",
+            "role_ref",
+            "batch_id",
+            "details/",
+            "http://",
+            "https://",
+        ] {
+            assert!(!text.contains(forbidden), "leaked {forbidden}");
+        }
+        check_budget(&plan);
+        let references: Vec<_> = plan.references().collect();
+        assert_eq!(references.len(), 2);
+        assert_eq!(references[0], "档案");
+        assert!(references[1].contains(
+            "来源：来自角色『小满』的记忆（迁移；经角色『阿禾』转交；经角色『阿星』转交）"
+        ));
+        assert!(references[1].contains("迁移归属："));
+        let body = request_body(&plan);
+        for forbidden in [
+            "m_src",
+            "t_b",
+            "t_c",
+            "t_d",
+            "batch-ab",
+            "batch-bc",
+            "batch-cd",
+            "对话整理",
+            "role_ref",
+            "batch_id",
+            "details/",
+            "http://",
+            "https://",
+        ] {
+            assert!(!body.contains(forbidden), "protocol leaked {forbidden}");
+        }
+        let json: Value = serde_json::from_str(&body).unwrap();
+        let messages = json["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["role"].as_str(), Some("system"));
+        assert_eq!(messages[0]["content"].as_str(), Some("角色设定"));
+        assert_eq!(messages[1]["role"].as_str(), Some("system"));
+        assert_eq!(
+            messages[1]["content"].as_str(),
+            Some(references[0].as_str())
+        );
+        assert_eq!(messages[2]["role"].as_str(), Some("system"));
+        assert_eq!(
+            messages[2]["content"].as_str(),
+            Some(references[1].as_str())
+        );
+        assert_eq!(messages[3]["role"].as_str(), Some("user"));
+        assert_eq!(messages[3]["content"].as_str(), Some("乌龙茶"));
+
+        // 不重算 transferable：#32 选取不读取该字段。
+        let mut not_transferable = copy.clone();
+        not_transferable.entry.transferable = false;
+        let plan = select(&chat, "", Some(&empty), &[not_transferable.projection(3)]).unwrap();
+        assert_eq!(plan.memory.len(), 1);
+
+        // None 投影保留为未选入/来源无法确认，不丢弃。
+        let plan = select(&chat, "", Some(&empty), &[None, copy.projection(3)]).unwrap();
+        assert_eq!(plan.memory.len(), 1);
+        assert!(plan
+            .omitted
+            .contains(&(Omitted::Memory { count: 1 }, Reason::Unverified)));
+
+        // 无匹配不选，且转交副本不进入核心常备候选。
+        let no_match = begin_turn("无关");
+        let plan = select(&no_match, "", Some(&empty), &[copy.projection(3)]).unwrap();
+        assert!(plan.memory.is_empty());
+        assert_eq!(plan.memory_status, Status::NoMatch);
+        assert!(!plan
+            .omitted
+            .iter()
+            .any(|(source, _)| matches!(source, Omitted::Memory { .. })));
+    }
+
+    #[test]
+    fn three_hop_transfer_keeps_type_state_and_verification_and_omits_non_fact_by_reason() {
+        let roles = transfer_roles();
+        let empty = MemorySnapshot::empty();
+        let chat = begin_turn("乌龙茶");
+
+        let mut inference_source = transfer_source();
+        inference_source.kind = MemoryKind::RoleInference;
+        inference_source.participants = vec!["小满".into(), "你".into()];
+        inference_source.body = "小满推断你更喜欢喝乌龙茶".into();
+        let inference = three_hop_copy(&inference_source, &roles);
+        let plan = select(&chat, "", Some(&empty), &[inference.projection(3)]).unwrap();
+        assert_eq!(plan.memory.len(), 1);
+        for expected in [
+            "类型：角色推断（未经用户确认）",
+            "参与者：小满、你",
+            "小满的推断未经用户确认，不作为已证实事实。",
+            "独立副本，本角色没有亲历。",
+            "正文：小满推断你更喜欢喝乌龙茶",
+        ] {
+            assert!(plan.memory[0].contains(expected), "missing {expected}");
+        }
+
+        let mut shared_source = transfer_source();
+        shared_source.kind = MemoryKind::SharedExperience;
+        shared_source.state = MemoryState::Past;
+        shared_source.time = "2026-12-22（至 2026-12-23 已结束）".into();
+        shared_source.participants = vec!["你".into(), "小满".into()];
+        shared_source.body = "你、小满一起喝过乌龙茶".into();
+        shared_source.title = "喝过乌龙茶".into();
+        shared_source.tags = vec!["乌龙茶".into()];
+        let shared = three_hop_copy(&shared_source, &roles);
+        let plan = select(&chat, "", Some(&empty), &[shared.projection(3)]).unwrap();
+        assert_eq!(plan.memory.len(), 1);
+        for expected in [
+            "类型：共同经历",
+            "状态：past（过去，已变化）",
+            "参与者：你、小满",
+            "经历的参与者：你、小满。",
+            "独立副本，本角色没有亲历。",
+            "正文：你、小满一起喝过乌龙茶",
+        ] {
+            assert!(plan.memory[0].contains(expected), "missing {expected}");
+        }
+        assert!(!plan.memory[0].contains("状态：current"));
+        check_budget(&plan);
+
+        // 来源不可确认：projection/selection_projection 均为 None，按来源无法确认未选入。
+        let mut unverified_source = transfer_source();
+        unverified_source.source.verified = false;
+        let unverified = three_hop_copy(&unverified_source, &roles);
+        assert!(!unverified.origin.original_source_verified);
+        assert!(!unverified.entry.source.verified);
+        assert!(unverified.projection(3).is_none());
+        assert!(unverified.selection_projection(3).is_none());
+        let plan = select(&chat, "", Some(&empty), &[unverified.projection(3)]).unwrap();
+        assert!(plan.memory.is_empty());
+        assert!(plan
+            .omitted
+            .contains(&(Omitted::Memory { count: 1 }, Reason::Unverified)));
+
+        // 已移除：旧 projection 为 None，selection_projection 保留 Removed 状态供 #32 记账；
+        // 回看只显示数量/原因，不发送占位元数据、旧正文或内部链标识。
+        let (removed, _) = memory_transfer::correct(
+            &three_hop_copy(&transfer_source(), &roles),
+            UserCorrectionAction::Remove,
+            None,
+            None,
+            T4,
+        )
+        .unwrap();
+        assert!(removed.projection(3).is_none());
+        let removed_projection = removed.selection_projection(3).unwrap();
+        assert_eq!(removed_projection.0.state, MemoryState::Removed);
+        let plan = select(&chat, "", Some(&empty), &[Some(removed_projection)]).unwrap();
+        assert!(plan.memory.is_empty());
+        assert!(plan
+            .omitted
+            .contains(&(Omitted::Memory { count: 1 }, Reason::Removed)));
+        assert!(!plan
+            .omitted
+            .iter()
+            .any(|(_, reason)| *reason == Reason::Unverified));
+        let references: Vec<_> = plan.references().collect();
+        assert!(references.is_empty());
+        let body = request_body(&plan);
+        for forbidden in [
+            "已移除",
+            "喜欢乌龙茶",
+            "你平时更喜欢喝乌龙茶",
+            "m_src",
+            "t_b",
+            "t_c",
+            "t_d",
+            "batch-ab",
+            "batch-bc",
+            "batch-cd",
+            "role_ref",
+            "batch_id",
+        ] {
+            assert!(!body.contains(forbidden), "removed leaked {forbidden}");
+        }
+
+        // 已纠正（Mistaken）：保留 Retracted 状态，旧正文不外发；未选入原因 Corrected。
+        let (retracted, _) = memory_transfer::correct(
+            &three_hop_copy(&transfer_source(), &roles),
+            UserCorrectionAction::Mistaken,
+            None,
+            None,
+            T4,
+        )
+        .unwrap();
+        assert!(retracted.projection(3).is_none());
+        assert_eq!(retracted.entry.state, MemoryState::Retracted);
+        assert!(retracted.entry.body.contains("你平时更喜欢喝乌龙茶"));
+        let retracted_projection = retracted.selection_projection(3).unwrap();
+        let plan = select(&chat, "", Some(&empty), &[Some(retracted_projection)]).unwrap();
+        assert!(plan.memory.is_empty());
+        assert!(plan
+            .omitted
+            .contains(&(Omitted::Memory { count: 1 }, Reason::Corrected)));
+        assert!(!plan
+            .omitted
+            .iter()
+            .any(|(_, reason)| *reason == Reason::Unverified));
+        let references: Vec<_> = plan.references().collect();
+        assert!(references.is_empty());
+        let body = request_body(&plan);
+        for forbidden in [
+            "喜欢乌龙茶",
+            "你平时更喜欢喝乌龙茶",
+            "m_src",
+            "t_b",
+            "t_c",
+            "t_d",
+            "batch-ab",
+            "batch-bc",
+            "batch-cd",
+            "role_ref",
+            "batch_id",
+        ] {
+            assert!(!body.contains(forbidden), "retracted leaked {forbidden}");
+        }
+    }
+
+    #[test]
+    fn three_hop_chain_text_counts_toward_budget_and_whole_item_is_omitted() {
+        let roles = [
+            TransferRole {
+                id: 0,
+                name: "小满".into(),
+            },
+            TransferRole {
+                id: 1,
+                name: "阿禾".into(),
+            },
+            TransferRole {
+                id: 2,
+                name: "阿星".into(),
+            },
+            TransferRole {
+                id: 3,
+                name: "阿远".repeat(2000),
+            },
+        ];
+        let source = transfer_source();
+        let copy = three_hop_copy(&source, &roles);
+        let projection = copy.projection(3).unwrap();
+        assert!(projection.2.chars().count() > 1500);
+        let empty = MemorySnapshot::empty();
+        let chat = begin_turn("乌龙茶");
+        let plan = select(&chat, "", Some(&empty), &[Some(projection)]).unwrap();
+        assert!(plan.memory.is_empty());
+        assert!(plan.over_budget());
+        assert!(plan
+            .omitted
+            .contains(&(Omitted::Memory { count: 1 }, Reason::Budget)));
+        assert!(!plan
+            .omitted
+            .iter()
+            .any(|(_, reason)| *reason == Reason::Unverified));
+        assert!(plan.references().next().is_none());
+        assert_eq!(plan.used, "乌龙茶".chars().count());
+        check_budget(&plan);
+    }
+
+    #[test]
+    fn three_hop_corrected_hop_is_rendered_in_selection() {
+        let roles = transfer_roles();
+        let source = transfer_source();
+        let b = Batch {
+            from: &roles[0],
+            to: &roles[1],
+            at: T1,
+            id: "batch-ab",
+        }
+        .preview(&[(TransferSource::Native(&source), "t_b".into())], &[])
+        .unwrap()
+        .remove(0)
+        .copy;
+        let (b_corrected, _) =
+            memory_transfer::correct(&b, UserCorrectionAction::Changed, None, Some("上周"), T2)
+                .unwrap();
+        let c = Batch {
+            from: &roles[1],
+            to: &roles[2],
+            at: T3,
+            id: "batch-bc",
+        }
+        .preview(
+            &[(TransferSource::Received(&b_corrected), "t_c".into())],
+            &[],
+        )
+        .unwrap()
+        .remove(0)
+        .copy;
+        let d = Batch {
+            from: &roles[2],
+            to: &roles[3],
+            at: T4,
+            id: "batch-cd",
+        }
+        .preview(&[(TransferSource::Received(&c), "t_d".into())], &[])
+        .unwrap()
+        .remove(0)
+        .copy;
+        let chat = begin_turn("乌龙茶");
+        let plan = select(
+            &chat,
+            "",
+            Some(&MemorySnapshot::empty()),
+            &[d.projection(3)],
+        )
+        .unwrap();
+        assert_eq!(plan.memory.len(), 1);
+        for expected in [
+            "状态：past（过去，已变化）",
+            "来源：来自角色『小满』的记忆（迁移；经角色『阿禾』更正并转交；经角色『阿星』转交）",
+            "小满 → 阿禾（2026-12-21T09:00:00Z，转交）",
+            "阿禾 → 阿星（2026-12-23T09:00:00Z，更正并转交）",
+            "阿星 → 阿远（2026-12-24T09:00:00Z，转交）",
+        ] {
+            assert!(plan.memory[0].contains(expected), "missing {expected}");
+        }
         check_budget(&plan);
     }
 

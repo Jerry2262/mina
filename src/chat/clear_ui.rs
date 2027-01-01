@@ -98,6 +98,49 @@ pub fn clear_success_text(scope: Option<&ClearScope>, role_name: Option<&str>) -
     }
 }
 
+/// 清除确认框的标题、正文段落与确认按钮文案；只含角色名和固定边界说明，不含聊天/记忆正文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearConfirmText {
+    pub title: String,
+    pub paragraphs: Vec<String>,
+    pub confirm_label: String,
+}
+
+/// 清除确认文案：仅当前角色说明收到的转交副本随角色清除、已发出的副本保留在目标角色；
+/// 全部角色说明所有角色及角色间转交副本一并清除。角色名缺失时回退为「当前角色」。
+pub fn clear_confirm_text(kind: ClearScopeKind, role_name: &str) -> ClearConfirmText {
+    let name = if role_name.trim().is_empty() {
+        "当前角色"
+    } else {
+        role_name
+    };
+    match kind {
+        ClearScopeKind::All => ClearConfirmText {
+            title: "清除全部角色的本机历史？".to_string(),
+            paragraphs: vec![
+                "将清除所有角色的聊天、草稿、失败和未完成轮次、最近请求、角色记忆，以及角色间转交的副本（包括全部已收到的副本）；无法恢复。".to_string(),
+                "保留角色、设定、个人档案、模型配置与密钥。".to_string(),
+                "已发送给外部服务的数据无法撤回。".to_string(),
+            ],
+            confirm_label: "清除全部角色的历史".to_string(),
+        },
+        ClearScopeKind::Current => ClearConfirmText {
+            title: format!("清除{name}的本机历史？"),
+            paragraphs: vec![
+                format!(
+                    "将清除{name}的聊天、草稿、失败和未完成轮次、最近请求、角色记忆，以及它从其他角色收到的转交副本；无法恢复。"
+                ),
+                format!(
+                    "其他角色已收到的、来自{name}的记忆副本不会随这次清除消失；需要时请到对应角色清除。"
+                ),
+                "保留角色、设定、个人档案、模型配置与密钥；其他角色的历史与记忆不变。".to_string(),
+                "已发送给外部服务的数据无法撤回。".to_string(),
+            ],
+            confirm_label: format!("清除{name}的历史"),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +677,102 @@ mod tests {
             Some(&scope),
             2
         ));
+    }
+
+    #[test]
+    fn confirm_text_current_scope_explains_received_and_retained_copies() {
+        let copy = clear_confirm_text(ClearScopeKind::Current, "小满");
+        assert_eq!(copy.title, "清除小满的本机历史？");
+        assert_eq!(copy.confirm_label, "清除小满的历史");
+        assert_eq!(copy.paragraphs.len(), 4);
+        assert!(
+            copy.paragraphs[0].contains("小满的聊天、草稿、失败和未完成轮次、最近请求、角色记忆")
+        );
+        assert!(copy.paragraphs[0].contains("它从其他角色收到的转交副本"));
+        assert!(copy.paragraphs[0].contains("无法恢复"));
+        assert_eq!(
+            copy.paragraphs[1],
+            "其他角色已收到的、来自小满的记忆副本不会随这次清除消失；需要时请到对应角色清除。"
+        );
+        assert!(copy.paragraphs[2].contains("保留角色、设定、个人档案、模型配置与密钥"));
+        assert!(copy.paragraphs[2].contains("其他角色的历史与记忆不变"));
+        assert_eq!(copy.paragraphs[3], "已发送给外部服务的数据无法撤回。");
+    }
+
+    #[test]
+    fn confirm_text_all_scope_clears_all_roles_and_copies() {
+        let copy = clear_confirm_text(ClearScopeKind::All, "小满");
+        assert_eq!(copy.title, "清除全部角色的本机历史？");
+        assert_eq!(copy.confirm_label, "清除全部角色的历史");
+        assert_eq!(copy.paragraphs.len(), 3);
+        assert!(copy.paragraphs[0]
+            .contains("所有角色的聊天、草稿、失败和未完成轮次、最近请求、角色记忆"));
+        assert!(copy.paragraphs[0].contains("角色间转交的副本"));
+        assert!(copy.paragraphs[0].contains("包括全部已收到的副本"));
+        assert!(copy.paragraphs[0].contains("无法恢复"));
+        assert!(copy.paragraphs[1].contains("保留角色、设定、个人档案、模型配置与密钥"));
+        assert_eq!(copy.paragraphs[2], "已发送给外部服务的数据无法撤回。");
+        assert!(!copy.title.contains("小满"));
+        assert!(copy
+            .paragraphs
+            .iter()
+            .all(|paragraph| !paragraph.contains("小满")));
+    }
+
+    #[test]
+    fn confirm_text_handles_english_and_missing_role_names() {
+        let english = clear_confirm_text(ClearScopeKind::Current, "Mina");
+        assert_eq!(english.title, "清除Mina的本机历史？");
+        assert_eq!(english.confirm_label, "清除Mina的历史");
+        assert!(english.paragraphs[0].contains("Mina"));
+        assert!(english.paragraphs[1].contains("来自Mina"));
+
+        for blank in ["", "   "] {
+            let fallback = clear_confirm_text(ClearScopeKind::Current, blank);
+            assert_eq!(fallback.title, "清除当前角色的本机历史？");
+            assert_eq!(fallback.confirm_label, "清除当前角色的历史");
+            assert!(fallback.paragraphs[0].contains("当前角色的聊天"));
+            assert!(fallback.paragraphs[1].contains("来自当前角色"));
+        }
+    }
+
+    #[test]
+    fn confirm_text_is_compact_and_never_includes_content_markers() {
+        for (kind, name) in [
+            (ClearScopeKind::Current, "小满"),
+            (ClearScopeKind::Current, "Mina"),
+            (ClearScopeKind::All, "小满"),
+        ] {
+            let copy = clear_confirm_text(kind, name);
+            assert!(copy
+                .paragraphs
+                .iter()
+                .all(|paragraph| paragraph.chars().count() <= 120));
+            assert!(
+                copy.paragraphs
+                    .iter()
+                    .map(|paragraph| paragraph.chars().count())
+                    .sum::<usize>()
+                    <= 300
+            );
+            assert!(copy.title.chars().count() <= 30);
+            assert!(copy.confirm_label.chars().count() <= 20);
+            let all_text = format!(
+                "{}{}{}",
+                copy.title,
+                copy.paragraphs.join(""),
+                copy.confirm_label
+            );
+            for forbidden in [
+                "role_ref",
+                "batch_id",
+                "source.refs",
+                "标题：",
+                "正文：",
+                "私密正文标记",
+            ] {
+                assert!(!all_text.contains(forbidden), "copy leaked {forbidden}");
+            }
+        }
     }
 }

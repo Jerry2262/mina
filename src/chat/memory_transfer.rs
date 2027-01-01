@@ -8,14 +8,14 @@ use super::memory::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Role {
     pub id: u64,
     pub name: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Attribution {
     Transfer,
@@ -23,7 +23,7 @@ pub enum Attribution {
 }
 
 impl Attribution {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Transfer => "转交",
             Self::CorrectedTransfer => "更正并转交",
@@ -31,7 +31,7 @@ impl Attribution {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hop {
     pub from: Role,
@@ -41,7 +41,7 @@ pub struct Hop {
     pub attribution: Attribution,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Origin {
     pub original_role: Role,
@@ -118,7 +118,7 @@ impl Origin {
         true
     }
 
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         let mut text = format!("来自角色『{}』的记忆（迁移", self.original_role.name);
         for hop in self.chain.iter().skip(1) {
             text.push_str(&format!(
@@ -131,7 +131,9 @@ impl Origin {
         text
     }
 
-    fn readable(&self, entry: &MemoryEntry) -> String {
+    /// 可读迁移归属与完整链（原角色、形成/转交时间、可确认性、每跳链与边界声明）；
+    /// 不含内部 refs、batch 或路径，供目标页与 #26 视图复用。
+    pub(crate) fn readable(&self, entry: &MemoryEntry) -> String {
         let mut text =
             format!(
             "原角色：{}；原形成时间：{}；原来源可确认：{}；直接来源：{}；转交时间：{}；转交链：",
@@ -167,7 +169,7 @@ impl Origin {
 }
 
 /// 独立副本。归属和资格由转交区持有，不将载荷送入原生快照或整理。
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransferCopy {
     pub entry: MemoryEntry,
@@ -200,13 +202,29 @@ impl TransferCopy {
     /// #32 仅取条目可读内容和这两个字符串；不序列化条目、关系或内部来源链。
     /// 已被取代的过去版本仍可按过去语境读取，与继续转交资格分开。
     pub fn projection(&self, holder: u64) -> Option<(&MemoryEntry, String, String)> {
-        (self.entry.is_fact() && self.entry.source.verified && self.valid(holder)).then(|| {
-            (
-                &self.entry,
-                self.origin.label(),
-                self.origin.readable(&self.entry),
-            )
-        })
+        (self.entry.is_fact() && self.entry.source.verified && self.valid(holder))
+            .then(|| self.projection_text())
+    }
+
+    /// #32 选取投影：非事实副本（retracted/removed）返回 Some，保留原 state 供 #32 记入
+    /// Removed/Corrected；事实但来源不可确认或链无效返回 None（来源无法确认）。
+    /// 事实路径直接复用 `projection`，不维护第二套事实/来源/链校验。
+    pub(super) fn selection_projection(
+        &self,
+        holder: u64,
+    ) -> Option<(&MemoryEntry, String, String)> {
+        if !self.entry.is_fact() {
+            return Some(self.projection_text());
+        }
+        self.projection(holder)
+    }
+
+    fn projection_text(&self) -> (&MemoryEntry, String, String) {
+        (
+            &self.entry,
+            self.origin.label(),
+            self.origin.readable(&self.entry),
+        )
     }
 
     pub fn markdown(&self, holder: u64) -> Option<String> {
@@ -231,7 +249,9 @@ impl TransferCopy {
 }
 
 fn structurally_safe(e: &MemoryEntry) -> bool {
-    [&e.title, &e.body].into_iter().chain(&e.tags).all(|text| {
+    // 结构校验只约束 title/tags；body 的内部 ID、路径、聚合等由 #31 transferable_content 负责，
+    // 不因普通 `/`、`_`、日期等正常正文被误挡。
+    std::iter::once(&e.title).chain(&e.tags).all(|text| {
         !text.contains(['[', ']', '<', '>', '/', '\\', '_'])
             && !text.to_ascii_lowercase().contains(".md")
             && !text.contains("索引")
@@ -265,16 +285,16 @@ impl<'a> Source<'a> {
         {
             return false;
         }
+        // 被更新版本取代或被更正的旧版本不进入候选；Native 与 Received 一致。
+        if e.links.superseded_by.is_some() || e.links.corrected_by.is_some() {
+            return false;
+        }
         match self {
             Self::Native(_) => {
                 e.scope != memory::MemoryScope::Transfer
                     && e.source.kind != memory::MemorySourceKind::Transfer
             }
-            Self::Received(copy) => {
-                copy.valid(holder)
-                    && e.links.superseded_by.is_none()
-                    && e.links.corrected_by.is_none()
-            }
+            Self::Received(copy) => copy.valid(holder),
         }
     }
 
@@ -511,13 +531,14 @@ pub fn correct(
         return Err(MemoryError::InvalidEntry);
     }
     memory::validate_user_correction(action, replacement.map(|(_, text)| text), end_time)?;
+    let has_replacement = replacement.is_some_and(|(_, text)| !text.trim().is_empty());
     let mut old = original.clone();
     let e = &mut old.entry;
     e.version = e.version.checked_add(1).ok_or(MemoryError::InvalidEntry)?;
-    e.recorded_at = now.into();
-    old.corrected_here = true;
     match action {
         UserCorrectionAction::Remove => {
+            e.recorded_at = now.into();
+            old.corrected_here = true;
             e.state = MemoryState::Removed;
             e.title.clear();
             e.body.clear();
@@ -528,12 +549,22 @@ pub fn correct(
             e.transferable = false;
             return Ok((old, None));
         }
-        UserCorrectionAction::Mistaken => e.state = MemoryState::Retracted,
+        UserCorrectionAction::Mistaken => {
+            e.state = MemoryState::Retracted;
+            // 无新版本时旧副本仍是该状态的唯一版本；保留其形成时间。
+            // 有 replacement 时旧版本只被标记更正/取代，形成时间不因被取代而改写。
+        }
         UserCorrectionAction::Changed => {
             e.state = MemoryState::Past;
             e.time = memory::past_time(&e.time, end_time);
             if e.time.chars().count() > memory::MAX_MEMORY_TIME_CHARS || e.time.contains("至今") {
                 return Err(MemoryError::EndTimeInvalid);
+            }
+            // 仅“现在变了”且未新建当前版本时，旧副本仍是当前有效 past 版本，形成时间更新为本次更正；
+            // 新建当前版本时旧 past 只是被取代的旧版本，保留其自身形成时间。
+            if !has_replacement {
+                e.recorded_at = now.into();
+                old.corrected_here = true;
             }
         }
     }
@@ -734,6 +765,155 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn native_candidates_reject_superseded_or_corrected_old_versions() {
+        let mut old_past = native();
+        old_past.state = MemoryState::Past;
+        old_past.time = "2026-12-30（至 2026-12-31 已结束）".into();
+        old_past.links.superseded_by = Some("m_new".into());
+        assert!(!Source::Native(&old_past).candidate(0));
+        let roles = [role(0), role(1), role(2)];
+        assert!(targets(1, &[Source::Native(&old_past)], &roles).is_empty());
+        let batch = Batch {
+            from: &role(1),
+            to: &role(2),
+            at: SENT,
+            id: "native-old",
+        };
+        assert!(batch
+            .preview(&[(Source::Native(&old_past), "t_old".into())], &[])
+            .is_none());
+
+        let mut no_replacement = old_past.clone();
+        no_replacement.links = MemoryLinks::default();
+        assert!(Source::Native(&no_replacement).candidate(0));
+        let mut current = native();
+        current.id = "m_new".into();
+        current.links = MemoryLinks {
+            supersedes: Some("m_abc".into()),
+            ..Default::default()
+        };
+        assert!(Source::Native(&current).candidate(0));
+        let mut corrected_old = old_past;
+        corrected_old.links = MemoryLinks {
+            corrected_by: Some("m_fix".into()),
+            ..Default::default()
+        };
+        assert!(!Source::Native(&corrected_old).candidate(0));
+    }
+
+    #[test]
+    fn correction_with_replacement_preserves_old_version_time_and_only_new_current_is_formed() {
+        let b = send(Source::Native(&native()), 0, 1, SENT);
+        assert_eq!(b.entry.recorded_at, CREATED);
+        assert!(!b.corrected_here);
+
+        let (old, changed_new) = correct(
+            &b,
+            UserCorrectionAction::Changed,
+            Some(("t_changed", "你喜欢喝绿茶")),
+            None,
+            FIXED,
+        )
+        .unwrap();
+        assert_eq!(old.entry.recorded_at, CREATED);
+        assert!(!old.corrected_here);
+        assert_eq!(old.entry.state, MemoryState::Past);
+        assert_eq!(old.entry.links.superseded_by.as_deref(), Some("t_changed"));
+        assert!(old.projection(1).is_some());
+        assert!(!Source::Received(&old).candidate(1));
+        let changed_new = changed_new.unwrap();
+        assert_eq!(changed_new.entry.recorded_at, FIXED);
+        assert!(changed_new.corrected_here);
+        assert_eq!(changed_new.entry.state, MemoryState::Current);
+        assert_eq!(
+            changed_new.entry.links.supersedes.as_deref(),
+            Some(b.entry.id.as_str())
+        );
+        assert!(Source::Received(&changed_new).candidate(1));
+
+        let (old, mistaken_new) = correct(
+            &b,
+            UserCorrectionAction::Mistaken,
+            Some(("t_mistaken", "你喜欢喝白茶")),
+            None,
+            FIXED,
+        )
+        .unwrap();
+        assert_eq!(old.entry.recorded_at, CREATED);
+        assert!(!old.corrected_here);
+        assert_eq!(old.entry.state, MemoryState::Retracted);
+        assert_eq!(old.entry.links.corrected_by.as_deref(), Some("t_mistaken"));
+        assert!(!Source::Received(&old).candidate(1));
+        let mistaken_new = mistaken_new.unwrap();
+        assert_eq!(mistaken_new.entry.recorded_at, FIXED);
+        assert!(mistaken_new.corrected_here);
+        assert!(Source::Received(&mistaken_new).candidate(1));
+
+        let (old, no_new) =
+            correct(&b, UserCorrectionAction::Changed, None, Some("上周"), FIXED).unwrap();
+        assert!(no_new.is_none());
+        assert_eq!(old.entry.recorded_at, FIXED);
+        assert!(old.corrected_here);
+        assert_eq!(old.entry.state, MemoryState::Past);
+        assert!(Source::Received(&old).candidate(1));
+
+        let (old, no_new) = correct(&b, UserCorrectionAction::Remove, None, None, FIXED).unwrap();
+        assert!(no_new.is_none());
+        assert_eq!(old.entry.recorded_at, FIXED);
+        assert!(old.corrected_here);
+        assert_eq!(old.entry.state, MemoryState::Removed);
+        assert!(!Source::Received(&old).candidate(1));
+
+        let (old, no_new) = correct(&b, UserCorrectionAction::Mistaken, None, None, FIXED).unwrap();
+        assert!(no_new.is_none());
+        assert_eq!(old.entry.recorded_at, CREATED);
+        assert!(!old.corrected_here);
+        assert_eq!(old.entry.state, MemoryState::Retracted);
+
+        // 多跳：B 更正并转交后，C 再更正时旧版本保留 FIXED，新版本为 LATER，原始形成时间不变。
+        let c = send(Source::Received(&changed_new), 1, 2, LATER);
+        assert_eq!(c.entry.recorded_at, FIXED);
+        assert_eq!(c.origin.original_recorded_at, CREATED);
+        let (old, new) = correct(
+            &c,
+            UserCorrectionAction::Changed,
+            Some(("t_c", "你喜欢喝红茶")),
+            None,
+            LATER,
+        )
+        .unwrap();
+        assert_eq!(old.entry.recorded_at, FIXED);
+        assert_eq!(old.origin.original_recorded_at, CREATED);
+        assert_eq!(old.entry.state, MemoryState::Past);
+        assert_eq!(new.unwrap().entry.recorded_at, LATER);
+    }
+
+    #[test]
+    fn structural_checks_only_guard_title_and_tags_while_body_allows_slashes_and_dates() {
+        let mut e = native();
+        e.title = "去公园".into();
+        e.body = "2026/12/20 去河边/公园".into();
+        e.tags = vec!["河边".into()];
+        assert!(structurally_safe(&e));
+        assert!(Source::Native(&e).candidate(0));
+
+        // 下划线仍由 #31 transferable_content 拦截（不是结构校验职责）。
+        let mut with_underscore = e.clone();
+        with_underscore.body = "2026/12/20 去河边/公园、user_name".into();
+        assert!(structurally_safe(&with_underscore));
+        assert!(!Source::Native(&with_underscore).candidate(0));
+
+        for text in ["/", "_"] {
+            let mut bad = e.clone();
+            bad.tags = vec![text.into()];
+            assert!(!structurally_safe(&bad));
+            bad.tags = vec!["河边".into()];
+            bad.title = text.into();
+            assert!(!structurally_safe(&bad));
+        }
+    }
+
+    #[test]
     fn mixed_selection_excludes_union_of_role_ids_including_renamed_sources() {
         let s = native();
         let a = send(Source::Native(&s), 0, 2, SENT);
@@ -760,6 +940,23 @@ pub(super) mod tests {
                 &[]
             )
             .is_none());
+    }
+
+    #[test]
+    fn three_hop_chain_excludes_every_role_on_chain_even_after_rename() {
+        let b = send(Source::Native(&native()), 0, 1, SENT);
+        let c = send(Source::Received(&b), 1, 2, SENT);
+        let d = send(Source::Received(&c), 2, 3, LATER);
+        let target = Role {
+            id: 4,
+            name: "阿明".into(),
+        };
+        let mut roles = vec![role(0), role(1), role(2), role(3), target];
+        for role in &mut roles {
+            role.name = format!("改名{}", role.id);
+        }
+        assert!(targets(3, &[Source::Received(&d)], &roles[..4]).is_empty());
+        assert_eq!(targets(3, &[Source::Received(&d)], &roles), [&roles[4]]);
     }
 
     #[test]
@@ -887,6 +1084,29 @@ pub(super) mod tests {
         assert!(batch.preview(&invalid, &existing).is_none());
         invalid[1].1 = "t_a-b".into();
         assert!(batch.preview(&invalid, &existing).is_none());
+    }
+
+    #[test]
+    fn duplicate_batch_id_and_all_duplicate_confirm_are_rejected() {
+        let source = native();
+        let existing = [send(Source::Native(&source), 0, 1, SENT)];
+        let selected = [(Source::Native(&source), "t_new".into())];
+        let same_batch = Batch {
+            from: &role(0),
+            to: &role(1),
+            at: FIXED,
+            id: "private-batch-1",
+        };
+        assert!(same_batch.preview(&selected, &existing).is_none());
+        let fresh = Batch {
+            from: &role(0),
+            to: &role(1),
+            at: FIXED,
+            id: "fresh",
+        };
+        let preview = fresh.preview(&selected, &existing).unwrap();
+        assert!(preview[0].duplicate.is_some());
+        assert!(fresh.confirm(&preview, &selected, &existing).is_none());
     }
 
     #[test]

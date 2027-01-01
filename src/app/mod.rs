@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use dioxus::prelude::*;
 
 use crate::chat::clear_ui::{
-    clear_notices_on_send_start, clear_success_text, reset_targets_for_outcome,
+    clear_confirm_text, clear_notices_on_send_start, clear_success_text, reset_targets_for_outcome,
 };
 use crate::chat::{
     request_clear, request_recheck_clear, request_recheck_roles, request_retry_clear,
@@ -708,16 +708,7 @@ fn ClearFlowDialog(
     let continue_disabled = selected_blocked;
 
     let is_all = selected_kind == ClearScopeKind::All;
-    let confirm_title = if is_all {
-        "清除全部角色的本机历史？".to_string()
-    } else {
-        format!("清除{current_name}的本机历史？")
-    };
-    let confirm_label = if is_all {
-        "清除全部角色的历史".to_string()
-    } else {
-        format!("清除{current_name}的历史")
-    };
+    let confirm_copy = clear_confirm_text(selected_kind, &current_name);
     let selected_reason = if is_all {
         all_reason.clone()
     } else {
@@ -803,16 +794,10 @@ fn ClearFlowDialog(
     };
 
     let confirm_step = rsx! {
-        h2 { id: "clear-flow-title", class: "clear-dialog-title", "{confirm_title}" }
+        h2 { id: "clear-flow-title", class: "clear-dialog-title", "{confirm_copy.title}" }
         div { id: "clear-flow-desc", class: "clear-dialog-body",
-            if is_all {
-                p { "将删除所有角色的聊天、草稿、失败和未完成轮次、最近请求及全部历史衍生数据，无法恢复。" }
-                p { "保留角色、设定、个人档案、模型配置与密钥。" }
-                p { "已发送给外部服务的数据无法撤回。" }
-            } else {
-                p { "将删除{current_name}的聊天、草稿、失败和未完成轮次、最近请求及相关副本，无法恢复。" }
-                p { "保留角色、设定、个人档案、模型配置与密钥。其他角色的历史不变。" }
-                p { "已发送给外部服务的数据无法撤回。" }
+            for line in confirm_copy.paragraphs.iter() {
+                p { "{line}" }
             }
             if !selected_reason.is_empty() {
                 div { class: "clear-scope-reason", role: "alert", "{selected_reason}" }
@@ -861,7 +846,7 @@ fn ClearFlowDialog(
                         confirm.call(selected_kind);
                     }
                 },
-                "{confirm_label}"
+                "{confirm_copy.confirm_label}"
             }
         }
     };

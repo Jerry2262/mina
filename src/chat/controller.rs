@@ -11,8 +11,8 @@ use super::clear::{
 use super::context_selection::{self, TransferProjection};
 use super::conversation::{self, Conversation, ErrorCode, InputError, Message, Turn, TurnState};
 use super::memory::{
-    self, MemoryEntryView, MemoryKind, MemoryProposalDraft, MemorySnapshot, MemoryTopicView,
-    SourceRef, UserCorrectionAction,
+    self, MemoryEntryView, MemoryKind, MemoryProposalDraft, MemorySnapshot, MemoryState,
+    MemoryTopicView, SourceRef, UserCorrectionAction,
 };
 use super::memory_extract::{
     MemoryExtractionDetailView, MemoryExtractionListView, MemoryExtractionLog,
@@ -22,9 +22,11 @@ use super::memory_organize::{self, OrganizeComposition, OrganizeTurn};
 use super::memory_store::{
     MemoryClearOutcome, MemoryCommit, MemoryLoad, MemoryStore, MemoryUnavailableReason,
 };
+use super::memory_transfer::{self, Batch, Role as TransferRole, Source as TransferSource};
 use super::protocol::{
-    self, ProfileError, ProfileRead, RequestConfig, RoleSaveDraft, SaveProfileError,
-    SaveSettingsError, SettingsState, SettingsSummary, StreamAccumulator, TransportTerminal,
+    self, Avatar, ProfileError, ProfileRead, RequestConfig, RoleSaveDraft, RoleSummary,
+    SaveProfileError, SaveSettingsError, SettingsState, SettingsSummary, StreamAccumulator,
+    TransportTerminal,
 };
 use super::requests::{
     AttemptSequence, RequestContent, RequestId, RequestList, RequestLog, RequestParams,
@@ -34,6 +36,7 @@ use super::store::{
     ClearFilesOutcome, ClearMarkerState, LoadOutcome, MarkerRemovalOutcome, MarkerWriteOutcome,
     Store, UnavailableReason,
 };
+use super::transfer_store::{self, TransferSnapshot, TransferStore};
 use super::{RequestDetailView, RequestListView};
 
 /// 设置读取/保存/选中/重查网关。实现方负责把 JNI 失败映射为固定状态/错误。
@@ -409,6 +412,7 @@ pub struct MemoryScopeToken {
     pub timeline_generation: u64,
     pub clear_generation: u64,
     pub memory_revision: u64,
+    pub native_revision: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,6 +455,219 @@ pub struct MemoryView {
     pub organize_failure: Option<MemoryOrganizeFailure>,
     pub no_proposals_notice: bool,
     pub organizing: bool,
+    pub transfer_groups: Vec<TransferGroupView>,
+    pub transfer_corrected: Vec<TransferCopyView>,
+    pub pending_transfers_out: Vec<TransferPendingView>,
+    pub pending_transfer_in: Option<TransferPendingView>,
+    pub transferable_count: usize,
+    pub transfer_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferHopView {
+    pub from_role_name: String,
+    pub to_role_name: String,
+    pub transferred_at: String,
+    pub attribution: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferOriginView {
+    pub label: String,
+    pub readable: String,
+    pub original_role_name: String,
+    pub original_source_verified: bool,
+    pub original_recorded_at: String,
+    pub transferred_from_name: String,
+    pub transferred_at: String,
+    pub chain: Vec<TransferHopView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferCopyView {
+    pub entry: MemoryEntryView,
+    pub origin: TransferOriginView,
+    /// copy.valid(holder)：链/归属一致性；false 时 UI 标来源无法确认，可本地更正/移除。
+    pub origin_valid: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferGroupView {
+    /// 内部组标识（末跳 batch_id）；仅分组/UI key，不外显/不进正文/不进日志。
+    pub key: String,
+    pub label: String,
+    pub copies: Vec<TransferCopyView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferPendingView {
+    pub source_role_id: u64,
+    pub source_role_name: String,
+    pub target_role_id: u64,
+    pub target_role_name: String,
+    pub count: usize,
+    pub is_correction: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferCandidateView {
+    pub entry: MemoryEntryView,
+    pub origin: Option<TransferOriginView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferCandidatesOutcome {
+    Candidates {
+        token: MemoryScopeToken,
+        memory_revision: u64,
+        native_revision: u64,
+        candidates: Vec<TransferCandidateView>,
+    },
+    Stale,
+    ClearInProgress,
+    Busy,
+    Unavailable,
+    Unverified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferTargetView {
+    pub role_id: u64,
+    pub name: String,
+    pub avatar: Avatar,
+    pub service_category: Option<ServiceCategory>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferTargetsOutcome {
+    Targets {
+        token: MemoryScopeToken,
+        targets: Vec<TransferTargetView>,
+    },
+    Stale,
+    ClearInProgress,
+    Busy,
+    Unavailable,
+    Unverified,
+    InvalidSelection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferDuplicateView {
+    pub different_route: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferPreviewItemView {
+    pub source_title: String,
+    pub markdown: String,
+    pub source_verified: bool,
+    pub duplicate: Option<TransferDuplicateView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferPreview {
+    pub preview_id: u64,
+    pub token: MemoryScopeToken,
+    pub source_role_id: u64,
+    pub source_role_name: String,
+    pub target_role_id: u64,
+    pub target_role_name: String,
+    pub target_avatar: Avatar,
+    pub target_service: Option<ServiceCategory>,
+    pub transferred_at: String,
+    pub items: Vec<TransferPreviewItemView>,
+    pub new_count: usize,
+    pub duplicate_count: usize,
+    pub all_duplicates: bool,
+    pub any_unverified: bool,
+    pub any_different_route: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferPreviewRejection {
+    InvalidSelection,
+    TargetInvalid,
+    Storage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferPreviewOutcome {
+    Preview(TransferPreview),
+    Rejected(TransferPreviewRejection),
+    Stale,
+    ClearInProgress,
+    Busy,
+    Unavailable,
+    Unverified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferDiscardOutcome {
+    Discarded,
+    Nothing,
+    Stale,
+    Busy,
+    ClearInProgress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferConfirmRejection {
+    Stale,
+    ClearInProgress,
+    Busy,
+    Unavailable,
+    Unverified,
+    NotPreviewed,
+    SourceChanged,
+    TargetChanged,
+    TargetLocked,
+    DuplicatesChanged,
+    NothingToTransfer,
+    InvalidSelection,
+    Storage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferConfirmOutcome {
+    Committed {
+        target_role_id: u64,
+        target_role_name: String,
+        count: usize,
+    },
+    PendingVerification {
+        target_role_id: u64,
+        target_role_name: String,
+        count: usize,
+    },
+    NotSaved {
+        target_role_id: u64,
+        target_role_name: String,
+    },
+    Rejected(TransferConfirmRejection),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferRecheckOutcome {
+    Saved {
+        target_role_id: u64,
+        target_role_name: String,
+        count: usize,
+    },
+    NotSaved {
+        target_role_id: u64,
+        target_role_name: String,
+        /// 仅当源未清除/未失效、对应 append 预览缓存仍保留且可重新确认时为 true。
+        retryable: bool,
+    },
+    StillPending {
+        target_role_id: u64,
+        target_role_name: String,
+    },
+    Stale,
+    ClearInProgress,
+    Busy,
+    NothingPending,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,6 +726,7 @@ pub enum MemoryRecheckOutcome {
         memory_revision: u64,
         native_revision: u64,
         resolution: Option<MemoryResolution>,
+        transfer_resolution: Option<MemoryResolution>,
     },
     Stale,
     ClearInProgress,
@@ -659,7 +877,7 @@ pub enum MemoryProposalDiscardOutcome {
     None,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct RoleState {
     loaded: bool,
     conversation: Option<Conversation>,
@@ -669,43 +887,53 @@ struct RoleState {
     memory: MemoryRoleState,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct MemoryRoleState {
     availability: MemoryAvailability,
     snapshot: Option<MemorySnapshot>,
+    transfer: Option<TransferSnapshot>,
     reason: Option<MemoryUnavailableReason>,
     memory_revision: u64,
     native_revision: u64,
+    transfer_revision: u64,
 }
 
 impl MemoryRoleState {
-    fn ready(snapshot: MemorySnapshot) -> Self {
-        Self {
+    fn ready(snapshot: MemorySnapshot, transfer: TransferSnapshot) -> Option<Self> {
+        let memory_revision =
+            memory::combined_memory_revision(snapshot.memory_revision, transfer.revision)?;
+        Some(Self {
             availability: MemoryAvailability::Ready,
-            memory_revision: snapshot.memory_revision,
+            memory_revision,
             native_revision: snapshot.native_revision,
+            transfer_revision: transfer.revision,
             snapshot: Some(snapshot),
+            transfer: Some(transfer),
             reason: None,
-        }
+        })
     }
 
     fn unavailable(reason: MemoryUnavailableReason) -> Self {
         Self {
             availability: MemoryAvailability::Unavailable,
             snapshot: None,
+            transfer: None,
             reason: Some(reason),
             memory_revision: 0,
             native_revision: 0,
+            transfer_revision: 0,
         }
     }
 
-    fn unverified(memory_revision: u64, native_revision: u64) -> Self {
+    fn unverified(memory_revision: u64, native_revision: u64, transfer_revision: u64) -> Self {
         Self {
             availability: MemoryAvailability::Unverified,
             snapshot: None,
+            transfer: None,
             reason: None,
             memory_revision,
             native_revision,
+            transfer_revision,
         }
     }
 }
@@ -718,7 +946,7 @@ impl RoleState {
             unavailable: None,
             corrupted: false,
             stream: None,
-            memory: MemoryRoleState::ready(MemorySnapshot::empty()),
+            memory: MemoryRoleState::unavailable(MemoryUnavailableReason::Storage),
         }
     }
 }
@@ -793,6 +1021,46 @@ struct PendingMemoryResolution {
     base_revision: u64,
     expected_revision: u64,
     operation: MemoryResolutionOperation,
+    base_combined_revision: u64,
+    base_native_revision: u64,
+    base_transfer_revision: u64,
+}
+
+#[derive(Debug, Clone)]
+struct TransferPending {
+    source_role_id: u64,
+    source_role_name: String,
+    target_role_id: u64,
+    target_role_name: String,
+    batch_id: Option<String>,
+    preview_id: Option<u64>,
+    count: usize,
+    is_correction: bool,
+    base_combined_revision: u64,
+    base_native_revision: u64,
+    base_transfer_revision: u64,
+}
+
+impl TransferPending {
+    fn view(&self) -> TransferPendingView {
+        TransferPendingView {
+            source_role_id: self.source_role_id,
+            source_role_name: self.source_role_name.clone(),
+            target_role_id: self.target_role_id,
+            target_role_name: self.target_role_name.clone(),
+            count: self.count,
+            is_correction: self.is_correction,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TransferPreviewCache {
+    preview: TransferPreview,
+    batch_id: String,
+    items: Vec<memory_transfer::PreviewItem>,
+    entry_ids: Vec<String>,
+    new_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -800,6 +1068,14 @@ enum MemoryAccessError {
     Stale,
     ClearInProgress,
     Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetMemoryStatus {
+    Ready,
+    Locked,
+    Changed,
+    Storage,
 }
 
 #[derive(Debug, Clone)]
@@ -830,6 +1106,7 @@ enum MemoryCommitOutcome {
 pub struct ChatController {
     store: Store,
     memory_store: MemoryStore,
+    transfer_store: TransferStore,
     settings: Box<dyn SettingsGateway>,
     transport: Box<dyn TransportGateway>,
     settings_state: SettingsState,
@@ -859,6 +1136,11 @@ pub struct ChatController {
     organize_failure: HashMap<u64, MemoryOrganizeFailure>,
     organize_no_proposals: HashSet<u64>,
     pending_memory_resolution: Option<PendingMemoryResolution>,
+    transfer_pending: BTreeMap<u64, TransferPending>,
+    transfer_previews: HashMap<(u64, u64), TransferPreviewCache>,
+    next_transfer_preview_id: u64,
+    next_transfer_copy_seq: u64,
+    next_transfer_batch_seq: u64,
     next_preview_id: u64,
 }
 
@@ -866,12 +1148,14 @@ impl ChatController {
     pub fn new(
         store: Store,
         memory_store: MemoryStore,
+        transfer_store: TransferStore,
         settings: Box<dyn SettingsGateway>,
         transport: Box<dyn TransportGateway>,
     ) -> Self {
         Self {
             store,
             memory_store,
+            transfer_store,
             settings,
             transport,
             settings_state: SettingsState::Missing(SettingsSummary::missing_default()),
@@ -901,6 +1185,11 @@ impl ChatController {
             organize_failure: HashMap::new(),
             organize_no_proposals: HashSet::new(),
             pending_memory_resolution: None,
+            transfer_pending: BTreeMap::new(),
+            transfer_previews: HashMap::new(),
+            next_transfer_preview_id: 0,
+            next_transfer_copy_seq: 0,
+            next_transfer_batch_seq: 0,
             next_preview_id: 0,
         }
     }
@@ -1160,6 +1449,7 @@ impl ChatController {
 
     fn set_settings_anomaly(&mut self, state: SettingsState) {
         self.pending_organize_preview.clear();
+        self.transfer_previews.clear();
         self.settings_state = state;
         self.role_clear_blocks.clear();
         self.role_loading = false;
@@ -1176,21 +1466,62 @@ impl ChatController {
             let chat_block = self.store.role_clear_block(id);
             let mut memory_block = self.memory_store.role_clear_block(id);
             if self
-                .roles
-                .get(&id)
-                .is_some_and(|state| state.memory.availability == MemoryAvailability::Unverified)
+                .pending_memory_resolution
+                .is_some_and(|pending| pending.role_id == id)
             {
                 memory_block = Some(ClearBlockReason::Storage);
             }
-            blocks.insert(id, merge_clear_blocks(chat_block, memory_block));
+            let transfer_block = self.transfer_store.role_clear_block(id);
+            blocks.insert(
+                id,
+                merge_clear_blocks(chat_block, memory_block, transfer_block),
+            );
         }
         self.role_clear_blocks = blocks;
     }
 
     fn load_memory_state(&self, role_id: u64) -> MemoryRoleState {
-        match self.memory_store.load(role_id) {
-            MemoryLoad::Ready(snapshot) => MemoryRoleState::ready(snapshot),
-            MemoryLoad::Unavailable(reason) => MemoryRoleState::unavailable(reason),
+        if let Some(pending) = self
+            .pending_memory_resolution
+            .filter(|pending| pending.role_id == role_id)
+        {
+            return MemoryRoleState::unverified(
+                pending.base_combined_revision,
+                pending.base_native_revision,
+                pending.base_transfer_revision,
+            );
+        }
+        if let Some(pending) = self.transfer_pending.get(&role_id) {
+            return MemoryRoleState::unverified(
+                pending.base_combined_revision,
+                pending.base_native_revision,
+                pending.base_transfer_revision,
+            );
+        }
+        let native = match self.memory_store.load(role_id) {
+            MemoryLoad::Ready(snapshot) => snapshot,
+            MemoryLoad::Unavailable(reason) => return MemoryRoleState::unavailable(reason),
+        };
+        let transfer = match self.transfer_store.load(role_id) {
+            Ok(snapshot) => snapshot,
+            Err(reason) => {
+                if self.transfer_store.locked(role_id) {
+                    let base = self.roles.get(&role_id).map(|state| state.memory.clone());
+                    return match base {
+                        Some(memory) => MemoryRoleState::unverified(
+                            memory.memory_revision,
+                            memory.native_revision,
+                            memory.transfer_revision,
+                        ),
+                        None => MemoryRoleState::unavailable(reason),
+                    };
+                }
+                return MemoryRoleState::unavailable(reason);
+            }
+        };
+        match MemoryRoleState::ready(native, transfer) {
+            Some(state) => state,
+            None => MemoryRoleState::unavailable(MemoryUnavailableReason::Storage),
         }
     }
 
@@ -1292,6 +1623,7 @@ impl ChatController {
             self.load_role_state(selected);
         }
         self.pending_organize_preview.clear();
+        self.transfer_previews.clear();
         if bump_timeline {
             self.timeline_generation += 1;
         }
@@ -1311,6 +1643,7 @@ impl ChatController {
                 self.reload_memory_state(selected);
             }
             self.pending_organize_preview.clear();
+            self.transfer_previews.clear();
         }
     }
 
@@ -1425,6 +1758,7 @@ impl ChatController {
             let selected = self.settings_state.selected_role_id();
             self.selected_role_id = selected;
             self.timeline_generation += 1;
+            self.transfer_previews.clear();
             self.roles.insert(selected, RoleState::empty());
             self.reload_memory_state(selected);
             self.requests.invalidate_timeline(TimelineId::new(selected));
@@ -1574,6 +1908,7 @@ impl ChatController {
         self.timeline_generation += 1;
         self.role_loading = false;
         self.pending_organize_preview.clear();
+        self.transfer_previews.clear();
         self.refresh_clear_blocks();
         SwitchOutcome::Switched { role_id: target }
     }
@@ -1684,6 +2019,7 @@ impl ChatController {
                 }
                 self.timeline_generation += 1;
                 self.pending_organize_preview.clear();
+                self.transfer_previews.clear();
                 self.refresh_clear_blocks();
                 RecheckRolesOutcome::Reloaded
             }
@@ -1852,33 +2188,57 @@ impl ChatController {
     }
 
     pub fn memory_scope_token(&self) -> MemoryScopeToken {
+        self.memory_scope_token_for(self.selected_role_id)
+    }
+
+    fn memory_scope_token_for(&self, role_id: u64) -> MemoryScopeToken {
+        let memory = self.roles.get(&role_id).map(|state| &state.memory);
         MemoryScopeToken {
-            role_id: self.selected_role_id,
+            role_id,
             timeline_generation: self.timeline_generation,
             clear_generation: self.clear_generation,
-            memory_revision: self
-                .roles
-                .get(&self.selected_role_id)
-                .map_or(0, |state| state.memory.memory_revision),
+            memory_revision: memory.map_or(0, |memory| memory.memory_revision),
+            native_revision: memory.map_or(0, |memory| memory.native_revision),
         }
     }
 
-    /// #33 接入 seam：只有 Ready 才提供原生快照；Unavailable/Unverified 传 None。
-    /// 当前没有转交区存储，transfers 恒为空；#33 扩展时须逐条保留 Option
-    /// （`copies.iter().map(|c| c.projection(role_id)).collect::<Vec<_>>()`），
-    /// 不得 filter_map：None 表示该条来源无法确认，由 context_selection 记入
-    /// `Omitted::Memory { count } / Reason::Unverified`，供 #26 显示来源无法确认。
-    /// memory 整体不可用（native=None）时 #32 不读转交区、不选相关历史、
-    /// 不记 Memory 未选入；#33 接入必须保持该行为与 select/protocol/RequestContent 语义不变。
+    #[cfg(test)]
+    pub(crate) fn transfer_preview_cache_count(&self) -> usize {
+        self.transfer_previews.len()
+    }
+
+    /// #33 seam：只有有效记忆 Ready 时才提供原生快照与转交投影；Unavailable/Unverified
+    /// 时 native=None、transfers 为空（不读转交区、不选相关历史、不记 Memory 未选入）。
+    /// 使用 `effective_memory`/`selection_projections`：转交投影逐条保留 None，不得
+    /// filter_map；None 只代表来源无法确认，由 #32 记入 `Omitted::Memory / Unverified`；
+    /// removed/retracted 副本保留可读状态，由 #32 按原因记录。语义保持不变。
     fn selection_memory(&self, role_id: u64) -> SelectionMemory<'_> {
-        let native = self.roles.get(&role_id).and_then(|state| {
-            (state.memory.availability == MemoryAvailability::Ready)
-                .then(|| state.memory.snapshot.as_ref())
-                .flatten()
-        });
-        SelectionMemory {
-            native,
-            transfers: Vec::new(),
+        let Some(state) = self.roles.get(&role_id) else {
+            return SelectionMemory {
+                native: None,
+                transfers: Vec::new(),
+            };
+        };
+        if state.memory.availability != MemoryAvailability::Ready {
+            return SelectionMemory {
+                native: None,
+                transfers: Vec::new(),
+            };
+        }
+        if let Some(effective) = transfer_store::effective_memory(
+            state.memory.snapshot.as_ref(),
+            state.memory.transfer.as_ref(),
+            role_id,
+        ) {
+            SelectionMemory {
+                native: Some(effective.native),
+                transfers: effective.transfers,
+            }
+        } else {
+            SelectionMemory {
+                native: None,
+                transfers: Vec::new(),
+            }
         }
     }
 
@@ -1902,6 +2262,199 @@ impl ChatController {
             return Err(MemoryAccessError::Stale);
         }
         Ok(())
+    }
+
+    fn check_memory_access_native(
+        &self,
+        token: &MemoryScopeToken,
+    ) -> Result<(), MemoryAccessError> {
+        if !self.loaded || self.role_loading {
+            return Err(MemoryAccessError::Busy);
+        }
+        if self.clear_state.locks_chat() {
+            return Err(MemoryAccessError::ClearInProgress);
+        }
+        let current = self.memory_scope_token();
+        if token.role_id != current.role_id
+            || token.timeline_generation != current.timeline_generation
+            || token.clear_generation != current.clear_generation
+            || token.native_revision != current.native_revision
+        {
+            return Err(MemoryAccessError::Stale);
+        }
+        Ok(())
+    }
+
+    /// 转交流程共同前置：加载/角色切换、清除锁、在途请求/整理、完整令牌。
+    fn check_transfer_access(&self, token: &MemoryScopeToken) -> Result<(), MemoryAccessError> {
+        if !self.loaded || self.role_loading {
+            return Err(MemoryAccessError::Busy);
+        }
+        if self.clear_state.locks_chat() {
+            return Err(MemoryAccessError::ClearInProgress);
+        }
+        if self.active_request.is_some() || self.active_organize.is_some() {
+            return Err(MemoryAccessError::Busy);
+        }
+        if *token != self.memory_scope_token() {
+            return Err(MemoryAccessError::Stale);
+        }
+        Ok(())
+    }
+
+    /// 目标转交区锁定：本进程有待核实批次，或存储仍有未解除的锁定/清除中。
+    fn target_locked(&self, target_role_id: u64) -> bool {
+        self.transfer_pending.contains_key(&target_role_id)
+            || self.transfer_store.locked(target_role_id)
+    }
+
+    /// 目标角色有效记忆状态：原生/转交任一不可用、待核实、锁定或组合溢出都不可作为接收方。
+    fn target_memory_status(&self, role_id: u64) -> TargetMemoryStatus {
+        if self.target_locked(role_id) {
+            return TargetMemoryStatus::Locked;
+        }
+        if self
+            .pending_memory_resolution
+            .is_some_and(|pending| pending.role_id == role_id)
+        {
+            return TargetMemoryStatus::Changed;
+        }
+        if let Some(state) = self.roles.get(&role_id) {
+            return if state.memory.availability == MemoryAvailability::Ready {
+                TargetMemoryStatus::Ready
+            } else {
+                TargetMemoryStatus::Changed
+            };
+        }
+        let native = match self.memory_store.load(role_id) {
+            MemoryLoad::Ready(snapshot) => snapshot,
+            MemoryLoad::Unavailable(_) => return TargetMemoryStatus::Changed,
+        };
+        let transfer = match self.transfer_store.load(role_id) {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                return if self.transfer_store.locked(role_id) {
+                    TargetMemoryStatus::Locked
+                } else {
+                    TargetMemoryStatus::Storage
+                }
+            }
+        };
+        if memory::combined_memory_revision(native.memory_revision, transfer.revision).is_none() {
+            return TargetMemoryStatus::Storage;
+        }
+        TargetMemoryStatus::Ready
+    }
+
+    /// append 确定未写入后是否还能凭保留的预览重新确认。
+    fn transfer_append_retryable(&self, pending: &TransferPending) -> bool {
+        if pending.is_correction || pending.source_role_id == pending.target_role_id {
+            return false;
+        }
+        let Some(pending_preview_id) = pending.preview_id else {
+            return false;
+        };
+        let source_ready = self
+            .roles
+            .get(&pending.source_role_id)
+            .is_some_and(|state| state.memory.availability == MemoryAvailability::Ready);
+        if !source_ready || self.target_locked(pending.target_role_id) {
+            return false;
+        }
+        let source_token = self.memory_scope_token_for(pending.source_role_id);
+        self.transfer_previews
+            .get(&(pending.source_role_id, pending.target_role_id))
+            .is_some_and(|cache| {
+                cache.preview.preview_id == pending_preview_id
+                    && cache.preview.source_role_id == pending.source_role_id
+                    && cache.preview.target_role_id == pending.target_role_id
+                    && cache.preview.token == source_token
+            })
+    }
+
+    /// 新副本 ID 在目标已有副本与所选源条目 ID 之间唯一；随机部分不含源内容。
+    fn allocate_transfer_copy_ids(
+        &mut self,
+        target: &TransferSnapshot,
+        selected: &[TransferSource<'_>],
+    ) -> Vec<String> {
+        let mut used: HashSet<String> = target
+            .copies
+            .iter()
+            .map(|copy| copy.entry.id.clone())
+            .collect();
+        used.extend(selected.iter().map(|source| source.entry().id.clone()));
+        let mut ids = Vec::with_capacity(selected.len());
+        while ids.len() < selected.len() {
+            let id = format!(
+                "t_{}",
+                next_transfer_token(&mut self.next_transfer_copy_seq, 0xC0)
+            );
+            if used.insert(id.clone()) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    fn allocate_transfer_copy_id(&mut self, transfer: &TransferSnapshot) -> String {
+        loop {
+            let id = format!(
+                "t_{}",
+                next_transfer_token(&mut self.next_transfer_copy_seq, 0xC0)
+            );
+            if transfer.copies.iter().all(|copy| copy.entry.id != id) {
+                return id;
+            }
+        }
+    }
+
+    fn allocate_transfer_batch_id(&mut self, target: &TransferSnapshot) -> String {
+        loop {
+            let id = format!(
+                "b_{}",
+                next_transfer_token(&mut self.next_transfer_batch_seq, 0xB7)
+            );
+            if target.copies.iter().all(|copy| {
+                copy.origin
+                    .chain
+                    .last()
+                    .is_none_or(|hop| hop.batch_id != id)
+            }) {
+                return id;
+            }
+        }
+    }
+
+    /// 目标待核实前基值：已加载角色取当前状态；否则从原生快照 + 目标转交 revision 组合。
+    fn transfer_pending_base(
+        &self,
+        target_role_id: u64,
+        transfer_revision: u64,
+    ) -> (u64, u64, u64) {
+        if let Some(state) = self.roles.get(&target_role_id) {
+            return (
+                state.memory.memory_revision,
+                state.memory.native_revision,
+                state.memory.transfer_revision,
+            );
+        }
+        match self.memory_store.load(target_role_id) {
+            MemoryLoad::Ready(snapshot) => (
+                memory::combined_memory_revision(snapshot.memory_revision, transfer_revision)
+                    .unwrap_or(0),
+                snapshot.native_revision,
+                transfer_revision,
+            ),
+            MemoryLoad::Unavailable(_) => (0, 0, transfer_revision),
+        }
+    }
+
+    fn role_name_for(&self, role_id: u64) -> String {
+        self.settings_state
+            .role(role_id)
+            .map(|role| role.name.clone())
+            .unwrap_or_default()
     }
 
     fn organize_target(&self) -> Result<OrganizeTarget, OrganizeTargetError> {
@@ -1948,42 +2501,35 @@ impl ChatController {
         })
     }
 
-    fn set_role_memory_ready(&mut self, role_id: u64, snapshot: MemorySnapshot) {
-        if let Some(state) = self.roles.get_mut(&role_id) {
-            state.memory = MemoryRoleState::ready(snapshot);
-        }
-    }
-
-    fn set_role_memory_unavailable(&mut self, role_id: u64, reason: MemoryUnavailableReason) {
-        if let Some(state) = self.roles.get_mut(&role_id) {
-            state.memory = MemoryRoleState::unavailable(reason);
-        }
-    }
-
     fn set_role_memory_unverified(
         &mut self,
         role_id: u64,
         memory_revision: u64,
         native_revision: u64,
+        transfer_revision: u64,
     ) {
         if let Some(state) = self.roles.get_mut(&role_id) {
-            state.memory = MemoryRoleState::unverified(memory_revision, native_revision);
+            state.memory =
+                MemoryRoleState::unverified(memory_revision, native_revision, transfer_revision);
         }
     }
 
-    fn finish_memory_committed(&mut self, role_id: u64, snapshot: MemorySnapshot) {
-        self.set_role_memory_ready(role_id, snapshot);
-        self.proposals.remove(&role_id);
-        self.organize_failure.remove(&role_id);
-        self.organize_no_proposals.remove(&role_id);
-        self.pending_organize_preview.clear();
+    fn finish_memory_committed(&mut self, role_id: u64, _snapshot: MemorySnapshot) -> u64 {
         if self
             .pending_memory_resolution
             .is_some_and(|pending| pending.role_id == role_id)
         {
             self.pending_memory_resolution = None;
         }
+        self.reload_memory_state(role_id);
+        self.proposals.remove(&role_id);
+        self.organize_failure.remove(&role_id);
+        self.organize_no_proposals.remove(&role_id);
+        self.pending_organize_preview.clear();
         self.refresh_clear_blocks();
+        self.roles
+            .get(&role_id)
+            .map_or(0, |state| state.memory.memory_revision)
     }
 
     fn commit_memory_operation(
@@ -1994,34 +2540,45 @@ impl ChatController {
         snapshot: MemorySnapshot,
         operation: MemoryResolutionOperation,
     ) -> MemoryCommitOutcome {
-        let base_native = self
-            .roles
-            .get(&role_id)
-            .map_or(0, |state| state.memory.native_revision);
+        let (base_combined, base_native, base_transfer) =
+            self.roles.get(&role_id).map_or((0, 0, 0), |state| {
+                (
+                    state.memory.memory_revision,
+                    state.memory.native_revision,
+                    state.memory.transfer_revision,
+                )
+            });
         match self.memory_store.commit(role_id, &snapshot) {
-            MemoryCommit::Committed { memory_revision } => {
-                self.finish_memory_committed(role_id, snapshot);
+            MemoryCommit::Committed { .. } => {
+                let memory_revision = self.finish_memory_committed(role_id, snapshot);
                 MemoryCommitOutcome::Committed { memory_revision }
             }
             MemoryCommit::NotCommitted => MemoryCommitOutcome::RejectedStorage,
             MemoryCommit::Unknown => match self.memory_store.recheck(role_id) {
                 MemoryLoad::Ready(actual) if actual.memory_revision == expected_revision => {
-                    let memory_revision = actual.memory_revision;
-                    self.finish_memory_committed(role_id, actual);
+                    let memory_revision = self.finish_memory_committed(role_id, actual);
                     MemoryCommitOutcome::Committed { memory_revision }
                 }
                 MemoryLoad::Ready(actual) if actual.memory_revision == base_revision => {
-                    self.set_role_memory_ready(role_id, actual);
+                    self.reload_memory_state(role_id);
                     self.refresh_clear_blocks();
                     MemoryCommitOutcome::RejectedStorage
                 }
                 MemoryLoad::Ready(_) | MemoryLoad::Unavailable(_) => {
-                    self.set_role_memory_unverified(role_id, base_revision, base_native);
+                    self.set_role_memory_unverified(
+                        role_id,
+                        base_combined,
+                        base_native,
+                        base_transfer,
+                    );
                     self.pending_memory_resolution = Some(PendingMemoryResolution {
                         role_id,
                         base_revision,
                         expected_revision,
                         operation,
+                        base_combined_revision: base_combined,
+                        base_native_revision: base_native,
+                        base_transfer_revision: base_transfer,
                     });
                     self.refresh_clear_blocks();
                     MemoryCommitOutcome::PendingVerification
@@ -2058,6 +2615,12 @@ impl ChatController {
                 organize_failure: None,
                 no_proposals_notice: false,
                 organizing: self.active_organize.is_some(),
+                transfer_groups: Vec::new(),
+                transfer_corrected: Vec::new(),
+                pending_transfers_out: Vec::new(),
+                pending_transfer_in: None,
+                transferable_count: 0,
+                transfer_revision: 0,
             });
         };
         let memory = state.memory.clone();
@@ -2083,6 +2646,35 @@ impl ChatController {
                 can_organize = !eligible.is_empty();
             }
         }
+        let (transfer_groups, transfer_corrected) = match &memory.transfer {
+            Some(transfer) if memory.availability == MemoryAvailability::Ready => {
+                transfer_views(transfer, role_id)
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+        let transferable_count = if memory.availability == MemoryAvailability::Ready {
+            match (&memory.snapshot, &memory.transfer) {
+                (Some(native), Some(transfer)) => {
+                    transfer_candidate_sources(native, transfer, role_id).len()
+                }
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let pending_transfers_out: Vec<TransferPendingView> = self
+            .transfer_pending
+            .values()
+            .filter(|pending| {
+                pending.source_role_id == role_id
+                    && pending.source_role_id != pending.target_role_id
+            })
+            .map(TransferPending::view)
+            .collect();
+        let pending_transfer_in = self
+            .transfer_pending
+            .get(&role_id)
+            .map(TransferPending::view);
         MemoryViewOutcome::View(MemoryView {
             token: current_token,
             memory_availability: memory.availability,
@@ -2100,6 +2692,12 @@ impl ChatController {
             organize_failure: self.organize_failure.get(&role_id).copied(),
             no_proposals_notice: self.organize_no_proposals.contains(&role_id),
             organizing: self.active_organize.is_some(),
+            transfer_groups,
+            transfer_corrected,
+            pending_transfers_out,
+            pending_transfer_in,
+            transferable_count,
+            transfer_revision: memory.transfer_revision,
         })
     }
 
@@ -2144,7 +2742,12 @@ impl ChatController {
         new_text: Option<String>,
         end_time: Option<String>,
     ) -> MemoryWriteOutcome {
-        if let Err(error) = self.check_memory_access(&token) {
+        // 转交副本与原生条目 ID 命名空间分开（t_... / m_...）；按 ID 路由，
+        // 转交副本的纠正不受原生提案拦截，原生纠正不被转交提交失效。
+        if memory_transfer::valid_copy_id(&entry_id) {
+            return self.correct_transfer_copy(token, entry_id, action, new_text, end_time);
+        }
+        if let Err(error) = self.check_memory_access_native(&token) {
             return match error {
                 MemoryAccessError::Stale => MemoryWriteOutcome::Stale,
                 MemoryAccessError::ClearInProgress => MemoryWriteOutcome::ClearInProgress,
@@ -2200,6 +2803,109 @@ impl ChatController {
         }
     }
 
+    fn correct_transfer_copy(
+        &mut self,
+        token: MemoryScopeToken,
+        entry_id: String,
+        action: UserCorrectionAction,
+        new_text: Option<String>,
+        end_time: Option<String>,
+    ) -> MemoryWriteOutcome {
+        if let Err(error) = self.check_memory_access(&token) {
+            return match error {
+                MemoryAccessError::Stale => MemoryWriteOutcome::Stale,
+                MemoryAccessError::ClearInProgress => MemoryWriteOutcome::ClearInProgress,
+                MemoryAccessError::Busy => MemoryWriteOutcome::Busy,
+            };
+        }
+        if self.active_organize.is_some() {
+            return MemoryWriteOutcome::Busy;
+        }
+        let role_id = self.selected_role_id;
+        let Some(memory) = self.roles.get(&role_id).map(|state| state.memory.clone()) else {
+            return MemoryWriteOutcome::Unavailable;
+        };
+        match memory.availability {
+            MemoryAvailability::Unavailable => return MemoryWriteOutcome::Unavailable,
+            MemoryAvailability::Unverified => return MemoryWriteOutcome::Unverified,
+            MemoryAvailability::Ready => {}
+        }
+        let Some(transfer) = memory.transfer.as_ref() else {
+            return MemoryWriteOutcome::Unavailable;
+        };
+        let Some(copy) = transfer
+            .copies
+            .iter()
+            .find(|copy| copy.entry.id == entry_id)
+        else {
+            return MemoryWriteOutcome::Rejected(MemoryWriteRejection::EntryNotFound);
+        };
+        let replacement = match (action, new_text.as_deref()) {
+            (UserCorrectionAction::Remove, _) => None,
+            (_, Some(text)) if !text.trim().is_empty() => {
+                let id = self.allocate_transfer_copy_id(transfer);
+                Some((id, text.to_string()))
+            }
+            _ => None,
+        };
+        let now = now_utc_iso8601();
+        let replacement_ref = replacement
+            .as_ref()
+            .map(|(id, text)| (id.as_str(), text.as_str()));
+        if let Err(error) =
+            memory_transfer::correct(copy, action, replacement_ref, end_time.as_deref(), &now)
+        {
+            return MemoryWriteOutcome::Rejected(correction_rejection(error));
+        }
+        let base_combined = memory.memory_revision;
+        let base_native = memory.native_revision;
+        let base_transfer = memory.transfer_revision;
+        let role_name = self.role_name_for(role_id);
+        match self.transfer_store.correct(
+            role_id,
+            transfer.revision,
+            &entry_id,
+            action,
+            replacement_ref,
+            end_time.as_deref(),
+            &now,
+        ) {
+            MemoryCommit::Committed { .. } => {
+                self.reload_memory_state(role_id);
+                self.refresh_clear_blocks();
+                let memory_revision = self
+                    .roles
+                    .get(&role_id)
+                    .map_or(0, |state| state.memory.memory_revision);
+                MemoryWriteOutcome::Updated { memory_revision }
+            }
+            MemoryCommit::NotCommitted => {
+                MemoryWriteOutcome::Rejected(MemoryWriteRejection::Storage)
+            }
+            MemoryCommit::Unknown => {
+                self.transfer_pending.insert(
+                    role_id,
+                    TransferPending {
+                        source_role_id: role_id,
+                        source_role_name: role_name.clone(),
+                        target_role_id: role_id,
+                        target_role_name: role_name,
+                        batch_id: None,
+                        preview_id: None,
+                        count: 1,
+                        is_correction: true,
+                        base_combined_revision: base_combined,
+                        base_native_revision: base_native,
+                        base_transfer_revision: base_transfer,
+                    },
+                );
+                self.set_role_memory_unverified(role_id, base_combined, base_native, base_transfer);
+                self.refresh_clear_blocks();
+                MemoryWriteOutcome::PendingVerification
+            }
+        }
+    }
+
     pub fn request_memory_recheck(&mut self, token: MemoryScopeToken) -> MemoryRecheckOutcome {
         if !self.loaded || self.role_loading {
             return MemoryRecheckOutcome::Busy;
@@ -2211,33 +2917,49 @@ impl ChatController {
             return MemoryRecheckOutcome::Stale;
         }
         let role_id = self.selected_role_id;
+        // 原生 pending（纠正/提案保存）与目标转交 pending（append/correction）分别读取各自存储，
+        // 结果分别写入 resolution / transfer_resolution，不互相借用或覆盖。
         let mut resolution = None;
-        match self.memory_store.recheck(role_id) {
-            MemoryLoad::Ready(snapshot) => {
-                if let Some(pending) = self
-                    .pending_memory_resolution
-                    .filter(|pending| pending.role_id == role_id)
-                {
-                    if snapshot.memory_revision == pending.expected_revision {
-                        resolution = Some(MemoryResolution::Saved);
-                        self.pending_memory_resolution = None;
-                        if pending.operation == MemoryResolutionOperation::ProposalSave {
-                            self.proposals.remove(&role_id);
-                            self.organize_failure.remove(&role_id);
-                            self.organize_no_proposals.remove(&role_id);
-                            self.pending_organize_preview.clear();
-                        }
-                    } else if snapshot.memory_revision == pending.base_revision {
-                        resolution = Some(MemoryResolution::NotSaved);
-                        self.pending_memory_resolution = None;
+        if let Some(pending) = self
+            .pending_memory_resolution
+            .filter(|pending| pending.role_id == role_id)
+        {
+            if let MemoryLoad::Ready(snapshot) = self.memory_store.recheck(role_id) {
+                if snapshot.memory_revision == pending.expected_revision {
+                    resolution = Some(MemoryResolution::Saved);
+                    self.pending_memory_resolution = None;
+                    if pending.operation == MemoryResolutionOperation::ProposalSave {
+                        self.proposals.remove(&role_id);
+                        self.organize_failure.remove(&role_id);
+                        self.organize_no_proposals.remove(&role_id);
+                        self.pending_organize_preview.clear();
                     }
+                } else if snapshot.memory_revision == pending.base_revision {
+                    resolution = Some(MemoryResolution::NotSaved);
+                    self.pending_memory_resolution = None;
                 }
-                self.set_role_memory_ready(role_id, snapshot);
-            }
-            MemoryLoad::Unavailable(reason) => {
-                self.set_role_memory_unavailable(role_id, reason);
             }
         }
+        let mut transfer_resolution = None;
+        if let Some(pending) = self.transfer_pending.get(&role_id).cloned() {
+            match self
+                .transfer_store
+                .recheck(role_id, pending.batch_id.as_deref())
+            {
+                MemoryCommit::Committed { .. } => {
+                    self.transfer_pending.remove(&role_id);
+                    self.transfer_previews
+                        .remove(&(pending.source_role_id, role_id));
+                    transfer_resolution = Some(MemoryResolution::Saved);
+                }
+                MemoryCommit::NotCommitted => {
+                    self.transfer_pending.remove(&role_id);
+                    transfer_resolution = Some(MemoryResolution::NotSaved);
+                }
+                MemoryCommit::Unknown => {}
+            }
+        }
+        self.reload_memory_state(role_id);
         self.refresh_clear_blocks();
         let (availability, memory_revision, native_revision) = self
             .roles
@@ -2255,6 +2977,644 @@ impl ChatController {
             memory_revision,
             native_revision,
             resolution,
+            transfer_resolution,
+        }
+    }
+
+    pub fn request_memory_transfer_candidates(
+        &mut self,
+        token: MemoryScopeToken,
+    ) -> TransferCandidatesOutcome {
+        if let Err(error) = self.check_transfer_access(&token) {
+            return match error {
+                MemoryAccessError::Stale => TransferCandidatesOutcome::Stale,
+                MemoryAccessError::ClearInProgress => TransferCandidatesOutcome::ClearInProgress,
+                MemoryAccessError::Busy => TransferCandidatesOutcome::Busy,
+            };
+        }
+        let role_id = self.selected_role_id;
+        let Some(memory) = self.roles.get(&role_id).map(|state| state.memory.clone()) else {
+            return TransferCandidatesOutcome::Unavailable;
+        };
+        match memory.availability {
+            MemoryAvailability::Unavailable => return TransferCandidatesOutcome::Unavailable,
+            MemoryAvailability::Unverified => return TransferCandidatesOutcome::Unverified,
+            MemoryAvailability::Ready => {}
+        }
+        let (Some(native), Some(transfer)) = (memory.snapshot.as_ref(), memory.transfer.as_ref())
+        else {
+            return TransferCandidatesOutcome::Unavailable;
+        };
+        let candidates = transfer_candidate_sources(native, transfer, role_id)
+            .into_iter()
+            .map(|source| TransferCandidateView {
+                entry: source.entry().view(),
+                origin: match source {
+                    TransferSource::Native(_) => None,
+                    TransferSource::Received(copy) => Some(transfer_origin_view(copy)),
+                },
+            })
+            .collect();
+        TransferCandidatesOutcome::Candidates {
+            token: self.memory_scope_token(),
+            memory_revision: memory.memory_revision,
+            native_revision: memory.native_revision,
+            candidates,
+        }
+    }
+
+    pub fn request_memory_transfer_targets(
+        &mut self,
+        token: MemoryScopeToken,
+        entry_ids: Vec<String>,
+    ) -> TransferTargetsOutcome {
+        if let Err(error) = self.check_transfer_access(&token) {
+            return match error {
+                MemoryAccessError::Stale => TransferTargetsOutcome::Stale,
+                MemoryAccessError::ClearInProgress => TransferTargetsOutcome::ClearInProgress,
+                MemoryAccessError::Busy => TransferTargetsOutcome::Busy,
+            };
+        }
+        let role_id = self.selected_role_id;
+        let Some(memory) = self.roles.get(&role_id).map(|state| state.memory.clone()) else {
+            return TransferTargetsOutcome::Unavailable;
+        };
+        match memory.availability {
+            MemoryAvailability::Unavailable => return TransferTargetsOutcome::Unavailable,
+            MemoryAvailability::Unverified => return TransferTargetsOutcome::Unverified,
+            MemoryAvailability::Ready => {}
+        }
+        let (Some(native), Some(transfer)) = (memory.snapshot.as_ref(), memory.transfer.as_ref())
+        else {
+            return TransferTargetsOutcome::Unavailable;
+        };
+        let sources = transfer_candidate_sources(native, transfer, role_id);
+        let Some(selected) = transfer_sources_for_ids(&sources, &entry_ids) else {
+            return TransferTargetsOutcome::InvalidSelection;
+        };
+        let Some(summary) = self.settings_state.summary() else {
+            return TransferTargetsOutcome::Unavailable;
+        };
+        let roles: Vec<TransferRole> = summary
+            .roles
+            .iter()
+            .map(|role| TransferRole {
+                id: role.id,
+                name: role.name.clone(),
+            })
+            .collect();
+        let targets = memory_transfer::targets(role_id, &selected, &roles)
+            .into_iter()
+            .filter(|target| self.target_memory_status(target.id) == TargetMemoryStatus::Ready)
+            .filter_map(|target| {
+                summary
+                    .roles
+                    .iter()
+                    .find(|role| role.id == target.id)
+                    .map(|role| TransferTargetView {
+                        role_id: role.id,
+                        name: role.name.clone(),
+                        avatar: role.avatar,
+                        service_category: transfer_service_category(summary, role),
+                    })
+            })
+            .collect();
+        TransferTargetsOutcome::Targets {
+            token: self.memory_scope_token(),
+            targets,
+        }
+    }
+
+    pub fn request_memory_transfer_preview(
+        &mut self,
+        token: MemoryScopeToken,
+        entry_ids: Vec<String>,
+        target_role_id: u64,
+    ) -> TransferPreviewOutcome {
+        if let Err(error) = self.check_transfer_access(&token) {
+            return match error {
+                MemoryAccessError::Stale => TransferPreviewOutcome::Stale,
+                MemoryAccessError::ClearInProgress => TransferPreviewOutcome::ClearInProgress,
+                MemoryAccessError::Busy => TransferPreviewOutcome::Busy,
+            };
+        }
+        let role_id = self.selected_role_id;
+        let Some(memory) = self.roles.get(&role_id).map(|state| state.memory.clone()) else {
+            return TransferPreviewOutcome::Unavailable;
+        };
+        match memory.availability {
+            MemoryAvailability::Unavailable => return TransferPreviewOutcome::Unavailable,
+            MemoryAvailability::Unverified => return TransferPreviewOutcome::Unverified,
+            MemoryAvailability::Ready => {}
+        }
+        let (Some(native), Some(transfer)) = (memory.snapshot.clone(), memory.transfer.clone())
+        else {
+            return TransferPreviewOutcome::Unavailable;
+        };
+        let sources = transfer_candidate_sources(&native, &transfer, role_id);
+        let Some(selected) = transfer_sources_for_ids(&sources, &entry_ids) else {
+            return TransferPreviewOutcome::Rejected(TransferPreviewRejection::InvalidSelection);
+        };
+        if target_role_id == role_id {
+            return TransferPreviewOutcome::Rejected(TransferPreviewRejection::TargetInvalid);
+        }
+        let (source_role_name, target_role_name, target_avatar, target_service, permitted) = {
+            let Some(summary) = self.settings_state.summary() else {
+                return TransferPreviewOutcome::Rejected(TransferPreviewRejection::TargetInvalid);
+            };
+            let Some(target_role) = summary.roles.iter().find(|role| role.id == target_role_id)
+            else {
+                return TransferPreviewOutcome::Rejected(TransferPreviewRejection::TargetInvalid);
+            };
+            let Some(source_role) = summary.roles.iter().find(|role| role.id == role_id) else {
+                return TransferPreviewOutcome::Rejected(TransferPreviewRejection::TargetInvalid);
+            };
+            let target_ref = TransferRole {
+                id: target_role.id,
+                name: target_role.name.clone(),
+            };
+            let permitted =
+                !memory_transfer::targets(role_id, &selected, std::slice::from_ref(&target_ref))
+                    .is_empty();
+            (
+                source_role.name.clone(),
+                target_role.name.clone(),
+                target_role.avatar,
+                transfer_service_category(summary, target_role),
+                permitted,
+            )
+        };
+        if !permitted {
+            return TransferPreviewOutcome::Rejected(TransferPreviewRejection::TargetInvalid);
+        }
+        match self.target_memory_status(target_role_id) {
+            TargetMemoryStatus::Ready => {}
+            TargetMemoryStatus::Locked | TargetMemoryStatus::Changed => {
+                return TransferPreviewOutcome::Rejected(TransferPreviewRejection::TargetInvalid)
+            }
+            TargetMemoryStatus::Storage => {
+                return TransferPreviewOutcome::Rejected(TransferPreviewRejection::Storage)
+            }
+        }
+        let target_transfer = match self.transfer_store.load(target_role_id) {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                return TransferPreviewOutcome::Rejected(
+                    if self.transfer_store.locked(target_role_id) {
+                        TransferPreviewRejection::TargetInvalid
+                    } else {
+                        TransferPreviewRejection::Storage
+                    },
+                )
+            }
+        };
+        let transferred_at = now_utc_iso8601();
+        let batch_id = self.allocate_transfer_batch_id(&target_transfer);
+        let new_ids = self.allocate_transfer_copy_ids(&target_transfer, &selected);
+        let from = TransferRole {
+            id: role_id,
+            name: source_role_name.clone(),
+        };
+        let to = TransferRole {
+            id: target_role_id,
+            name: target_role_name.clone(),
+        };
+        let pairs: Vec<(TransferSource, String)> = selected
+            .iter()
+            .copied()
+            .zip(new_ids.iter().cloned())
+            .collect();
+        let batch = Batch {
+            from: &from,
+            to: &to,
+            at: &transferred_at,
+            id: &batch_id,
+        };
+        let Some(rows) = batch.preview(&pairs, &target_transfer.copies) else {
+            return TransferPreviewOutcome::Rejected(TransferPreviewRejection::InvalidSelection);
+        };
+        let items: Vec<TransferPreviewItemView> = rows
+            .iter()
+            .map(|row| TransferPreviewItemView {
+                source_title: row.copy.entry.title.clone(),
+                markdown: row.copy.markdown(target_role_id).unwrap_or_default(),
+                source_verified: row.copy.entry.source.verified,
+                duplicate: row
+                    .duplicate
+                    .as_ref()
+                    .map(|duplicate| TransferDuplicateView {
+                        different_route: duplicate.different_route,
+                    }),
+            })
+            .collect();
+        let new_count = rows.iter().filter(|row| row.duplicate.is_none()).count();
+        let duplicate_count = rows.len() - new_count;
+        let all_duplicates = new_count == 0;
+        let any_unverified = rows.iter().any(|row| !row.copy.entry.source.verified);
+        let any_different_route = rows.iter().any(|row| {
+            row.duplicate
+                .as_ref()
+                .is_some_and(|duplicate| duplicate.different_route)
+        });
+        let current_token = self.memory_scope_token();
+        self.next_transfer_preview_id = self.next_transfer_preview_id.saturating_add(1);
+        let preview_id = self.next_transfer_preview_id;
+        let preview = TransferPreview {
+            preview_id,
+            token: current_token,
+            source_role_id: role_id,
+            source_role_name,
+            target_role_id,
+            target_role_name,
+            target_avatar,
+            target_service,
+            transferred_at: transferred_at.clone(),
+            items,
+            new_count,
+            duplicate_count,
+            all_duplicates,
+            any_unverified,
+            any_different_route,
+        };
+        self.transfer_previews.insert(
+            (role_id, target_role_id),
+            TransferPreviewCache {
+                preview: preview.clone(),
+                batch_id,
+                items: rows,
+                entry_ids,
+                new_ids,
+            },
+        );
+        TransferPreviewOutcome::Preview(preview)
+    }
+
+    pub fn request_memory_transfer_confirm(
+        &mut self,
+        token: MemoryScopeToken,
+        preview_id: u64,
+    ) -> TransferConfirmOutcome {
+        if let Err(error) = self.check_transfer_access(&token) {
+            return TransferConfirmOutcome::Rejected(match error {
+                MemoryAccessError::Stale => TransferConfirmRejection::Stale,
+                MemoryAccessError::ClearInProgress => TransferConfirmRejection::ClearInProgress,
+                MemoryAccessError::Busy => TransferConfirmRejection::Busy,
+            });
+        }
+        // 缓存键为 (source,target) 且每对只保留最新预览：按 preview_id 命中唯一缓存；
+        // 已取消/被新预览替换/切换/清除/重建后旧 id 无缓存 → NotPreviewed。
+        let Some(preview_id) = self
+            .transfer_previews
+            .iter()
+            .find(|(_, cache)| cache.preview.preview_id == preview_id)
+            .map(|(key, _)| *key)
+        else {
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed);
+        };
+        let Some(cache) = self.transfer_previews.get(&preview_id).cloned() else {
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed);
+        };
+        let preview = cache.preview.clone();
+        let role_id = self.selected_role_id;
+        if preview_id.0 != role_id || preview.source_role_id != role_id {
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed);
+        }
+        let current_token = self.memory_scope_token();
+        if preview.source_role_id != role_id
+            || preview.token.role_id != role_id
+            || preview.token.timeline_generation != current_token.timeline_generation
+            || preview.token.memory_revision != current_token.memory_revision
+            || preview.token.native_revision != current_token.native_revision
+        {
+            self.transfer_previews.remove(&preview_id);
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::SourceChanged);
+        }
+        if preview.token.clear_generation != current_token.clear_generation {
+            self.transfer_previews.remove(&preview_id);
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::TargetChanged);
+        }
+        if self.role_name_for(role_id) != preview.source_role_name {
+            self.transfer_previews.remove(&preview_id);
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::SourceChanged);
+        }
+        let Some(memory) = self.roles.get(&role_id).map(|state| state.memory.clone()) else {
+            self.transfer_previews.remove(&preview_id);
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::SourceChanged);
+        };
+        match memory.availability {
+            MemoryAvailability::Unavailable => {
+                return TransferConfirmOutcome::Rejected(TransferConfirmRejection::Unavailable)
+            }
+            MemoryAvailability::Unverified => {
+                return TransferConfirmOutcome::Rejected(TransferConfirmRejection::Unverified)
+            }
+            MemoryAvailability::Ready => {}
+        }
+        if memory.memory_revision != preview.token.memory_revision {
+            self.transfer_previews.remove(&preview_id);
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::SourceChanged);
+        }
+        let (Some(native), Some(transfer)) = (memory.snapshot.clone(), memory.transfer.clone())
+        else {
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::SourceChanged);
+        };
+        let sources = transfer_candidate_sources(&native, &transfer, role_id);
+        if cache.entry_ids.len() != cache.items.len()
+            || cache.entry_ids.len() != cache.new_ids.len()
+        {
+            self.transfer_previews.remove(&preview_id);
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::SourceChanged);
+        }
+        let mut selected = Vec::with_capacity(cache.entry_ids.len());
+        for id in &cache.entry_ids {
+            let Some(source) = sources
+                .iter()
+                .copied()
+                .find(|source| source.entry().id == *id)
+            else {
+                self.transfer_previews.remove(&preview_id);
+                return TransferConfirmOutcome::Rejected(TransferConfirmRejection::SourceChanged);
+            };
+            let Some(row) = cache.items.iter().find(|row| row.source_id == *id) else {
+                self.transfer_previews.remove(&preview_id);
+                return TransferConfirmOutcome::Rejected(TransferConfirmRejection::SourceChanged);
+            };
+            if row.source_version != source.entry().version {
+                self.transfer_previews.remove(&preview_id);
+                return TransferConfirmOutcome::Rejected(TransferConfirmRejection::SourceChanged);
+            }
+            selected.push(source);
+        }
+        let target_changed = match self.settings_state.summary() {
+            None => true,
+            Some(summary) => match summary
+                .roles
+                .iter()
+                .find(|role| role.id == preview.target_role_id)
+            {
+                None => true,
+                Some(target_role) => {
+                    let target_ref = TransferRole {
+                        id: target_role.id,
+                        name: target_role.name.clone(),
+                    };
+                    target_role.name != preview.target_role_name
+                        || target_role.avatar != preview.target_avatar
+                        || transfer_service_category(summary, target_role) != preview.target_service
+                        || memory_transfer::targets(
+                            role_id,
+                            &selected,
+                            std::slice::from_ref(&target_ref),
+                        )
+                        .is_empty()
+                }
+            },
+        };
+        if target_changed {
+            self.transfer_previews.remove(&preview_id);
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::TargetChanged);
+        }
+        match self.target_memory_status(preview.target_role_id) {
+            TargetMemoryStatus::Ready => {}
+            TargetMemoryStatus::Locked => {
+                return TransferConfirmOutcome::Rejected(TransferConfirmRejection::TargetLocked)
+            }
+            TargetMemoryStatus::Changed => {
+                self.transfer_previews.remove(&preview_id);
+                return TransferConfirmOutcome::Rejected(TransferConfirmRejection::TargetChanged);
+            }
+            TargetMemoryStatus::Storage => {
+                return TransferConfirmOutcome::Rejected(TransferConfirmRejection::Storage)
+            }
+        }
+        let target_transfer = match self.transfer_store.load(preview.target_role_id) {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                return TransferConfirmOutcome::Rejected(
+                    if self.transfer_store.locked(preview.target_role_id) {
+                        TransferConfirmRejection::TargetLocked
+                    } else {
+                        TransferConfirmRejection::Storage
+                    },
+                )
+            }
+        };
+        let from = TransferRole {
+            id: role_id,
+            name: preview.source_role_name.clone(),
+        };
+        let to = TransferRole {
+            id: preview.target_role_id,
+            name: preview.target_role_name.clone(),
+        };
+        let pairs: Vec<(TransferSource, String)> = selected
+            .iter()
+            .copied()
+            .zip(cache.new_ids.iter().cloned())
+            .collect();
+        let batch = Batch {
+            from: &from,
+            to: &to,
+            at: &preview.transferred_at,
+            id: &cache.batch_id,
+        };
+        let Some(rows) = batch.preview(&pairs, &target_transfer.copies) else {
+            self.transfer_previews.remove(&preview_id);
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::DuplicatesChanged);
+        };
+        if rows != cache.items {
+            self.transfer_previews.remove(&preview_id);
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::DuplicatesChanged);
+        }
+        let Some(new_copies) = batch.confirm(&cache.items, &pairs, &target_transfer.copies) else {
+            self.transfer_previews.remove(&preview_id);
+            return TransferConfirmOutcome::Rejected(TransferConfirmRejection::NothingToTransfer);
+        };
+        let count = new_copies.len();
+        match self.transfer_store.append(
+            preview.target_role_id,
+            target_transfer.revision,
+            &cache.batch_id,
+            new_copies,
+        ) {
+            MemoryCommit::Committed { .. } => {
+                self.transfer_previews.remove(&preview_id);
+                if self.roles.contains_key(&preview.target_role_id) {
+                    self.reload_memory_state(preview.target_role_id);
+                }
+                self.refresh_clear_blocks();
+                TransferConfirmOutcome::Committed {
+                    target_role_id: preview.target_role_id,
+                    target_role_name: preview.target_role_name.clone(),
+                    count,
+                }
+            }
+            MemoryCommit::NotCommitted => TransferConfirmOutcome::NotSaved {
+                target_role_id: preview.target_role_id,
+                target_role_name: preview.target_role_name.clone(),
+            },
+            MemoryCommit::Unknown => {
+                let base =
+                    self.transfer_pending_base(preview.target_role_id, target_transfer.revision);
+                self.transfer_pending.insert(
+                    preview.target_role_id,
+                    TransferPending {
+                        source_role_id: role_id,
+                        source_role_name: preview.source_role_name.clone(),
+                        target_role_id: preview.target_role_id,
+                        target_role_name: preview.target_role_name.clone(),
+                        batch_id: Some(cache.batch_id.clone()),
+                        preview_id: Some(preview.preview_id),
+                        count,
+                        is_correction: false,
+                        base_combined_revision: base.0,
+                        base_native_revision: base.1,
+                        base_transfer_revision: base.2,
+                    },
+                );
+                if self.roles.contains_key(&preview.target_role_id) {
+                    self.set_role_memory_unverified(preview.target_role_id, base.0, base.1, base.2);
+                }
+                self.refresh_clear_blocks();
+                TransferConfirmOutcome::PendingVerification {
+                    target_role_id: preview.target_role_id,
+                    target_role_name: preview.target_role_name.clone(),
+                    count,
+                }
+            }
+        }
+    }
+
+    pub fn request_memory_transfer_recheck(
+        &mut self,
+        token: MemoryScopeToken,
+        target_role_id: u64,
+    ) -> TransferRecheckOutcome {
+        if !self.loaded || self.role_loading {
+            return TransferRecheckOutcome::Busy;
+        }
+        if self.clear_state.locks_chat() {
+            return TransferRecheckOutcome::ClearInProgress;
+        }
+        if token != self.memory_scope_token() {
+            return TransferRecheckOutcome::Stale;
+        }
+        let Some(pending) = self.transfer_pending.get(&target_role_id).cloned() else {
+            return TransferRecheckOutcome::NothingPending;
+        };
+        let selected = self.selected_role_id;
+        if selected != pending.source_role_id && selected != pending.target_role_id {
+            return TransferRecheckOutcome::Stale;
+        }
+        match self
+            .transfer_store
+            .recheck(target_role_id, pending.batch_id.as_deref())
+        {
+            MemoryCommit::Committed { .. } => {
+                self.transfer_pending.remove(&target_role_id);
+                self.transfer_previews
+                    .remove(&(pending.source_role_id, target_role_id));
+                if self.roles.contains_key(&target_role_id) {
+                    self.reload_memory_state(target_role_id);
+                }
+                self.refresh_clear_blocks();
+                TransferRecheckOutcome::Saved {
+                    target_role_id,
+                    target_role_name: pending.target_role_name,
+                    count: pending.count,
+                }
+            }
+            MemoryCommit::NotCommitted => {
+                self.transfer_pending.remove(&target_role_id);
+                if self.roles.contains_key(&target_role_id) {
+                    self.reload_memory_state(target_role_id);
+                }
+                self.refresh_clear_blocks();
+                let retryable = self.transfer_append_retryable(&pending);
+                TransferRecheckOutcome::NotSaved {
+                    target_role_id,
+                    target_role_name: pending.target_role_name,
+                    retryable,
+                }
+            }
+            MemoryCommit::Unknown => {
+                if self.roles.contains_key(&target_role_id) {
+                    self.set_role_memory_unverified(
+                        target_role_id,
+                        pending.base_combined_revision,
+                        pending.base_native_revision,
+                        pending.base_transfer_revision,
+                    );
+                }
+                self.refresh_clear_blocks();
+                TransferRecheckOutcome::StillPending {
+                    target_role_id,
+                    target_role_name: pending.target_role_name,
+                }
+            }
+        }
+    }
+
+    /// 回收预览缓存：token 只校验角色/时间线/clear 代次（不比较 revision）；
+    /// 清除中 ClearInProgress；role_loading/未加载 Busy。不触碰 pending/目标锁，不写数据。
+    pub fn request_memory_transfer_discard(
+        &mut self,
+        token: MemoryScopeToken,
+        target_role_id: Option<u64>,
+        preview_id: Option<u64>,
+    ) -> TransferDiscardOutcome {
+        if !self.loaded || self.role_loading {
+            return TransferDiscardOutcome::Busy;
+        }
+        if self.clear_state.locks_chat() {
+            return TransferDiscardOutcome::ClearInProgress;
+        }
+        let current = self.memory_scope_token();
+        if token.role_id != current.role_id
+            || token.timeline_generation != current.timeline_generation
+            || token.clear_generation != current.clear_generation
+        {
+            return TransferDiscardOutcome::Stale;
+        }
+        let source = self.selected_role_id;
+        let removed = match (target_role_id, preview_id) {
+            (Some(target), Some(preview_id)) => {
+                let key = (source, target);
+                if self
+                    .transfer_previews
+                    .get(&key)
+                    .is_some_and(|cache| cache.preview.preview_id == preview_id)
+                {
+                    self.transfer_previews.remove(&key).is_some()
+                } else {
+                    false
+                }
+            }
+            (Some(target), None) => self.transfer_previews.remove(&(source, target)).is_some(),
+            (None, Some(preview_id)) => {
+                let key = self
+                    .transfer_previews
+                    .iter()
+                    .find(|((cache_source, _), cache)| {
+                        *cache_source == source && cache.preview.preview_id == preview_id
+                    })
+                    .map(|(key, _)| *key);
+                match key {
+                    Some(key) => self.transfer_previews.remove(&key).is_some(),
+                    None => false,
+                }
+            }
+            (None, None) => {
+                let before = self.transfer_previews.len();
+                self.transfer_previews
+                    .retain(|&(cache_source, _), _| cache_source != source);
+                self.transfer_previews.len() < before
+            }
+        };
+        if removed {
+            TransferDiscardOutcome::Discarded
+        } else {
+            TransferDiscardOutcome::Nothing
         }
     }
 
@@ -2342,7 +3702,7 @@ impl ChatController {
         token: MemoryScopeToken,
         selected: Vec<usize>,
     ) -> MemoryProposalSaveOutcome {
-        if let Err(error) = self.check_memory_access(&token) {
+        if let Err(error) = self.check_memory_access_native(&token) {
             return match error {
                 MemoryAccessError::Stale => MemoryProposalSaveOutcome::Stale,
                 MemoryAccessError::ClearInProgress => MemoryProposalSaveOutcome::ClearInProgress,
@@ -2425,7 +3785,7 @@ impl ChatController {
         &mut self,
         token: MemoryScopeToken,
     ) -> MemoryProposalDiscardOutcome {
-        if let Err(error) = self.check_memory_access(&token) {
+        if let Err(error) = self.check_memory_access_native(&token) {
             return match error {
                 MemoryAccessError::Stale => MemoryProposalDiscardOutcome::Stale,
                 MemoryAccessError::ClearInProgress => MemoryProposalDiscardOutcome::ClearInProgress,
@@ -2446,14 +3806,12 @@ impl ChatController {
         &mut self,
         token: MemoryScopeToken,
     ) -> MemoryOrganizePreviewOutcome {
-        if !self.loaded || self.role_loading {
-            return MemoryOrganizePreviewOutcome::Busy;
-        }
-        if self.clear_state.locks_chat() {
-            return MemoryOrganizePreviewOutcome::ClearInProgress;
-        }
-        if token != self.memory_scope_token() {
-            return MemoryOrganizePreviewOutcome::Stale;
+        if let Err(error) = self.check_memory_access_native(&token) {
+            return match error {
+                MemoryAccessError::Stale => MemoryOrganizePreviewOutcome::Stale,
+                MemoryAccessError::ClearInProgress => MemoryOrganizePreviewOutcome::ClearInProgress,
+                MemoryAccessError::Busy => MemoryOrganizePreviewOutcome::Busy,
+            };
         }
         if self.active_request.is_some() || self.active_organize.is_some() {
             return MemoryOrganizePreviewOutcome::Busy;
@@ -2549,16 +3907,12 @@ impl ChatController {
         token: MemoryScopeToken,
         preview_id: u64,
     ) -> MemoryOrganizeStartOutcome {
-        if !self.loaded || self.role_loading {
-            return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Busy);
-        }
-        if self.clear_state.locks_chat() {
-            return MemoryOrganizeStartOutcome::Rejected(
-                MemoryOrganizeStartRejection::ClearInProgress,
-            );
-        }
-        if token != self.memory_scope_token() {
-            return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Stale);
+        if let Err(error) = self.check_memory_access_native(&token) {
+            return MemoryOrganizeStartOutcome::Rejected(match error {
+                MemoryAccessError::Stale => MemoryOrganizeStartRejection::Stale,
+                MemoryAccessError::ClearInProgress => MemoryOrganizeStartRejection::ClearInProgress,
+                MemoryAccessError::Busy => MemoryOrganizeStartRejection::Busy,
+            });
         }
         if self.active_request.is_some() || self.active_organize.is_some() {
             return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Busy);
@@ -2578,7 +3932,7 @@ impl ChatController {
             || cache.preview.role_id != token.role_id
             || cache.preview.timeline_generation != token.timeline_generation
             || cache.preview.clear_generation != token.clear_generation
-            || cache.preview.memory_revision != token.memory_revision
+            || cache.preview.memory_revision != token.native_revision
         {
             return MemoryOrganizeStartOutcome::Rejected(MemoryOrganizeStartRejection::Stale);
         }
@@ -3717,6 +5071,7 @@ impl ChatController {
                 self.clear_scope = Some(scope);
                 self.clear_files_confirmed = false;
                 self.pending_clear_action = Some(action);
+                self.transfer_previews.clear();
                 ClearStep::Started
             }
             ClearAction::Retry => {
@@ -3725,6 +5080,7 @@ impl ChatController {
                 }
                 self.clear_state = ClearState::Clearing;
                 self.pending_clear_action = Some(action);
+                self.transfer_previews.clear();
                 ClearStep::Started
             }
             ClearAction::Recheck => {
@@ -3733,6 +5089,7 @@ impl ChatController {
                 }
                 self.clear_state = ClearState::Clearing;
                 self.pending_clear_action = Some(action);
+                self.transfer_previews.clear();
                 ClearStep::Started
             }
         }
@@ -3814,6 +5171,14 @@ impl ChatController {
                                     Some(true) => all_absent = false,
                                     None => unknown = true,
                                 }
+                            }
+                            match self.transfer_store.load(*role) {
+                                Ok(snapshot) => {
+                                    if !snapshot.copies.is_empty() {
+                                        all_absent = false;
+                                    }
+                                }
+                                Err(_) => unknown = true,
                             }
                         }
                         if unknown {
@@ -3907,6 +5272,14 @@ impl ChatController {
                 }
             }
         }
+        if all_cleared {
+            for role in &scope.targets {
+                if self.transfer_store.clear_role(*role) != MemoryClearOutcome::Cleared {
+                    all_cleared = false;
+                    break;
+                }
+            }
+        }
         if !all_cleared {
             self.clear_state = ClearState::Incomplete;
             self.clear_committed = true;
@@ -3966,6 +5339,9 @@ impl ChatController {
     fn invalidate_role_for_clear(&mut self, role_id: u64) {
         self.requests.invalidate_timeline(TimelineId::new(role_id));
         self.invalidate_role_ephemera(role_id);
+        // 目标清除作废待查批次；源清除保留以目标为键的 pending。清除开始移除全部转交预览。
+        self.transfer_pending.remove(&role_id);
+        self.transfer_previews.clear();
         if self
             .active_request
             .is_some_and(|active| active.role_id == role_id)
@@ -3983,6 +5359,7 @@ impl ChatController {
             state.memory = MemoryRoleState::unverified(
                 state.memory.memory_revision,
                 state.memory.native_revision,
+                state.memory.transfer_revision,
             );
         }
     }
@@ -3996,8 +5373,9 @@ fn factor_reload_needed(settings: SettingsState) -> bool {
 fn merge_clear_blocks(
     chat: Option<ClearBlockReason>,
     memory: Option<ClearBlockReason>,
+    transfer: Option<ClearBlockReason>,
 ) -> Option<ClearBlockReason> {
-    let blocks = [chat, memory];
+    let blocks = [chat, memory, transfer];
     if blocks.contains(&Some(ClearBlockReason::UnsupportedVersion)) {
         Some(ClearBlockReason::UnsupportedVersion)
     } else if blocks.contains(&Some(ClearBlockReason::Storage)) {
@@ -4015,6 +5393,172 @@ fn correction_rejection(error: memory::MemoryError) -> MemoryWriteRejection {
         memory::MemoryError::EndTimeInvalid => MemoryWriteRejection::EndTimeInvalid,
         _ => MemoryWriteRejection::Storage,
     }
+}
+
+/// 内部批次/副本 ID 的随机段：时间、进程与递增序号混合，不含源内容；不对外暴露。
+fn next_transfer_token(seq: &mut u64, salt: u64) -> String {
+    *seq = seq.wrapping_add(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos
+        ^ (u64::from(std::process::id()) << 32)
+        ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ salt;
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    format!("{:016x}", x ^ (x >> 31))
+}
+
+fn transfer_origin_view(copy: &memory_transfer::TransferCopy) -> TransferOriginView {
+    let origin = &copy.origin;
+    TransferOriginView {
+        label: origin.label(),
+        readable: origin.readable(&copy.entry),
+        original_role_name: origin.original_role.name.clone(),
+        original_source_verified: origin.original_source_verified,
+        original_recorded_at: origin.original_recorded_at.clone(),
+        transferred_from_name: origin.transferred_from.name.clone(),
+        transferred_at: origin.transferred_at.clone(),
+        chain: origin
+            .chain
+            .iter()
+            .map(|hop| TransferHopView {
+                from_role_name: hop.from.name.clone(),
+                to_role_name: hop.to.name.clone(),
+                transferred_at: hop.transferred_at.clone(),
+                attribution: hop.attribution.label(),
+            })
+            .collect(),
+    }
+}
+
+fn transfer_copy_view(copy: &memory_transfer::TransferCopy, holder: u64) -> TransferCopyView {
+    let mut entry = copy.entry.view();
+    // 视图来源一律展示可读链；不可解析链仍以 origin_valid=false 标来源无法确认，
+    // 不展示被篡改/不可读的存储 label 或内部引用。
+    entry.source_label = copy.origin.label();
+    TransferCopyView {
+        entry,
+        origin: transfer_origin_view(copy),
+        origin_valid: copy.valid(holder),
+    }
+}
+
+/// 末跳批次内部标识；无链副本按条目单独成组，不外显。
+fn transfer_group_key(copy: &memory_transfer::TransferCopy) -> String {
+    match copy.origin.chain.last() {
+        Some(hop) => hop.batch_id.clone(),
+        None => format!("invalid:{}", copy.entry.id),
+    }
+}
+
+fn transfer_views(
+    transfer: &TransferSnapshot,
+    holder: u64,
+) -> (Vec<TransferGroupView>, Vec<TransferCopyView>) {
+    let mut corrected: Vec<TransferCopyView> = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut members: HashMap<String, Vec<&memory_transfer::TransferCopy>> = HashMap::new();
+    for copy in &transfer.copies {
+        if matches!(
+            copy.entry.state,
+            MemoryState::Retracted | MemoryState::Removed
+        ) {
+            corrected.push(transfer_copy_view(copy, holder));
+            continue;
+        }
+        let key = transfer_group_key(copy);
+        if !members.contains_key(&key) {
+            order.push(key.clone());
+        }
+        members.entry(key).or_default().push(copy);
+    }
+    // 组标签：用本批共同直接来源的中性标题（同批可混合原生与多条不同链，不用首条链概括）；
+    // 每条副本各自显示实际 entry.source_label=origin.label()、readable 与 chain。
+    let groups = order
+        .into_iter()
+        .map(|key| {
+            let copies = members.remove(&key).unwrap_or_default();
+            let label = match copies.first() {
+                Some(first) => {
+                    let direct = first
+                        .origin
+                        .chain
+                        .last()
+                        .map(|hop| hop.from.name.clone())
+                        .unwrap_or_else(|| first.origin.transferred_from.name.clone());
+                    format!("来自角色『{}』的记忆（迁移）", direct)
+                }
+                None => String::new(),
+            };
+            TransferGroupView {
+                key,
+                label,
+                copies: copies
+                    .into_iter()
+                    .map(|copy| transfer_copy_view(copy, holder))
+                    .collect(),
+            }
+        })
+        .collect();
+    (groups, corrected)
+}
+
+/// 可迁移候选：原生条目按存储顺序、随后转交副本按转交顺序；只取满足 candidate 的当前有效版本。
+fn transfer_candidate_sources<'a>(
+    native: &'a MemorySnapshot,
+    transfer: &'a TransferSnapshot,
+    holder: u64,
+) -> Vec<TransferSource<'a>> {
+    let mut sources = Vec::new();
+    for entry in &native.entries {
+        let source = TransferSource::Native(entry);
+        if source.candidate(holder) {
+            sources.push(source);
+        }
+    }
+    for copy in &transfer.copies {
+        let source = TransferSource::Received(copy);
+        if source.candidate(holder) {
+            sources.push(source);
+        }
+    }
+    sources
+}
+
+/// 按 entry_ids 顺序解析所选源；空/重复/非候选一律拒绝。
+fn transfer_sources_for_ids<'a>(
+    sources: &[TransferSource<'a>],
+    entry_ids: &[String],
+) -> Option<Vec<TransferSource<'a>>> {
+    if entry_ids.is_empty() {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut selected = Vec::with_capacity(entry_ids.len());
+    for id in entry_ids {
+        if !seen.insert(id.as_str()) {
+            return None;
+        }
+        selected.push(
+            sources
+                .iter()
+                .copied()
+                .find(|source| source.entry().id == *id)?,
+        );
+    }
+    Some(selected)
+}
+
+fn transfer_service_category(
+    summary: &SettingsSummary,
+    role: &RoleSummary,
+) -> Option<ServiceCategory> {
+    role.service_id
+        .and_then(|id| summary.services.iter().find(|service| service.id == id))
+        .map(|service| ServiceCategory::from_base_url(&service.base_url))
 }
 
 fn proposal_entry_view(entry: &memory::ProposedEntry) -> MemoryProposalEntryView {
@@ -4061,6 +5605,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use crate::chat::conversation::Role;
+    use crate::chat::memory::{MemoryEntry, MemoryScope};
     use crate::chat::memory_store::MemoryStoreFaults;
     use crate::chat::protocol::{
         Avatar, ReasoningEffort, RoleSummary, ServiceChoice, ServiceSummary, SettingsSummary,
@@ -4068,12 +5613,20 @@ mod tests {
     };
     use crate::chat::requests::{HandoverState, SendStage};
     use crate::chat::store::StoreFaults;
+    use crate::chat::transfer_store::TransferFault;
     use serde_json::Value;
     use std::collections::VecDeque;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+
+    /// 空转交区时组合修订号 = 原生 revision << 32。
+    fn combined(native: u64) -> u64 {
+        native << 32
+    }
+    const REV1: u64 = 1 << 32;
+    const REV2: u64 = 2 << 32;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -4631,6 +6184,7 @@ mod tests {
                     .map(|parent| parent.join("memory"))
                     .unwrap_or_else(|| chat_dir.join("memory")),
             ),
+            TransferStore::new(chat_dir.parent().unwrap_or(chat_dir)),
             Box::new(settings.clone()),
             Box::new(transport.clone()),
         );
@@ -9526,11 +11080,13 @@ mod tests {
             harness
                 .controller
                 .request_memory_proposal_save(token, vec![0, 0]),
-            MemoryProposalSaveOutcome::Saved { memory_revision: 1 }
+            MemoryProposalSaveOutcome::Saved {
+                memory_revision: REV1
+            }
         );
         assert_eq!(harness.sends().len(), sends_before + 1);
         let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.memory_revision, 1);
+        assert_eq!(snapshot.memory_revision, combined(1));
         assert_eq!(snapshot.native_revision, 1);
         assert!(!snapshot.memory_proposal_pending);
         assert_eq!(harness.controller.request_list().entries.len(), 1);
@@ -9555,7 +11111,7 @@ mod tests {
         else {
             panic!("view failed");
         };
-        assert_eq!(view.memory_revision, 1);
+        assert_eq!(view.memory_revision, combined(1));
         assert_eq!(view.core.len(), 1);
         assert_eq!(view.core[0].title, "喜欢乌龙茶");
         assert_eq!(
@@ -9579,10 +11135,12 @@ mod tests {
                 Some("现在喜欢绿茶".to_string()),
                 Some("2026-12-31".to_string())
             ),
-            MemoryWriteOutcome::Updated { memory_revision: 2 }
+            MemoryWriteOutcome::Updated {
+                memory_revision: REV2
+            }
         );
         let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.memory_revision, 2);
+        assert_eq!(snapshot.memory_revision, combined(2));
         assert_eq!(snapshot.messages().len(), 2);
         assert_eq!(harness.sends().len(), sends_before + 1);
         let MemoryViewOutcome::View(view) = harness
@@ -9735,14 +11293,16 @@ mod tests {
             memory_revision,
             native_revision,
             resolution,
+            transfer_resolution,
         } = harness.controller.request_memory_recheck(token)
         else {
             panic!("recheck failed");
         };
         assert_eq!(memory_availability, MemoryAvailability::Ready);
-        assert_eq!(memory_revision, 1);
+        assert_eq!(memory_revision, combined(1));
         assert_eq!(native_revision, 1);
         assert_eq!(resolution, None);
+        assert_eq!(transfer_resolution, None);
         let token = harness.controller.memory_scope_token();
         let MemoryViewOutcome::View(view) = harness.controller.request_memory_view(token) else {
             panic!("view failed");
@@ -9766,13 +11326,13 @@ mod tests {
         );
         let snapshot = harness.controller.snapshot();
         assert_eq!(snapshot.memory_availability, MemoryAvailability::Unverified);
-        assert_eq!(snapshot.memory_revision, 1);
+        assert_eq!(snapshot.memory_revision, combined(1));
         assert_eq!(
             snapshot.clear_current_block_reason,
             Some(ClearBlockReason::Storage)
         );
         let token_unverified = harness.controller.memory_scope_token();
-        assert_eq!(token_unverified.memory_revision, 1);
+        assert_eq!(token_unverified.memory_revision, combined(1));
         let MemoryViewOutcome::View(view) =
             harness.controller.request_memory_view(token_unverified)
         else {
@@ -9798,17 +11358,19 @@ mod tests {
             memory_revision,
             native_revision,
             resolution,
+            transfer_resolution,
         } = harness.controller.request_memory_recheck(token_unverified)
         else {
             panic!("recheck failed");
         };
         assert_eq!(memory_availability, MemoryAvailability::Ready);
-        assert_eq!(memory_revision, 2);
+        assert_eq!(memory_revision, combined(2));
         assert_eq!(native_revision, 2);
         assert_eq!(resolution, Some(MemoryResolution::Saved));
+        assert_eq!(transfer_resolution, None);
         let snapshot = harness.controller.snapshot();
         assert_eq!(snapshot.memory_availability, MemoryAvailability::Ready);
-        assert_eq!(snapshot.memory_revision, 2);
+        assert_eq!(snapshot.memory_revision, combined(2));
         assert_eq!(snapshot.clear_current_block_reason, None);
         let MemoryViewOutcome::View(view) = harness
             .controller
@@ -9819,7 +11381,7 @@ mod tests {
         assert!(view.core.is_empty());
         assert_eq!(view.corrected.len(), 1);
         assert_eq!(view.corrected[0].state, memory::MemoryState::Retracted);
-        assert_eq!(view.memory_revision, 2);
+        assert_eq!(view.memory_revision, combined(2));
     }
 
     #[test]
@@ -9832,7 +11394,7 @@ mod tests {
             harness.controller.request_memory_recheck(token),
             MemoryRecheckOutcome::Rechecked {
                 memory_availability: MemoryAvailability::Ready,
-                memory_revision: 1,
+                memory_revision: REV1,
                 ..
             }
         ));
@@ -9875,7 +11437,8 @@ mod tests {
         assert_eq!(other.entries.len(), 1);
         let snapshot = harness.controller.snapshot();
         assert_eq!(snapshot.memory_availability, MemoryAvailability::Ready);
-        assert_eq!(snapshot.memory_revision, 2);
+        // 清除转交区会推进其 revision（0 → 1），组合值保留该分量。
+        assert_eq!(snapshot.memory_revision, combined(2) | 1);
         assert!(snapshot.messages().is_empty());
         let MemoryViewOutcome::View(view) = harness
             .controller
@@ -9884,7 +11447,7 @@ mod tests {
             panic!("view failed");
         };
         assert!(view.core.is_empty());
-        assert_eq!(view.memory_revision, 2);
+        assert_eq!(view.memory_revision, combined(2) | 1);
 
         let snapshot = harness.controller.snapshot();
         let outcome = harness.controller.clear_with_scope_kind(
@@ -9952,7 +11515,7 @@ mod tests {
             .request_memory_detail(harness.controller.memory_scope_token(), Vec::new())
             .eq(&MemoryDetailOutcome::Detail {
                 token: harness.controller.memory_scope_token(),
-                memory_revision: 0,
+                memory_revision: 1,
                 entries: Vec::new(),
             }));
         assert!(matches!(
@@ -9970,7 +11533,7 @@ mod tests {
             harness.controller.request_memory_recheck(token),
             MemoryRecheckOutcome::Rechecked {
                 memory_availability: MemoryAvailability::Ready,
-                memory_revision: 1,
+                memory_revision: REV1,
                 ..
             }
         ));
@@ -10016,7 +11579,7 @@ mod tests {
             SwitchOutcome::Switched { role_id: 1 }
         );
         let snapshot = harness.controller.snapshot();
-        assert_eq!(snapshot.memory_revision, 1);
+        assert_eq!(snapshot.memory_revision, combined(1));
         assert_eq!(snapshot.native_revision, 1);
         assert_eq!(snapshot.memory_availability, MemoryAvailability::Ready);
         assert!(!format!("{snapshot:?}").contains("角色1记忆"));
@@ -10366,14 +11929,14 @@ mod tests {
             saved.controller.request_memory_recheck(token),
             MemoryRecheckOutcome::Rechecked {
                 memory_availability: MemoryAvailability::Ready,
-                memory_revision: 1,
+                memory_revision: REV1,
                 resolution: Some(MemoryResolution::Saved),
                 ..
             }
         ));
         let snapshot = saved.controller.snapshot();
         assert!(!snapshot.memory_proposal_pending);
-        assert_eq!(snapshot.memory_revision, 1);
+        assert_eq!(snapshot.memory_revision, combined(1));
         let MemoryViewOutcome::View(view) = saved
             .controller
             .request_memory_view(saved.controller.memory_scope_token())
@@ -10431,7 +11994,9 @@ mod tests {
             not_saved
                 .controller
                 .request_memory_proposal_save(token, vec![0]),
-            MemoryProposalSaveOutcome::Saved { memory_revision: 1 }
+            MemoryProposalSaveOutcome::Saved {
+                memory_revision: REV1
+            }
         );
         assert!(!not_saved.controller.snapshot().memory_proposal_pending);
     }
@@ -10639,7 +12204,7 @@ mod tests {
             harness.controller.request_memory_recheck(token),
             MemoryRecheckOutcome::Rechecked {
                 memory_availability: MemoryAvailability::Ready,
-                memory_revision: 1,
+                memory_revision: REV1,
                 ..
             }
         ));
@@ -10872,7 +12437,7 @@ mod tests {
             unverified.controller.request_memory_recheck(token),
             MemoryRecheckOutcome::Rechecked {
                 memory_availability: MemoryAvailability::Ready,
-                memory_revision: 1,
+                memory_revision: REV1,
                 ..
             }
         ));
@@ -10943,7 +12508,7 @@ mod tests {
             harness.controller.request_memory_recheck(token),
             MemoryRecheckOutcome::Rechecked {
                 memory_availability: MemoryAvailability::Ready,
-                memory_revision: 1,
+                memory_revision: REV1,
                 ..
             }
         ));
@@ -10969,7 +12534,9 @@ mod tests {
                 Some("现在喜欢喝绿茶饮品".to_string()),
                 Some("2026-12-31".to_string())
             ),
-            MemoryWriteOutcome::Updated { memory_revision: 2 }
+            MemoryWriteOutcome::Updated {
+                memory_revision: REV2
+            }
         );
         let during = harness
             .controller
@@ -11007,5 +12574,3493 @@ mod tests {
         );
         assert_eq!(new_send.attempt_id, 3);
         assert_eq!(harness.controller.snapshot().messages().len(), 3);
+    }
+
+    /// 角色 1 阿禾、2 小满、3 阿星、4 阿远；默认选中 selected。
+    fn transfer_state(selected: u64) -> SettingsState {
+        let mut summary = default_summary(selected, 1);
+        summary
+            .roles
+            .push(role(3, "阿星", Avatar::Star, Some(1), true, None));
+        summary
+            .roles
+            .push(role(4, "阿远", Avatar::Star, Some(1), true, None));
+        if let Some(service) = summary.services.iter_mut().find(|service| service.id == 1) {
+            service.role_count += 2;
+        }
+        summary.selected_role_id = selected;
+        summary.selected_role_prompt.clear();
+        SettingsState::Ok(summary)
+    }
+
+    /// 写入若干原生条目并返回快照；verified=false 用于来源不可确认条目。
+    fn seed_memory_entries(
+        harness: &Harness,
+        role_id: u64,
+        entries: &[(&str, &str, &[&str], bool)],
+    ) -> MemorySnapshot {
+        let mut anchors = BTreeMap::new();
+        let mut drafts = Vec::new();
+        let mut turns = Vec::new();
+        for (index, (title, body, tags, _)) in entries.iter().enumerate() {
+            let turn = index as u64 + 1;
+            turns.push(turn);
+            anchors.insert(
+                turn,
+                vec![
+                    SourceRef {
+                        turn_number: turn,
+                        message_id: turn * 2 - 1,
+                        fingerprint: 1,
+                    },
+                    SourceRef {
+                        turn_number: turn,
+                        message_id: turn * 2,
+                        fingerprint: 1,
+                    },
+                ],
+            );
+            drafts.push(MemoryProposalDraft::Add {
+                entry: memory::ProposedEntry {
+                    title: title.to_string(),
+                    body: body.to_string(),
+                    kind: MemoryKind::UserStatement,
+                    time: "现在".to_string(),
+                    participants: vec!["你".to_string()],
+                    tags: tags.iter().map(|tag| tag.to_string()).collect(),
+                    source_turns: vec![turn],
+                },
+            });
+        }
+        let selected: Vec<usize> = (0..entries.len()).collect();
+        let mut snapshot = memory::apply_proposal_selection(
+            &MemorySnapshot::empty(),
+            &drafts,
+            &selected,
+            &turns,
+            &anchors,
+            &memory_organize::source_label(&turns),
+            "2026-12-31T12:00:00Z",
+        )
+        .unwrap();
+        for (index, (_, _, _, verified)) in entries.iter().enumerate() {
+            snapshot.entries[index].source.verified = *verified;
+        }
+        assert!(
+            memory::validate_snapshot(&snapshot).is_ok(),
+            "seeded snapshot invalid"
+        );
+        assert_eq!(
+            harness.memory_store().commit(role_id, &snapshot),
+            MemoryCommit::Committed { memory_revision: 1 }
+        );
+        snapshot
+    }
+
+    /// 直接向目标转交区追加一个原生条目副本（用于构造分组/链路/隔离场景）。
+    fn seed_transfer_copy(
+        harness: &mut Harness,
+        from_role: (u64, &str),
+        to_role: (u64, &str),
+        entry: &MemoryEntry,
+        copy_id: &str,
+        batch_id: &str,
+    ) -> TransferSnapshot {
+        let from = TransferRole {
+            id: from_role.0,
+            name: from_role.1.to_string(),
+        };
+        let to = TransferRole {
+            id: to_role.0,
+            name: to_role.1.to_string(),
+        };
+        let to_id = to_role.0;
+        let at = "2026-12-31T12:00:00Z";
+        let batch = Batch {
+            from: &from,
+            to: &to,
+            at,
+            id: batch_id,
+        };
+        let existing = harness.controller.transfer_store.load(to_id).unwrap();
+        let pairs = vec![(TransferSource::Native(entry), copy_id.to_string())];
+        let rows = batch
+            .preview(&pairs, &existing.copies)
+            .expect("seed preview");
+        let copies = batch
+            .confirm(&rows, &pairs, &existing.copies)
+            .expect("seed confirm");
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .append(to_id, existing.revision, batch_id, copies),
+            MemoryCommit::Committed {
+                memory_revision: existing.revision + 1
+            }
+        );
+        harness.controller.transfer_store.load(to_id).unwrap()
+    }
+
+    fn transfer_view(harness: &mut Harness) -> MemoryView {
+        let token = harness.controller.memory_scope_token();
+        match harness.controller.request_memory_view(token) {
+            MemoryViewOutcome::View(view) => view,
+            other => panic!("view failed: {other:?}"),
+        }
+    }
+
+    fn preview_transfer(
+        harness: &mut Harness,
+        entry_ids: &[&str],
+        target_role_id: u64,
+    ) -> (MemoryScopeToken, TransferPreview) {
+        let token = harness.controller.memory_scope_token();
+        match harness.controller.request_memory_transfer_preview(
+            token,
+            entry_ids.iter().map(|id| id.to_string()).collect(),
+            target_role_id,
+        ) {
+            TransferPreviewOutcome::Preview(preview) => (token, preview),
+            other => panic!("transfer preview failed: {other:?}"),
+        }
+    }
+
+    fn confirm_transfer(
+        harness: &mut Harness,
+        token: MemoryScopeToken,
+        preview_id: u64,
+    ) -> TransferConfirmOutcome {
+        harness
+            .controller
+            .request_memory_transfer_confirm(token, preview_id)
+    }
+
+    fn discard_transfer(
+        harness: &mut Harness,
+        token: MemoryScopeToken,
+        target_role_id: Option<u64>,
+        preview_id: Option<u64>,
+    ) -> TransferDiscardOutcome {
+        harness
+            .controller
+            .request_memory_transfer_discard(token, target_role_id, preview_id)
+    }
+
+    fn transfer_file(harness: &Harness, role_id: u64) -> PathBuf {
+        harness
+            .chat_dir
+            .parent()
+            .unwrap()
+            .join("transfers")
+            .join(format!("role-{role_id}.json"))
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn transfer_candidates_targets_preview_confirm_and_dedupe() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            1,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(1);
+        let entry = seeded.entries[0].clone();
+        assert!(entry.transferable);
+        let token = harness.controller.memory_scope_token();
+        assert_eq!(token.memory_revision, combined(1));
+        assert_eq!(token.native_revision, 1);
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.transferable_count, 1);
+        assert!(view.transfer_groups.is_empty());
+        assert!(view.transfer_corrected.is_empty());
+        assert_eq!(view.transfer_revision, 0);
+
+        let TransferCandidatesOutcome::Candidates {
+            token: candidate_token,
+            memory_revision,
+            native_revision,
+            candidates,
+        } = harness.controller.request_memory_transfer_candidates(token)
+        else {
+            panic!("candidates failed");
+        };
+        assert_eq!(candidate_token, token);
+        assert_eq!(memory_revision, combined(1));
+        assert_eq!(native_revision, 1);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].entry.id, entry.id);
+        assert!(candidates[0].origin.is_none());
+
+        let TransferTargetsOutcome::Targets { targets, .. } = harness
+            .controller
+            .request_memory_transfer_targets(token, vec![entry.id.clone()])
+        else {
+            panic!("targets failed");
+        };
+        assert!(targets.iter().all(|target| target.role_id != 1));
+        let xiaoman = targets
+            .iter()
+            .find(|target| target.role_id == 2)
+            .expect("role 2 target");
+        assert_eq!(xiaoman.name, "小满");
+        assert_eq!(xiaoman.avatar, Avatar::Leaf);
+        assert_eq!(xiaoman.service_category, Some(ServiceCategory::Official));
+        let mina = targets
+            .iter()
+            .find(|target| target.role_id == 0)
+            .expect("unconfigured role target");
+        assert_eq!(mina.service_category, None);
+
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_targets(token, Vec::new()),
+            TransferTargetsOutcome::InvalidSelection
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_targets(token, vec![entry.id.clone(), entry.id.clone()]),
+            TransferTargetsOutcome::InvalidSelection
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_targets(token, vec!["m_99".to_string()]),
+            TransferTargetsOutcome::InvalidSelection
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_preview(token, vec![entry.id.clone()], 1),
+            TransferPreviewOutcome::Rejected(TransferPreviewRejection::TargetInvalid)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_preview(token, vec![entry.id.clone()], 99),
+            TransferPreviewOutcome::Rejected(TransferPreviewRejection::TargetInvalid)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_preview(token, Vec::new(), 2),
+            TransferPreviewOutcome::Rejected(TransferPreviewRejection::InvalidSelection)
+        );
+
+        let sends_before = harness.sends().len();
+        let (preview_token, preview) = preview_transfer(&mut harness, &[&entry.id], 2);
+        assert_eq!(harness.sends().len(), sends_before);
+        assert_eq!(preview.token, token);
+        assert_eq!(preview.source_role_id, 1);
+        assert_eq!(preview.source_role_name, "阿禾");
+        assert_eq!(preview.target_role_id, 2);
+        assert_eq!(preview.target_role_name, "小满");
+        assert_eq!(preview.target_avatar, Avatar::Leaf);
+        assert_eq!(preview.target_service, Some(ServiceCategory::Official));
+        assert_eq!(preview.new_count, 1);
+        assert_eq!(preview.duplicate_count, 0);
+        assert!(!preview.all_duplicates);
+        assert!(!preview.any_unverified);
+        assert!(!preview.any_different_route);
+        assert_eq!(preview.items.len(), 1);
+        assert_eq!(preview.items[0].source_title, "公园散步");
+        assert!(preview.items[0].source_verified);
+        assert!(preview.items[0].duplicate.is_none());
+        assert!(preview.items[0].markdown.contains("# 公园散步"));
+        assert!(preview.items[0]
+            .markdown
+            .contains("来自角色『阿禾』的记忆（迁移）"));
+        assert!(preview.items[0]
+            .markdown
+            .contains("独立副本，本角色没有亲历"));
+        assert!(preview.transferred_at.ends_with('Z'));
+        assert!(harness
+            .controller
+            .transfer_store
+            .load(2)
+            .unwrap()
+            .copies
+            .is_empty());
+        match harness.memory_store().load(2) {
+            MemoryLoad::Ready(snapshot) => assert_eq!(snapshot.memory_revision, 0),
+            other => panic!("target memory load failed: {other:?}"),
+        }
+
+        let outcome = confirm_transfer(&mut harness, preview_token, preview.preview_id);
+        assert_eq!(
+            outcome,
+            TransferConfirmOutcome::Committed {
+                target_role_id: 2,
+                target_role_name: "小满".to_string(),
+                count: 1,
+            }
+        );
+        assert_eq!(harness.controller.selected_role_id, 1);
+        let target_snapshot = harness.controller.transfer_store.load(2).unwrap();
+        assert_eq!(target_snapshot.revision, 1);
+        assert_eq!(target_snapshot.copies.len(), 1);
+        let copy = &target_snapshot.copies[0];
+        assert_ne!(copy.entry.id, entry.id);
+        assert!(copy.entry.id.starts_with("t_"));
+        assert_eq!(copy.entry.title, entry.title);
+        assert_eq!(copy.entry.body, entry.body);
+        assert_eq!(copy.entry.kind, entry.kind);
+        assert_eq!(copy.entry.state, MemoryState::Current);
+        assert_eq!(copy.entry.tags, entry.tags);
+        assert_eq!(copy.entry.source.verified, entry.source.verified);
+        assert_eq!(copy.entry.source.label, "来自角色『阿禾』的记忆（迁移）");
+        assert!(copy.entry.source.refs.is_empty());
+        assert_eq!(copy.origin.original_role.name, "阿禾");
+        assert_eq!(copy.origin.transferred_from.name, "阿禾");
+        assert_eq!(copy.origin.transferred_at, preview.transferred_at);
+        assert_eq!(copy.origin.chain.len(), 1);
+        assert_eq!(copy.origin.chain[0].transferred_at, preview.transferred_at);
+        let batch_id = copy.origin.chain[0].batch_id.clone();
+        assert!(!batch_id.is_empty());
+        assert!(!format!("{preview:?}").contains(&batch_id));
+        assert!(!format!("{preview:?}").contains(&copy.entry.id));
+        let source_after = match harness.memory_store().load(1) {
+            MemoryLoad::Ready(snapshot) => snapshot,
+            other => panic!("source memory load failed: {other:?}"),
+        };
+        assert_eq!(source_after.memory_revision, 1);
+        assert_eq!(source_after.entries.len(), 1);
+        assert_eq!(source_after.entries[0], entry);
+        match harness.memory_store().load(2) {
+            MemoryLoad::Ready(snapshot) => {
+                assert_eq!(snapshot.memory_revision, 0);
+                assert!(snapshot.entries.is_empty());
+            }
+            other => panic!("target memory load failed: {other:?}"),
+        }
+
+        // 目标页：独立副本分组展示，不并入原生列表。
+        assert_eq!(
+            switch_to(&mut harness, 2, default_state(2, 2)),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.memory_availability, MemoryAvailability::Ready);
+        assert_eq!(view.native_revision, 0);
+        assert_eq!(view.transfer_revision, 1);
+        assert_eq!(view.memory_revision, 1);
+        assert!(view.core.is_empty());
+        assert_eq!(view.transferable_count, 1);
+        assert_eq!(view.pending_transfer_in, None);
+        assert!(view.pending_transfers_out.is_empty());
+        assert_eq!(view.transfer_groups.len(), 1);
+        let group = &view.transfer_groups[0];
+        assert_eq!(group.key, batch_id);
+        assert_eq!(group.label, "来自角色『阿禾』的记忆（迁移）");
+        assert!(!group.label.contains(&batch_id));
+        assert_eq!(group.copies.len(), 1);
+        let copy_view = &group.copies[0];
+        assert!(copy_view.origin_valid);
+        assert_eq!(copy_view.entry.scope, MemoryScope::Transfer);
+        assert_eq!(
+            copy_view.entry.source_label,
+            "来自角色『阿禾』的记忆（迁移）"
+        );
+        assert_eq!(copy_view.entry.title, "公园散步");
+        assert_eq!(copy_view.entry.body, "周末在公园散步很放松。");
+        assert!(copy_view.entry.transferable);
+        assert_eq!(copy_view.origin.label, "来自角色『阿禾』的记忆（迁移）");
+        assert!(copy_view.origin.readable.contains("原角色：阿禾"));
+        assert!(copy_view.origin.readable.contains("阿禾 → 小满"));
+        assert!(copy_view
+            .origin
+            .readable
+            .contains("独立副本，本角色没有亲历"));
+        assert_eq!(copy_view.origin.chain.len(), 1);
+        assert_eq!(copy_view.origin.chain[0].from_role_name, "阿禾");
+        assert_eq!(copy_view.origin.chain[0].to_role_name, "小满");
+        assert_eq!(copy_view.origin.chain[0].attribution, "转交");
+        assert_eq!(copy_view.origin.original_role_name, "阿禾");
+        assert_eq!(copy_view.origin.transferred_from_name, "阿禾");
+        assert_eq!(copy_view.origin.original_source_verified, true);
+        assert!(!copy_view.origin.readable.contains(&batch_id));
+        assert!(!copy_view.origin.readable.contains(&copy.entry.id));
+
+        // 同一源→目标再次转交：全部已存在仍返回 Preview（禁用确认），确认报 NothingToTransfer。
+        assert_eq!(
+            switch_to(&mut harness, 1, default_state(1, 3)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        let (dup_token, dup_preview) = preview_transfer(&mut harness, &[&entry.id], 2);
+        assert!(dup_preview.all_duplicates);
+        assert_eq!(dup_preview.new_count, 0);
+        assert_eq!(dup_preview.duplicate_count, 1);
+        assert_eq!(
+            dup_preview.items[0].duplicate,
+            Some(TransferDuplicateView {
+                different_route: false
+            })
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, dup_token, dup_preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NothingToTransfer)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, dup_token, dup_preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(2)
+                .unwrap()
+                .copies
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn transfer_confirm_keeps_target_native_updates_and_rejects_stale_sources() {
+        // 目标原生记忆更新不中止转交；目标转交区 revision 与组合值保留两侧分量。
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            1,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(1);
+        let entry = seeded.entries[0].clone();
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 2);
+        // 预览后目标原生更新 + 目标转交区新增其他来源副本（revision 变化、所选去重不变）仍可继续。
+        let other =
+            seed_memory_entries(&harness, 3, &[("早睡", "习惯早睡早起。", &["早睡"], true)]);
+        seed_transfer_copy(
+            &mut harness,
+            (3, "阿星"),
+            (2, "小满"),
+            &other.entries[0],
+            "t_x1",
+            "batch-x",
+        );
+        seed_memory_entries(
+            &harness,
+            2,
+            &[("乌龙茶", "喜欢喝乌龙茶饮品。", &["饮品"], true)],
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Committed {
+                target_role_id: 2,
+                target_role_name: "小满".to_string(),
+                count: 1,
+            }
+        );
+        assert_eq!(
+            switch_to(&mut harness, 2, default_state(2, 2)),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.memory_availability, MemoryAvailability::Ready);
+        assert_eq!(view.native_revision, 1);
+        assert_eq!(view.transfer_revision, 2);
+        assert_eq!(view.memory_revision, combined(1) | 2);
+        assert_eq!(view.core.len(), 1);
+        assert_eq!(view.core[0].title, "乌龙茶");
+        assert_eq!(view.transfer_groups.len(), 2);
+        assert!(view
+            .transfer_groups
+            .iter()
+            .any(|group| group.copies[0].origin.original_role_name == "阿星"));
+        assert!(view
+            .transfer_groups
+            .iter()
+            .any(|group| group.copies[0].origin.original_role_name == "阿禾"));
+        assert_eq!(view.transferable_count, 3);
+
+        // 源变更后，即使以当前令牌确认旧预览也判 SourceChanged 并清理。
+        assert_eq!(
+            switch_to(&mut harness, 1, default_state(1, 3)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        let (old_token, old_preview) = preview_transfer(&mut harness, &[&entry.id], 2);
+        let updated = harness.controller.request_memory_correct(
+            old_token,
+            entry.id.clone(),
+            UserCorrectionAction::Changed,
+            Some("现在只在公园散步十分钟。".to_string()),
+            Some("2026-12-31".to_string()),
+        );
+        assert!(matches!(updated, MemoryWriteOutcome::Updated { .. }));
+        let current_token = harness.controller.memory_scope_token();
+        assert_eq!(
+            confirm_transfer(&mut harness, current_token, old_preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::SourceChanged)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, current_token, old_preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(2)
+                .unwrap()
+                .copies
+                .len(),
+            2
+        );
+        // 源角色改名后，即使令牌/记忆未变也判 SourceChanged 并清理预览。
+        let TransferCandidatesOutcome::Candidates { candidates, .. } = harness
+            .controller
+            .request_memory_transfer_candidates(harness.controller.memory_scope_token())
+        else {
+            panic!("candidates failed");
+        };
+        let current_id = candidates[0].entry.id.clone();
+        let (rename_token, rename_preview) = preview_transfer(&mut harness, &[&current_id], 2);
+        if let SettingsState::Ok(summary) = &mut harness.controller.settings_state {
+            let source_role = summary
+                .roles
+                .iter_mut()
+                .find(|role| role.id == 1)
+                .expect("role 1");
+            source_role.name = "阿禾二号".to_string();
+        }
+        assert_eq!(
+            confirm_transfer(&mut harness, rename_token, rename_preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::SourceChanged)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(2)
+                .unwrap()
+                .copies
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn transfer_groups_mixed_batch_uses_common_direct_source_label() {
+        let mut harness = Harness::new(transfer_state(1)).load();
+        let b = seed_memory_entries(
+            &harness,
+            1,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        )
+        .entries[0]
+            .clone();
+        let a = seed_memory_entries(
+            &harness,
+            2,
+            &[("乌龙茶", "喜欢喝乌龙茶饮品。", &["饮品"], true)],
+        )
+        .entries[0]
+            .clone();
+        let c = seed_memory_entries(&harness, 3, &[("早睡", "习惯早睡早起。", &["早睡"], true)])
+            .entries[0]
+            .clone();
+        seed_transfer_copy(
+            &mut harness,
+            (2, "小满"),
+            (1, "阿禾"),
+            &a,
+            "t_a1",
+            "batch-a",
+        );
+        seed_transfer_copy(
+            &mut harness,
+            (3, "阿星"),
+            (1, "阿禾"),
+            &c,
+            "t_c1",
+            "batch-c",
+        );
+        harness.controller.reload_memory_state(1);
+
+        let (token, preview) = preview_transfer(&mut harness, &[&b.id, "t_a1", "t_c1"], 4);
+        assert_eq!(preview.source_role_name, "阿禾");
+        assert_eq!(preview.target_role_name, "阿远");
+        assert_eq!(preview.new_count, 3);
+        assert_eq!(preview.items.len(), 3);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Committed {
+                target_role_id: 4,
+                target_role_name: "阿远".to_string(),
+                count: 3,
+            }
+        );
+        assert_eq!(
+            switch_to(&mut harness, 4, transfer_state(4)),
+            SwitchOutcome::Switched { role_id: 4 }
+        );
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.transfer_groups.len(), 1);
+        let group = &view.transfer_groups[0];
+        assert_eq!(group.label, "来自角色『阿禾』的记忆（迁移）");
+        assert!(!group.label.contains("小满"));
+        assert!(!group.label.contains("阿星"));
+        assert_eq!(group.copies.len(), 3);
+        let snapshot = harness.controller.transfer_store.load(4).unwrap();
+        let batch_id = snapshot.copies[0]
+            .origin
+            .chain
+            .last()
+            .unwrap()
+            .batch_id
+            .clone();
+        assert_eq!(group.key, batch_id);
+        assert!(snapshot
+            .copies
+            .iter()
+            .all(|copy| copy.origin.chain.last().unwrap().batch_id == batch_id));
+        assert!(group.copies.iter().all(|copy| copy.origin_valid));
+        // 三条副本链各不相同：B 原生、A→B、C→B 再同批转给 D。
+        let from_b = group
+            .copies
+            .iter()
+            .find(|copy| copy.origin.original_role_name == "阿禾")
+            .expect("native B origin");
+        assert_eq!(from_b.origin.chain.len(), 1);
+        assert_eq!(from_b.origin.chain[0].from_role_name, "阿禾");
+        assert_eq!(from_b.origin.chain[0].to_role_name, "阿远");
+        assert_eq!(from_b.origin.label, "来自角色『阿禾』的记忆（迁移）");
+        let from_a = group
+            .copies
+            .iter()
+            .find(|copy| copy.origin.original_role_name == "小满")
+            .expect("A→B origin");
+        assert_eq!(from_a.origin.chain.len(), 2);
+        assert_eq!(from_a.origin.chain[0].from_role_name, "小满");
+        assert_eq!(from_a.origin.chain[0].to_role_name, "阿禾");
+        assert_eq!(from_a.origin.chain[1].from_role_name, "阿禾");
+        assert_eq!(from_a.origin.chain[1].to_role_name, "阿远");
+        assert_eq!(from_a.origin.transferred_from_name, "阿禾");
+        assert!(from_a
+            .origin
+            .label
+            .contains("来自角色『小满』的记忆（迁移；经角色『阿禾』转交）"));
+        assert!(from_a.origin.readable.contains("小满 → 阿禾"));
+        assert!(from_a.origin.readable.contains("阿禾 → 阿远"));
+        let from_c = group
+            .copies
+            .iter()
+            .find(|copy| copy.origin.original_role_name == "阿星")
+            .expect("C→B origin");
+        assert_eq!(from_c.origin.chain.len(), 2);
+        assert_eq!(from_c.origin.chain[0].from_role_name, "阿星");
+        assert_eq!(from_c.origin.chain[1].to_role_name, "阿远");
+        assert!(from_c
+            .origin
+            .label
+            .contains("来自角色『阿星』的记忆（迁移；经角色『阿禾』转交）"));
+        // 同批但每条仍各自显示实际链，不使用首条链概括。
+        assert_ne!(from_a.origin.label, from_b.origin.label);
+        assert_ne!(from_c.origin.label, from_b.origin.label);
+        assert!(group
+            .copies
+            .iter()
+            .all(|copy| !copy.origin.readable.contains(&batch_id)));
+    }
+
+    #[test]
+    fn transfer_groups_keep_batches_and_same_name_chains_separate() {
+        let mut harness = Harness::new(transfer_state(1)).load();
+        let xiaoman = seed_memory_entries(
+            &harness,
+            2,
+            &[
+                ("乌龙茶", "喜欢喝乌龙茶饮品。", &["饮品"], true),
+                ("早睡", "习惯早睡早起。", &["早睡"], true),
+            ],
+        );
+        // 同链（小满→阿禾）两个批次：各自成组、不合并、不丢项。
+        seed_transfer_copy(
+            &mut harness,
+            (2, "小满"),
+            (1, "阿禾"),
+            &xiaoman.entries[0],
+            "t_m1",
+            "batch-one",
+        );
+        seed_transfer_copy(
+            &mut harness,
+            (2, "小满"),
+            (1, "阿禾"),
+            &xiaoman.entries[1],
+            "t_m2",
+            "batch-two",
+        );
+        // 同名角色（另一角色 id=4，名「小满」）的链标签相同但来源不同：仍各自成组。
+        let other =
+            seed_memory_entries(&harness, 4, &[("散步", "傍晚喜欢散步。", &["散步"], true)]);
+        seed_transfer_copy(
+            &mut harness,
+            (4, "小满"),
+            (1, "阿禾"),
+            &other.entries[0],
+            "t_o1",
+            "batch-other",
+        );
+        harness.controller.reload_memory_state(1);
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.transfer_groups.len(), 3);
+        let keys: Vec<&str> = view
+            .transfer_groups
+            .iter()
+            .map(|group| group.key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["batch-one", "batch-two", "batch-other"]);
+        assert!(view
+            .transfer_groups
+            .iter()
+            .all(|group| group.label == "来自角色『小满』的记忆（迁移）"));
+        assert!(view
+            .transfer_groups
+            .iter()
+            .all(|group| group.copies.len() == 1));
+        assert_eq!(view.transfer_groups[0].copies[0].entry.title, "乌龙茶");
+        assert_eq!(view.transfer_groups[1].copies[0].entry.title, "早睡");
+        assert_eq!(view.transfer_groups[2].copies[0].entry.title, "散步");
+        // 同名不同链：链的原始角色 id 不同（角色名快照相同），不合并。
+        assert_eq!(
+            view.transfer_groups[0].copies[0].origin.original_role_name,
+            "小满"
+        );
+        assert_eq!(
+            view.transfer_groups[2].copies[0].origin.original_role_name,
+            "小满"
+        );
+        let snapshot = harness.controller.transfer_store.load(1).unwrap();
+        assert_eq!(snapshot.copies[0].origin.original_role.id, 2);
+        assert_eq!(snapshot.copies[2].origin.original_role.id, 4);
+    }
+
+    #[test]
+    fn transfer_chain_continues_to_third_role_with_readable_chain_in_request() {
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Committed {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        // B 收到 A 的副本，可继续转交；目标不得是链上角色（A 或 B）。
+        assert_eq!(
+            switch_to(&mut harness, 1, transfer_state(1)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.memory_availability, MemoryAvailability::Ready);
+        assert_eq!(view.memory_revision, 1);
+        assert_eq!(view.native_revision, 0);
+        assert_eq!(view.transfer_revision, 1);
+        assert_eq!(view.transfer_groups.len(), 1);
+        let received_id = view.transfer_groups[0].copies[0].entry.id.clone();
+        let TransferCandidatesOutcome::Candidates { candidates, .. } = harness
+            .controller
+            .request_memory_transfer_candidates(harness.controller.memory_scope_token())
+        else {
+            panic!("candidates failed");
+        };
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].entry.id, received_id);
+        assert_eq!(
+            candidates[0].origin.as_ref().unwrap().original_role_name,
+            "小满"
+        );
+        let target_token = harness.controller.memory_scope_token();
+        let TransferTargetsOutcome::Targets { targets, .. } = harness
+            .controller
+            .request_memory_transfer_targets(target_token, vec![received_id.clone()])
+        else {
+            panic!("targets failed");
+        };
+        assert!(targets
+            .iter()
+            .all(|target| target.role_id != 1 && target.role_id != 2));
+        assert!(targets
+            .iter()
+            .any(|target| target.role_id == 3 && target.name == "阿星"));
+        let (token2, preview2) = preview_transfer(&mut harness, &[&received_id], 3);
+        assert!(preview2.items[0]
+            .markdown
+            .contains("来自角色『小满』的记忆（迁移；经角色『阿禾』转交）"));
+        assert!(preview2.items[0].markdown.contains("小满 → 阿禾"));
+        assert_eq!(
+            confirm_transfer(&mut harness, token2, preview2.preview_id),
+            TransferConfirmOutcome::Committed {
+                target_role_id: 3,
+                target_role_name: "阿星".to_string(),
+                count: 1,
+            }
+        );
+        // C 的视图：独立副本、完整可读链；每条副本保留各自实际链。
+        assert_eq!(
+            switch_to(&mut harness, 3, transfer_state(3)),
+            SwitchOutcome::Switched { role_id: 3 }
+        );
+        let view3 = transfer_view(&mut harness);
+        assert_eq!(view3.memory_revision, 1);
+        assert_eq!(view3.transfer_revision, 1);
+        assert_eq!(view3.transfer_groups.len(), 1);
+        let group = &view3.transfer_groups[0];
+        // 组标题用本批共同直接来源的中性标题；每条副本的 entry.source_label/origin 仍是实际完整链。
+        assert_eq!(group.label, "来自角色『阿禾』的记忆（迁移）");
+        assert_eq!(group.copies.len(), 1);
+        let copy = &group.copies[0];
+        assert!(copy.origin_valid);
+        assert_eq!(copy.entry.scope, MemoryScope::Transfer);
+        assert_eq!(
+            copy.entry.source_label,
+            "来自角色『小满』的记忆（迁移；经角色『阿禾』转交）"
+        );
+        assert_eq!(copy.entry.title, "公园散步");
+        assert_eq!(copy.entry.body, "周末在公园散步很放松。");
+        assert!(copy.entry.transferable);
+        assert_eq!(copy.origin.original_role_name, "小满");
+        assert_eq!(copy.origin.transferred_from_name, "阿禾");
+        assert!(copy.origin.original_source_verified);
+        assert_eq!(copy.origin.chain.len(), 2);
+        assert_eq!(copy.origin.chain[0].from_role_name, "小满");
+        assert_eq!(copy.origin.chain[0].to_role_name, "阿禾");
+        assert_eq!(copy.origin.chain[0].attribution, "转交");
+        assert_eq!(copy.origin.chain[1].from_role_name, "阿禾");
+        assert_eq!(copy.origin.chain[1].to_role_name, "阿星");
+        assert_eq!(copy.origin.chain[1].attribution, "转交");
+        assert!(copy.origin.readable.contains("原角色：小满"));
+        assert!(copy.origin.readable.contains("直接来源：阿禾"));
+        assert!(copy.origin.readable.contains("小满 → 阿禾"));
+        assert!(copy.origin.readable.contains("阿禾 → 阿星"));
+        assert!(copy.origin.readable.contains("独立副本，本角色没有亲历"));
+        let snapshot = harness.controller.transfer_store.load(3).unwrap();
+        let record = &snapshot.copies[0];
+        let batch_b = record.origin.chain[0].batch_id.clone();
+        let batch_c = record.origin.chain[1].batch_id.clone();
+        assert_ne!(batch_b, batch_c);
+        assert!(!copy.origin.readable.contains(&batch_b));
+        assert!(!copy.origin.readable.contains(&batch_c));
+        assert!(!copy.origin.label.contains(&batch_b));
+
+        // 目标请求体与 #26 记录：同一选取包含归属头、完整可读链与边界声明。
+        let send = send_complete(&mut harness, "周末", "好的");
+        assert!(send
+            .request_body
+            .contains("来自角色『小满』的记忆（迁移；经角色『阿禾』转交）"));
+        assert!(send.request_body.contains("原角色：小满"));
+        assert!(send.request_body.contains("小满 → 阿禾"));
+        assert!(send.request_body.contains("阿禾 → 阿星"));
+        assert!(send.request_body.contains("独立副本，本角色没有亲历"));
+        assert!(!send.request_body.contains(&record.entry.id));
+        assert!(!send.request_body.contains(&batch_b));
+        assert!(!send.request_body.contains(&batch_c));
+        assert!(!send.request_body.contains("role_ref"));
+        let detail = harness.controller.request_detail(send.request_id).unwrap();
+        let content = detail.content.as_ref().unwrap();
+        assert_eq!(content.memory_status, context_selection::Status::Included);
+        assert!(content.memory.join("\n").contains("小满 → 阿禾"));
+        assert!(content
+            .memory
+            .join("\n")
+            .contains("独立副本，本角色没有亲历"));
+
+        // 目标原生整理请求不读取、不携带转交区副本。
+        let organize = match harness
+            .controller
+            .request_memory_organize_preview(harness.controller.memory_scope_token())
+        {
+            MemoryOrganizePreviewOutcome::Preview(preview) => preview,
+            other => panic!("organize preview failed: {other:?}"),
+        };
+        assert!(!organize.request_body.contains("周末在公园散步很放松"));
+        assert!(!organize.request_body.contains("独立副本，本角色没有亲历"));
+        assert!(!organize.request_body.contains("来自角色『小满』"));
+        let organize_request = match harness.controller.request_memory_organize_start(
+            harness.controller.memory_scope_token(),
+            organize.preview_id,
+        ) {
+            MemoryOrganizeStartOutcome::Started { request_id } => request_id,
+            other => panic!("organize start failed: {other:?}"),
+        };
+        let organize_send = harness.last_send();
+        assert_eq!(organize_send.request_id, organize_request);
+        assert!(!organize_send.request_body.contains("周末在公园散步很放松"));
+        assert!(!organize_send
+            .request_body
+            .contains("独立副本，本角色没有亲历"));
+        let extraction = harness.controller.request_memory_extraction_detail(
+            organize_request,
+            harness.controller.request_scope_token(),
+        );
+        let record = extraction.record.expect("organize extraction record");
+        let record_body = record.body.unwrap_or_default();
+        assert!(!record_body.contains("周末在公园散步很放松"));
+        assert!(!record_body.contains("独立副本，本角色没有亲历"));
+    }
+
+    #[test]
+    fn transfer_unverified_source_is_previewed_but_never_fact_at_target() {
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let source = seed_memory_entries(
+            &harness,
+            1,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        seed_transfer_copy(
+            &mut harness,
+            (1, "阿禾"),
+            (2, "小满"),
+            &source.entries[0],
+            "t_u1",
+            "batch-u",
+        );
+        // 把目标副本改为来源不可确认（合法链：original_source_verified == source.verified）。
+        let path = transfer_file(&harness, 2);
+        let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["copies"][0]["entry"]["source"]["verified"] = Value::Bool(false);
+        value["copies"][0]["origin"]["original_source_verified"] = Value::Bool(false);
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        harness.controller.reload_memory_state(2);
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.memory_availability, MemoryAvailability::Ready);
+        assert_eq!(view.transfer_groups.len(), 1);
+        let copy = &view.transfer_groups[0].copies[0];
+        assert!(copy.origin_valid);
+        assert!(!copy.entry.source_verified);
+        assert!(!copy.origin.original_source_verified);
+        assert_eq!(view.transferable_count, 1);
+        // 目标请求：#32 不把来源不可确认的迁移副本当事实；#26 记来源无法确认。
+        let send = send_complete(&mut harness, "周末", "好的");
+        assert!(!send.request_body.contains("周末在公园散步很放松"));
+        let detail = harness.controller.request_detail(send.request_id).unwrap();
+        let content = detail.content.as_ref().unwrap();
+        assert!(content.memory.is_empty());
+        assert!(content.unselected.iter().any(|item| {
+            item.source == crate::chat::context_selection::Omitted::Memory { count: 1 }
+                && item.reason == crate::chat::context_selection::Reason::Unverified
+        }));
+        // 继续转交预览保留来源不可确认提示与非事实标记。
+        let (preview_token, preview) = preview_transfer(&mut harness, &["t_u1"], 3);
+        assert!(preview.any_unverified);
+        assert!(!preview.items[0].source_verified);
+        assert!(preview.items[0]
+            .markdown
+            .contains("来源可确认：否；来源不可确认；目标不会把它当作事实"));
+        assert_eq!(
+            confirm_transfer(&mut harness, preview_token, preview.preview_id),
+            TransferConfirmOutcome::Committed {
+                target_role_id: 3,
+                target_role_name: "阿星".to_string(),
+                count: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn transfer_copy_correction_faults_and_native_isolation() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        seed_memory_entries(&harness, 1, &[("早睡", "习惯早睡早起。", &["早睡"], true)]);
+        let source = seed_memory_entries(
+            &harness,
+            2,
+            &[("乌龙茶", "喜欢喝乌龙茶饮品。", &["饮品"], true)],
+        );
+        seed_transfer_copy(
+            &mut harness,
+            (2, "小满"),
+            (1, "阿禾"),
+            &source.entries[0],
+            "t_m1",
+            "batch-original",
+        );
+        harness.controller.reload_memory_state(1);
+        let token = harness.controller.memory_scope_token();
+        assert_eq!(token.native_revision, 1);
+        assert_eq!(token.memory_revision, combined(1) | 1);
+        let before_file = fs::read(transfer_file(&harness, 1)).unwrap();
+
+        // 确定未写入：NotCommitted → Rejected(Storage)，不改原生/转交、不记 pending。
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Write));
+        assert_eq!(
+            harness.controller.request_memory_correct(
+                token,
+                "t_m1".to_string(),
+                UserCorrectionAction::Changed,
+                Some("现在喜欢喝绿茶饮品。".to_string()),
+                Some("2026-12-31".to_string())
+            ),
+            MemoryWriteOutcome::Rejected(MemoryWriteRejection::Storage)
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        assert_eq!(fs::read(transfer_file(&harness, 1)).unwrap(), before_file);
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.memory_availability, MemoryAvailability::Ready);
+        assert_eq!(view.transfer_groups.len(), 1);
+        assert_eq!(view.transfer_groups[0].copies.len(), 1);
+        assert_eq!(view.pending_transfer_in, None);
+
+        // 结果不明：Unknown → PendingVerification + 目标锁 + Unverified(base)；原生不变。
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        let pending_token = harness.controller.memory_scope_token();
+        assert_eq!(
+            harness.controller.request_memory_correct(
+                pending_token,
+                "t_m1".to_string(),
+                UserCorrectionAction::Changed,
+                Some("现在喜欢喝绿茶饮品。".to_string()),
+                Some("2026-12-31".to_string())
+            ),
+            MemoryWriteOutcome::PendingVerification
+        );
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Recheck));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.memory_availability, MemoryAvailability::Unverified);
+        assert_eq!(snapshot.memory_revision, combined(1) | 1);
+        assert_eq!(snapshot.native_revision, 1);
+        match harness.memory_store().load(1) {
+            MemoryLoad::Ready(snapshot) => {
+                assert_eq!(snapshot.memory_revision, 1);
+                assert_eq!(snapshot.entries.len(), 1);
+                assert_eq!(snapshot.entries[0].title, "早睡");
+            }
+            other => panic!("native load failed: {other:?}"),
+        }
+        let unverified_token = harness.controller.memory_scope_token();
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.memory_availability, MemoryAvailability::Unverified);
+        assert!(view.core.is_empty());
+        assert!(view.transfer_groups.is_empty());
+        assert_eq!(view.transferable_count, 0);
+        let pending = view.pending_transfer_in.expect("pending in");
+        assert!(pending.is_correction);
+        assert_eq!(pending.source_role_id, 1);
+        assert_eq!(pending.target_role_id, 1);
+        assert_eq!(pending.count, 1);
+        assert!(view.pending_transfers_out.is_empty());
+        assert_eq!(view.transfer_revision, 1);
+        assert_eq!(
+            harness.controller.request_memory_correct(
+                unverified_token,
+                "t_m1".to_string(),
+                UserCorrectionAction::Remove,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::Unverified
+        );
+        assert_eq!(
+            harness.controller.request_memory_correct(
+                unverified_token,
+                "m_0".to_string(),
+                UserCorrectionAction::Mistaken,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::Unverified
+        );
+        // 重查仍结果不明：保持 pending、Unverified、对应字段 None。
+        assert!(matches!(
+            harness.controller.request_memory_recheck(unverified_token),
+            MemoryRecheckOutcome::Rechecked {
+                memory_availability: MemoryAvailability::Unverified,
+                memory_revision,
+                native_revision: 1,
+                resolution: None,
+                transfer_resolution: None,
+            } if memory_revision == combined(1) | 1
+        ));
+        // 回退到未提交状态：recheck → NotSaved，旧副本保持，不产生新版本/取代关系。
+        fs::write(transfer_file(&harness, 1), &before_file).unwrap();
+        harness.controller.transfer_store.set_fault_for_test(None);
+        let MemoryRecheckOutcome::Rechecked {
+            memory_availability,
+            memory_revision,
+            native_revision,
+            resolution,
+            transfer_resolution,
+        } = harness.controller.request_memory_recheck(unverified_token)
+        else {
+            panic!("recheck failed");
+        };
+        assert_eq!(memory_availability, MemoryAvailability::Ready);
+        assert_eq!(memory_revision, combined(1) | 1);
+        assert_eq!(native_revision, 1);
+        assert_eq!(resolution, None);
+        assert_eq!(transfer_resolution, Some(MemoryResolution::NotSaved));
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.transfer_revision, 1);
+        assert_eq!(view.transfer_groups.len(), 1);
+        assert_eq!(view.transfer_groups[0].copies.len(), 1);
+        assert_eq!(view.transfer_groups[0].copies[0].entry.title, "乌龙茶");
+        assert!(view.transfer_corrected.is_empty());
+        assert_eq!(view.pending_transfer_in, None);
+
+        // 再次纠正并确认写入：recheck → Saved，产生新 current 与取代关系，旧 past 不再候选。
+        let token2 = harness.controller.memory_scope_token();
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            harness.controller.request_memory_correct(
+                token2,
+                "t_m1".to_string(),
+                UserCorrectionAction::Changed,
+                Some("现在喜欢喝绿茶饮品。".to_string()),
+                Some("2026-12-31".to_string())
+            ),
+            MemoryWriteOutcome::PendingVerification
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        let pending_token = harness.controller.memory_scope_token();
+        let MemoryRecheckOutcome::Rechecked {
+            memory_availability,
+            memory_revision,
+            native_revision,
+            resolution,
+            transfer_resolution,
+        } = harness.controller.request_memory_recheck(pending_token)
+        else {
+            panic!("recheck failed");
+        };
+        assert_eq!(memory_availability, MemoryAvailability::Ready);
+        assert_eq!(native_revision, 1);
+        assert_eq!(memory_revision, combined(1) | 2);
+        assert_eq!(resolution, None);
+        assert_eq!(transfer_resolution, Some(MemoryResolution::Saved));
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.native_revision, 1);
+        assert_eq!(view.transfer_revision, 2);
+        assert_eq!(view.transfer_groups.len(), 1);
+        assert_eq!(view.transfer_groups[0].copies.len(), 2);
+        let current = view.transfer_groups[0]
+            .copies
+            .iter()
+            .find(|copy| copy.entry.state == MemoryState::Current)
+            .expect("new current");
+        assert!(current.entry.body.contains("绿茶饮品"));
+        let past = view.transfer_groups[0]
+            .copies
+            .iter()
+            .find(|copy| copy.entry.state == MemoryState::Past)
+            .expect("old past");
+        assert_eq!(past.entry.title, "乌龙茶");
+        let TransferCandidatesOutcome::Candidates { candidates, .. } = harness
+            .controller
+            .request_memory_transfer_candidates(harness.controller.memory_scope_token())
+        else {
+            panic!("candidates failed");
+        };
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates
+            .iter()
+            .any(|candidate| candidate.entry.id == current.entry.id));
+        assert!(candidates
+            .iter()
+            .any(|candidate| candidate.entry.id == "m_0"));
+        assert!(!candidates
+            .iter()
+            .any(|candidate| candidate.entry.id == "t_m1"));
+        assert!(view.pending_transfer_in.is_none());
+        match harness.memory_store().load(1) {
+            MemoryLoad::Ready(snapshot) => {
+                assert_eq!(snapshot.memory_revision, 1);
+                assert_eq!(snapshot.entries.len(), 1);
+                assert_eq!(snapshot.entries[0].title, "早睡");
+            }
+            other => panic!("native load failed: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transfer_pending_targets_are_independent_and_not_committed_can_retry() {
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        let token = harness.controller.memory_scope_token();
+        let (_, preview_b) = preview_transfer(&mut harness, &[&entry.id], 1);
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_b.preview_id),
+            TransferConfirmOutcome::PendingVerification {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        // B 锁定：targets 排除 B；preview 拒绝；同预览确认 TargetLocked。
+        let TransferTargetsOutcome::Targets { targets, .. } = harness
+            .controller
+            .request_memory_transfer_targets(token, vec![entry.id.clone()])
+        else {
+            panic!("targets failed");
+        };
+        assert!(targets.iter().all(|target| target.role_id != 1));
+        assert!(targets.iter().any(|target| target.role_id == 3));
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_preview(token, vec![entry.id.clone()], 1),
+            TransferPreviewOutcome::Rejected(TransferPreviewRejection::TargetInvalid)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_b.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::TargetLocked)
+        );
+        // 其他目标仍可预览/确认；A 可有多个 outgoing pending（按 target 独立）。
+        let (_, preview_c) = preview_transfer(&mut harness, &[&entry.id], 3);
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_c.preview_id),
+            TransferConfirmOutcome::PendingVerification {
+                target_role_id: 3,
+                target_role_name: "阿星".to_string(),
+                count: 1,
+            }
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.memory_availability, MemoryAvailability::Ready);
+        let out: Vec<u64> = view
+            .pending_transfers_out
+            .iter()
+            .map(|pending| pending.target_role_id)
+            .collect();
+        assert_eq!(out, vec![1, 3]);
+        assert!(view.pending_transfer_in.is_none());
+        // 源角色重查不解决以其他角色为目标的 outgoing pending，也不串报转交结果。
+        let MemoryRecheckOutcome::Rechecked {
+            memory_availability,
+            resolution,
+            transfer_resolution,
+            ..
+        } = harness.controller.request_memory_recheck(token)
+        else {
+            panic!("source recheck failed");
+        };
+        assert_eq!(memory_availability, MemoryAvailability::Ready);
+        assert_eq!(resolution, None);
+        assert_eq!(transfer_resolution, None);
+        assert_eq!(transfer_view(&mut harness).pending_transfers_out.len(), 2);
+
+        // 移除 B 转交文件模拟确定未写入；重查 B 得 NotSaved 且预览仍在可重试。
+        fs::remove_file(transfer_file(&harness, 1)).unwrap();
+        assert_eq!(
+            harness.controller.request_memory_transfer_recheck(token, 1),
+            TransferRecheckOutcome::NotSaved {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                retryable: true,
+            }
+        );
+        // B 重查只清理 B 的待查，不动 C 的待查与预览（C 仍锁定 → 确认报 TargetLocked 而非 NotPreviewed）。
+        let view = transfer_view(&mut harness);
+        let out: Vec<u64> = view
+            .pending_transfers_out
+            .iter()
+            .map(|pending| pending.target_role_id)
+            .collect();
+        assert_eq!(out, vec![3]);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_c.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::TargetLocked)
+        );
+        // C 已写入：重查 C → Saved，只清理 C；B 预览仍可确认。
+        assert_eq!(
+            harness.controller.request_memory_transfer_recheck(token, 3),
+            TransferRecheckOutcome::Saved {
+                target_role_id: 3,
+                target_role_name: "阿星".to_string(),
+                count: 1,
+            }
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_c.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(3)
+                .unwrap()
+                .copies
+                .len(),
+            1
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_b.preview_id),
+            TransferConfirmOutcome::Committed {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(1)
+                .unwrap()
+                .copies
+                .len(),
+            1
+        );
+        assert!(transfer_view(&mut harness).pending_transfers_out.is_empty());
+        match harness.memory_store().load(2) {
+            MemoryLoad::Ready(snapshot) => {
+                assert_eq!(snapshot.memory_revision, 1);
+                assert_eq!(snapshot.entries.len(), 1);
+                assert_eq!(snapshot.entries[0], entry);
+            }
+            other => panic!("source load failed: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transfer_recheck_after_source_clear_saved_or_not_committed() {
+        // 已写入：清除源后重查 B 报告已交/保留，不重写、不删除目标副本。
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::PendingVerification {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Start,
+                    ClearScopeKind::Current,
+                    snapshot.clear_generation
+                )
+                .result,
+            ClearResult::Cleared
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.memory_availability, MemoryAvailability::Ready);
+        assert!(view.core.is_empty());
+        assert!(view.transfer_groups.is_empty());
+        assert_eq!(view.pending_transfers_out.len(), 1);
+        assert_eq!(view.pending_transfers_out[0].target_role_id, 1);
+        let new_token = harness.controller.memory_scope_token();
+        assert_ne!(new_token, token);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::Stale)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, new_token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_recheck(new_token, 1),
+            TransferRecheckOutcome::Saved {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(1)
+                .unwrap()
+                .copies
+                .len(),
+            1
+        );
+        assert!(harness
+            .controller
+            .transfer_store
+            .load(2)
+            .unwrap()
+            .copies
+            .is_empty());
+        assert!(transfer_view(&mut harness).pending_transfers_out.is_empty());
+
+        // 未写入：清除源后重查 B 报 NotSaved 且 retryable=false；旧预览/旧令牌不能重试或复活。
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::PendingVerification {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        fs::remove_file(transfer_file(&harness, 1)).unwrap();
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Start,
+                    ClearScopeKind::Current,
+                    snapshot.clear_generation
+                )
+                .result,
+            ClearResult::Cleared
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        let new_token = harness.controller.memory_scope_token();
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_recheck(new_token, 1),
+            TransferRecheckOutcome::NotSaved {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                retryable: false,
+            }
+        );
+        assert!(harness
+            .controller
+            .transfer_store
+            .load(1)
+            .unwrap()
+            .copies
+            .is_empty());
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::Stale)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, new_token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        let view = transfer_view(&mut harness);
+        assert!(view.core.is_empty());
+        assert_eq!(view.transferable_count, 0);
+        assert!(view.pending_transfers_out.is_empty());
+        let TransferCandidatesOutcome::Candidates { candidates, .. } = harness
+            .controller
+            .request_memory_transfer_candidates(new_token)
+        else {
+            panic!("candidates failed");
+        };
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn transfer_native_and_transfer_resolution_fields_are_separate_when_both_pending() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        seed_memory_entries(&harness, 1, &[("早睡", "习惯早睡早起。", &["早睡"], true)]);
+        harness.controller.reload_memory_state(1);
+        let token = harness.controller.memory_scope_token();
+        let memory_dir = harness.memory_role_dir(1);
+        let backup = harness._dir.0.join("memory-backup");
+        copy_tree(&memory_dir, &backup);
+        harness.set_memory_faults(MemoryStoreFaults {
+            fail_role_dir_sync: true,
+            fail_recheck_sync: true,
+            ..MemoryStoreFaults::default()
+        });
+        assert_eq!(
+            harness.controller.request_memory_correct(
+                token,
+                "m_0".to_string(),
+                UserCorrectionAction::Changed,
+                Some("现在更早睡。".to_string()),
+                Some("2026-12-31".to_string())
+            ),
+            MemoryWriteOutcome::PendingVerification
+        );
+        assert_eq!(
+            harness.controller.snapshot().memory_availability,
+            MemoryAvailability::Unverified
+        );
+        // 回退原生磁盘到未提交状态，模拟原生重查 NotSaved。
+        fs::remove_dir_all(&memory_dir).unwrap();
+        copy_tree(&backup, &memory_dir);
+        harness.clear_memory_faults();
+        // 公开路径已排除有效记忆非 Ready 的目标；直接构造目标转交待查，
+        // 验证重查同时分别返回原生/转交结果，不串报。
+        let source = seed_memory_entries(
+            &harness,
+            2,
+            &[("乌龙茶", "喜欢喝乌龙茶饮品。", &["饮品"], true)],
+        );
+        let from = TransferRole {
+            id: 2,
+            name: "小满".to_string(),
+        };
+        let to = TransferRole {
+            id: 1,
+            name: "阿禾".to_string(),
+        };
+        let batch = Batch {
+            from: &from,
+            to: &to,
+            at: "2026-12-31T12:00:00Z",
+            id: "batch-both",
+        };
+        let pairs = vec![(
+            TransferSource::Native(&source.entries[0]),
+            "t_both".to_string(),
+        )];
+        let existing = harness.controller.transfer_store.load(1).unwrap();
+        let rows = batch.preview(&pairs, &existing.copies).unwrap();
+        let copies = batch.confirm(&rows, &pairs, &existing.copies).unwrap();
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .append(1, existing.revision, "batch-both", copies),
+            MemoryCommit::Unknown
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        harness.controller.transfer_pending.insert(
+            1,
+            TransferPending {
+                source_role_id: 2,
+                source_role_name: "小满".to_string(),
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                batch_id: Some("batch-both".to_string()),
+                preview_id: None,
+                count: 1,
+                is_correction: false,
+                base_combined_revision: combined(1),
+                base_native_revision: 1,
+                base_transfer_revision: 0,
+            },
+        );
+        let both_token = harness.controller.memory_scope_token();
+        assert_eq!(both_token.memory_revision, combined(1));
+        assert_eq!(both_token.native_revision, 1);
+        // 先后单独存在时也不串报：先只清原生? 这里同时存在，两字段分别对应各自存储结果。
+        let MemoryRecheckOutcome::Rechecked {
+            memory_availability,
+            memory_revision,
+            native_revision,
+            resolution,
+            transfer_resolution,
+        } = harness.controller.request_memory_recheck(both_token)
+        else {
+            panic!("recheck failed");
+        };
+        assert_eq!(memory_availability, MemoryAvailability::Ready);
+        assert_eq!(memory_revision, combined(1) | 1);
+        assert_eq!(native_revision, 1);
+        assert_eq!(resolution, Some(MemoryResolution::NotSaved));
+        assert_eq!(transfer_resolution, Some(MemoryResolution::Saved));
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.core.len(), 1);
+        assert_eq!(view.core[0].title, "早睡");
+        assert_eq!(view.transfer_groups.len(), 1);
+        assert_eq!(view.transfer_groups[0].copies[0].entry.title, "乌龙茶");
+        assert!(view.pending_transfer_in.is_none());
+    }
+
+    #[test]
+    fn transfer_target_clear_discards_pending_and_old_result_not_restored() {
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::PendingVerification {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        // 目标待核实期间允许清除（transfer pending 不阻止 #27）；目标页显示待查且候选/预览 Unverified。
+        assert_eq!(
+            switch_to(&mut harness, 1, transfer_state(1)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(snapshot.memory_availability, MemoryAvailability::Unverified);
+        assert_eq!(snapshot.clear_current_block_reason, None);
+        let token_b = harness.controller.memory_scope_token();
+        let view = transfer_view(&mut harness);
+        let pending = view.pending_transfer_in.expect("pending in");
+        assert_eq!(pending.source_role_id, 2);
+        assert_eq!(pending.target_role_id, 1);
+        assert_eq!(pending.count, 1);
+        assert!(!pending.is_correction);
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_candidates(token_b),
+            TransferCandidatesOutcome::Unverified
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_preview(token_b, vec!["t_x".to_string()], 3),
+            TransferPreviewOutcome::Unverified
+        );
+        // 清除目标：作废待查批次并删除目标副本；不写回、不恢复旧状态。
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Start,
+                    ClearScopeKind::Current,
+                    snapshot.clear_generation
+                )
+                .result,
+            ClearResult::Cleared
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(1)
+                .unwrap()
+                .copies
+                .len(),
+            0
+        );
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.memory_availability, MemoryAvailability::Ready);
+        assert!(view.transfer_groups.is_empty());
+        assert!(view.pending_transfer_in.is_none());
+        // 切回源：重查已作废的待查只报 NothingPending，不重写；旧预览/旧令牌不能恢复。
+        assert_eq!(
+            switch_to(&mut harness, 2, transfer_state(2)),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        let token_a = harness.controller.memory_scope_token();
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_recheck(token_a, 1),
+            TransferRecheckOutcome::NothingPending
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(1)
+                .unwrap()
+                .copies
+                .len(),
+            0
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::Stale)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token_a, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.core.len(), 1);
+        assert_eq!(view.core[0].title, "公园散步");
+        assert!(view.pending_transfers_out.is_empty());
+    }
+
+    #[test]
+    fn transfer_changes_do_not_invalidate_native_preview_or_proposal() {
+        // 1) 原生整理预览只绑定原生 revision：角色收到转交副本后，旧令牌仍可开始。
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut harness, "hi", "hello");
+        let native_token = harness.controller.memory_scope_token();
+        let preview = match harness
+            .controller
+            .request_memory_organize_preview(native_token)
+        {
+            MemoryOrganizePreviewOutcome::Preview(preview) => preview,
+            other => panic!("organize preview failed: {other:?}"),
+        };
+        assert_eq!(preview.memory_revision, 0);
+        let source = seed_memory_entries(
+            &harness,
+            2,
+            &[("乌龙茶", "喜欢喝乌龙茶饮品。", &["饮品"], true)],
+        );
+        seed_transfer_copy(
+            &mut harness,
+            (2, "小满"),
+            (1, "阿禾"),
+            &source.entries[0],
+            "t_p1",
+            "batch-p",
+        );
+        harness.controller.reload_memory_state(1);
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.native_revision, 0);
+        assert_eq!(view.transfer_revision, 1);
+        assert_eq!(view.memory_revision, 1);
+        assert_ne!(harness.controller.memory_scope_token(), native_token);
+        assert_eq!(
+            harness.controller.request_memory_view(native_token),
+            MemoryViewOutcome::Stale
+        );
+        match harness
+            .controller
+            .request_memory_organize_start(native_token, preview.preview_id)
+        {
+            MemoryOrganizeStartOutcome::Started { request_id } => assert!(request_id > 0),
+            other => panic!("organize start failed: {other:?}"),
+        }
+
+        // 2) 原生提案保存只绑定原生 revision：转交副本提交不清理提案，旧令牌仍可保存。
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        send_complete(&mut harness, "hi", "hello");
+        let proposal_content = serde_json::json!({
+            "proposals": [{
+                "op": "add",
+                "entry": {
+                    "title": "提案记忆",
+                    "body": "你记得提案里的内容。",
+                    "kind": "user_statement",
+                    "time": "现在",
+                    "participants": ["你"],
+                    "tags": ["测试"],
+                    "source_turns": [1]
+                }
+            }]
+        })
+        .to_string();
+        let (native_token, _preview, request_id) = begin_organize(&mut harness);
+        harness.controller.on_request_result(
+            RequestId::new(request_id),
+            &success_result(&proposal_content),
+        );
+        assert!(harness.controller.snapshot().memory_proposal_pending);
+        let source = seed_memory_entries(
+            &harness,
+            2,
+            &[("乌龙茶", "喜欢喝乌龙茶饮品。", &["饮品"], true)],
+        );
+        seed_transfer_copy(
+            &mut harness,
+            (2, "小满"),
+            (1, "阿禾"),
+            &source.entries[0],
+            "t_p2",
+            "batch-p2",
+        );
+        harness.controller.reload_memory_state(1);
+        let current = harness.controller.memory_scope_token();
+        assert_eq!(current.native_revision, native_token.native_revision);
+        assert_ne!(current.memory_revision, native_token.memory_revision);
+        assert!(matches!(
+            harness.controller.request_memory_proposal(current),
+            MemoryProposalOutcome::Proposal(_)
+        ));
+        let saved = harness
+            .controller
+            .request_memory_proposal_save(native_token, vec![0]);
+        assert_eq!(
+            saved,
+            MemoryProposalSaveOutcome::Saved {
+                memory_revision: combined(1) | 1
+            }
+        );
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.native_revision, 1);
+        assert_eq!(view.transfer_revision, 1);
+        assert_eq!(view.memory_revision, combined(1) | 1);
+        assert_eq!(view.core.len(), 1);
+        assert_eq!(view.core[0].title, "提案记忆");
+        assert_eq!(view.transfer_groups.len(), 1);
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(1)
+                .unwrap()
+                .copies
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn transfer_invalid_chain_view_and_local_removal_and_malformed_store() {
+        // 1) 可解析但链/标签不一致：整区可用、副本保留，但 origin_valid=false、视图来源显示可读链、
+        //    不作事实/不进候选/不转交，可本地移除（不修链、不补造）。
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        let source = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        seed_transfer_copy(
+            &mut harness,
+            (2, "小满"),
+            (1, "阿禾"),
+            &source.entries[0],
+            "t_bad",
+            "batch-bad",
+        );
+        let path = transfer_file(&harness, 1);
+        let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["copies"][0]["entry"]["source"]["label"] = Value::String("私有引用".to_string());
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        harness.controller.reload_memory_state(1);
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.memory_availability, MemoryAvailability::Ready);
+        assert_eq!(view.transfer_groups.len(), 1);
+        let copy = &view.transfer_groups[0].copies[0];
+        assert!(!copy.origin_valid);
+        assert_eq!(copy.entry.source_label, "来自角色『小满』的记忆（迁移）");
+        assert_ne!(copy.entry.source_label, "私有引用");
+        assert_eq!(copy.entry.title, "公园散步");
+        assert_eq!(view.transferable_count, 0);
+        let token = harness.controller.memory_scope_token();
+        let TransferCandidatesOutcome::Candidates { candidates, .. } =
+            harness.controller.request_memory_transfer_candidates(token)
+        else {
+            panic!("candidates failed");
+        };
+        assert!(candidates.is_empty());
+        // #32/#26：链无效的事实副本不作为事实，记来源无法确认。
+        let send = send_complete(&mut harness, "周末", "好的");
+        assert!(!send.request_body.contains("周末在公园散步很放松"));
+        let detail = harness.controller.request_detail(send.request_id).unwrap();
+        let content = detail.content.as_ref().unwrap();
+        assert!(content.memory.is_empty());
+        assert!(content.unselected.iter().any(|item| {
+            item.source == crate::chat::context_selection::Omitted::Memory { count: 1 }
+                && item.reason == crate::chat::context_selection::Reason::Unverified
+        }));
+        // 本地移除：removed 不泄正文/标题，origin_valid 仍 false。
+        let token = harness.controller.memory_scope_token();
+        assert!(matches!(
+            harness.controller.request_memory_correct(
+                token,
+                "t_bad".to_string(),
+                UserCorrectionAction::Remove,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::Updated { .. }
+        ));
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.transfer_revision, 2);
+        assert!(view.transfer_groups.is_empty());
+        assert_eq!(view.transfer_corrected.len(), 1);
+        let removed = &view.transfer_corrected[0];
+        assert!(!removed.origin_valid);
+        assert!(removed.entry.title.is_empty());
+        assert!(removed.entry.body.is_empty());
+        assert_eq!(removed.entry.source_label, "来自角色『小满』的记忆（迁移）");
+        assert_eq!(removed.entry.state, MemoryState::Removed);
+
+        // 2) 缺字段/结构损坏：整个角色有效记忆不可用（native None/transfers 空），
+        //    不清盘、不补造；原生数据仍在盘上，发送仅近期/当前并标记忆不可用。
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        seed_memory_entries(&harness, 1, &[("早睡", "习惯早睡早起。", &["早睡"], true)]);
+        harness.controller.reload_memory_state(1);
+        fs::create_dir_all(transfer_file(&harness, 1).parent().unwrap()).unwrap();
+        fs::write(
+            transfer_file(&harness, 1),
+            b"{\"version\":1,\"role_id\":1,\"revision\":1,\"copies\":[{\"entry\":{},\"origin\":{}}]}",
+        )
+        .unwrap();
+        harness.controller.reload_memory_state(1);
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.memory_availability, MemoryAvailability::Unavailable);
+        assert!(view.core.is_empty());
+        assert!(view.transfer_groups.is_empty());
+        assert_eq!(view.transfer_revision, 0);
+        assert_eq!(view.memory_revision, 0);
+        assert_eq!(view.native_revision, 0);
+        assert_eq!(view.transferable_count, 0);
+        let token = harness.controller.memory_scope_token();
+        assert_eq!(
+            harness.controller.request_memory_transfer_candidates(token),
+            TransferCandidatesOutcome::Unavailable
+        );
+        assert_eq!(
+            harness.controller.request_memory_correct(
+                token,
+                "m_0".to_string(),
+                UserCorrectionAction::Mistaken,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::Unavailable
+        );
+        match harness.memory_store().load(1) {
+            MemoryLoad::Ready(snapshot) => {
+                assert_eq!(snapshot.memory_revision, 1);
+                assert_eq!(snapshot.entries.len(), 1);
+                assert_eq!(snapshot.entries[0].title, "早睡");
+            }
+            other => panic!("native load failed: {other:?}"),
+        }
+        let send = send_complete(&mut harness, "hi", "hello");
+        let detail = harness.controller.request_detail(send.request_id).unwrap();
+        let content = detail.content.as_ref().unwrap();
+        assert_eq!(
+            content.memory_status,
+            context_selection::Status::MemoryUnavailable
+        );
+        assert!(content.memory.is_empty());
+        assert!(!send.request_body.contains("早睡"));
+        // 3) 组合 revision 溢出（transfer revision > u32::MAX）：fail-closed，整体不可用。
+        fs::write(
+            transfer_file(&harness, 1),
+            b"{\"version\":1,\"role_id\":1,\"revision\":4294967296,\"copies\":[]}",
+        )
+        .unwrap();
+        harness.controller.reload_memory_state(1);
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.memory_availability, MemoryAvailability::Unavailable);
+        assert_eq!(view.memory_revision, 0);
+        assert_eq!(view.transfer_revision, 0);
+        assert!(view.core.is_empty());
+        assert!(view.transfer_groups.is_empty());
+        assert_eq!(view.transferable_count, 0);
+    }
+
+    #[test]
+    fn transfer_target_not_ready_is_excluded_and_rejected() {
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        // 目标 1 原生数据损坏：有效记忆不可用，targets 排除、preview 拒绝。
+        let target_dir = harness.memory_role_dir(1);
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("current"), b"bad").unwrap();
+        let token = harness.controller.memory_scope_token();
+        let TransferTargetsOutcome::Targets { targets, .. } = harness
+            .controller
+            .request_memory_transfer_targets(token, vec![entry.id.clone()])
+        else {
+            panic!("targets failed");
+        };
+        assert!(targets.iter().all(|target| target.role_id != 1));
+        assert!(targets.iter().any(|target| target.role_id == 3));
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_preview(token, vec![entry.id.clone()], 1),
+            TransferPreviewOutcome::Rejected(TransferPreviewRejection::TargetInvalid)
+        );
+        // 修复目标后可预览；随后目标原生不可用 → 确认按 TargetChanged 拒绝并清理预览。
+        fs::remove_dir_all(&target_dir).unwrap();
+        let (preview_token, preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("current"), b"bad").unwrap();
+        assert_eq!(
+            confirm_transfer(&mut harness, preview_token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::TargetChanged)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, preview_token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert!(harness
+            .controller
+            .transfer_store
+            .load(1)
+            .unwrap()
+            .copies
+            .is_empty());
+        // 转交区结构损坏：目标不可用，preview 报 Storage，targets 排除。
+        fs::remove_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(transfer_file(&harness, 1).parent().unwrap()).unwrap();
+        fs::write(
+            transfer_file(&harness, 1),
+            b"{\"version\":1,\"role_id\":1,\"revision\":1,\"copies\":[{\"entry\":{},\"origin\":{}}]}",
+        )
+        .unwrap();
+        let token = harness.controller.memory_scope_token();
+        let TransferTargetsOutcome::Targets { targets, .. } = harness
+            .controller
+            .request_memory_transfer_targets(token, vec![entry.id.clone()])
+        else {
+            panic!("targets failed");
+        };
+        assert!(targets.iter().all(|target| target.role_id != 1));
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_preview(token, vec![entry.id.clone()], 1),
+            TransferPreviewOutcome::Rejected(TransferPreviewRejection::Storage)
+        );
+    }
+
+    #[test]
+    fn transfer_target_with_native_pending_is_excluded() {
+        let mut harness = Harness::new(transfer_state(1)).load();
+        seed_memory_entries(&harness, 1, &[("早睡", "习惯早睡早起。", &["早睡"], true)]);
+        let source = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(1);
+        let token_b = harness.controller.memory_scope_token();
+        harness.set_memory_faults(MemoryStoreFaults {
+            fail_role_dir_sync: true,
+            fail_recheck_sync: true,
+            ..MemoryStoreFaults::default()
+        });
+        assert_eq!(
+            harness.controller.request_memory_correct(
+                token_b,
+                "m_0".to_string(),
+                UserCorrectionAction::Changed,
+                Some("现在更早睡。".to_string()),
+                Some("2026-12-31".to_string())
+            ),
+            MemoryWriteOutcome::PendingVerification
+        );
+        harness.clear_memory_faults();
+        assert_eq!(
+            harness.controller.snapshot().memory_availability,
+            MemoryAvailability::Unverified
+        );
+        // B 有原生 pending：不可作为转交目标；目标列表排除、预览 TargetInvalid。
+        assert_eq!(
+            switch_to(&mut harness, 2, transfer_state(2)),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        let token = harness.controller.memory_scope_token();
+        assert_eq!(token.native_revision, 1);
+        assert_eq!(token.memory_revision, combined(1));
+        let TransferTargetsOutcome::Targets { targets, .. } = harness
+            .controller
+            .request_memory_transfer_targets(token, vec![source.entries[0].id.clone()])
+        else {
+            panic!("targets failed");
+        };
+        assert!(targets.iter().all(|target| target.role_id != 1));
+        assert!(targets.iter().any(|target| target.role_id == 3));
+        assert_eq!(
+            harness.controller.request_memory_transfer_preview(
+                token,
+                vec![source.entries[0].id.clone()],
+                1
+            ),
+            TransferPreviewOutcome::Rejected(TransferPreviewRejection::TargetInvalid)
+        );
+    }
+
+    #[test]
+    fn transfer_clear_boundaries_and_retry_after_transfer_clear_failure() {
+        let mut harness = Harness::new(transfer_state(1)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            1,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(1);
+        let entry = seeded.entries[0].clone();
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 2);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Committed {
+                target_role_id: 2,
+                target_role_name: "小满".to_string(),
+                count: 1,
+            }
+        );
+        // 清除源角色：源原生与源自身转交区清除；下游已收到副本保留。
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Start,
+                    ClearScopeKind::Current,
+                    snapshot.clear_generation
+                )
+                .result,
+            ClearResult::Cleared
+        );
+        let source_view = transfer_view(&mut harness);
+        assert_eq!(source_view.memory_availability, MemoryAvailability::Ready);
+        assert!(source_view.core.is_empty());
+        assert!(source_view.transfer_groups.is_empty());
+        assert!(harness
+            .controller
+            .transfer_store
+            .load(1)
+            .unwrap()
+            .copies
+            .is_empty());
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(2)
+                .unwrap()
+                .copies
+                .len(),
+            1
+        );
+        assert_eq!(
+            switch_to(&mut harness, 2, transfer_state(2)),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.transfer_groups.len(), 1);
+        // 目标页预览（B→C）在清除失败/重试恢复路径中也不得复活：清除开始即清预览。
+        let copy_id = view.transfer_groups[0].copies[0].entry.id.clone();
+        let (b_token, b_preview) = preview_transfer(&mut harness, &[&copy_id], 3);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        // 清除目标：转交区清除失败 → Incomplete 保留 marker；重试后完成并移除 marker。
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::ClearSync));
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Start,
+                    ClearScopeKind::Current,
+                    snapshot.clear_generation
+                )
+                .result,
+            ClearResult::Incomplete
+        );
+        assert!(harness.chat_dir.join("conversation.v1.json.clear").exists());
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        harness.controller.transfer_store.set_fault_for_test(None);
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Retry,
+                    ClearScopeKind::Current,
+                    snapshot.clear_generation
+                )
+                .result,
+            ClearResult::Cleared
+        );
+        assert!(!harness.chat_dir.join("conversation.v1.json.clear").exists());
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        let cleared_token = harness.controller.memory_scope_token();
+        assert_eq!(
+            confirm_transfer(&mut harness, cleared_token, b_preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, b_token, b_preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::Stale)
+        );
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.memory_availability, MemoryAvailability::Ready);
+        assert!(view.transfer_groups.is_empty());
+        assert!(harness
+            .controller
+            .transfer_store
+            .load(2)
+            .unwrap()
+            .copies
+            .is_empty());
+
+        // 全部清除：所有角色的原生记忆与收到的转交副本全删。
+        let mut harness = Harness::new(transfer_state(1)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            1,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(1);
+        let entry = seeded.entries[0].clone();
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 2);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Committed {
+                target_role_id: 2,
+                target_role_name: "小满".to_string(),
+                count: 1,
+            }
+        );
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Start,
+                    ClearScopeKind::All,
+                    snapshot.clear_generation
+                )
+                .result,
+            ClearResult::Cleared
+        );
+        assert!(harness
+            .controller
+            .transfer_store
+            .load(1)
+            .unwrap()
+            .copies
+            .is_empty());
+        assert!(harness
+            .controller
+            .transfer_store
+            .load(2)
+            .unwrap()
+            .copies
+            .is_empty());
+        for role in [1u64, 2] {
+            match harness.memory_store().load(role) {
+                MemoryLoad::Ready(snapshot) => assert!(snapshot.entries.is_empty()),
+                other => panic!("memory load failed: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn transfer_actions_are_busy_during_request_and_clear() {
+        let mut harness = Harness::new(default_state(1, 1)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            1,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(1);
+        let entry = seeded.entries[0].clone();
+        let token = harness.controller.memory_scope_token();
+        assert!(matches!(
+            harness.controller.send_message("周末"),
+            SendOutcome::Accepted { .. }
+        ));
+        assert_eq!(
+            harness.controller.request_memory_transfer_candidates(token),
+            TransferCandidatesOutcome::Busy
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_targets(token, vec![entry.id.clone()]),
+            TransferTargetsOutcome::Busy
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_preview(token, vec![entry.id.clone()], 2),
+            TransferPreviewOutcome::Busy
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, 1),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::Busy)
+        );
+        assert_eq!(
+            harness.controller.request_memory_transfer_recheck(token, 2),
+            TransferRecheckOutcome::NothingPending
+        );
+        // discard 不受在途请求限制（仅回收预览缓存）。
+        assert_eq!(
+            discard_transfer(&mut harness, token, None, None),
+            TransferDiscardOutcome::Nothing
+        );
+        let send = harness.last_send();
+        harness
+            .controller
+            .on_request_result(RequestId::new(send.request_id), &success_result("好的"));
+        // 清除进行中（Incomplete 仍锁）：转交动作全部 ClearInProgress。
+        harness.set_memory_faults(MemoryStoreFaults {
+            fail_clear_remove: Some("current".to_string()),
+            ..MemoryStoreFaults::default()
+        });
+        let snapshot = harness.controller.snapshot();
+        assert_eq!(
+            harness
+                .controller
+                .clear_with_scope_kind(
+                    ClearAction::Start,
+                    ClearScopeKind::Current,
+                    snapshot.clear_generation
+                )
+                .result,
+            ClearResult::Incomplete
+        );
+        let token = harness.controller.memory_scope_token();
+        assert_eq!(
+            harness.controller.request_memory_transfer_candidates(token),
+            TransferCandidatesOutcome::ClearInProgress
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_targets(token, vec![entry.id.clone()]),
+            TransferTargetsOutcome::ClearInProgress
+        );
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_preview(token, vec![entry.id.clone()], 2),
+            TransferPreviewOutcome::ClearInProgress
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, 1),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::ClearInProgress)
+        );
+        assert_eq!(
+            harness.controller.request_memory_transfer_recheck(token, 2),
+            TransferRecheckOutcome::ClearInProgress
+        );
+        assert_eq!(
+            harness.controller.request_memory_recheck(token),
+            MemoryRecheckOutcome::ClearInProgress
+        );
+        assert_eq!(
+            discard_transfer(&mut harness, token, None, None),
+            TransferDiscardOutcome::ClearInProgress
+        );
+    }
+
+    #[test]
+    fn transfer_confirm_rejects_target_identity_and_service_changes() {
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        // 目标改名
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        if let SettingsState::Ok(summary) = &mut harness.controller.settings_state {
+            summary
+                .roles
+                .iter_mut()
+                .find(|role| role.id == 1)
+                .unwrap()
+                .name = "阿禾二号".to_string();
+        }
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::TargetChanged)
+        );
+        // 恢复名称；目标头像变化
+        if let SettingsState::Ok(summary) = &mut harness.controller.settings_state {
+            summary
+                .roles
+                .iter_mut()
+                .find(|role| role.id == 1)
+                .unwrap()
+                .name = "阿禾".to_string();
+        }
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        if let SettingsState::Ok(summary) = &mut harness.controller.settings_state {
+            summary
+                .roles
+                .iter_mut()
+                .find(|role| role.id == 1)
+                .unwrap()
+                .avatar = Avatar::Star;
+        }
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::TargetChanged)
+        );
+        // 恢复头像；目标服务类别由官方变自定义
+        if let SettingsState::Ok(summary) = &mut harness.controller.settings_state {
+            summary
+                .roles
+                .iter_mut()
+                .find(|role| role.id == 1)
+                .unwrap()
+                .avatar = Avatar::Moon;
+        }
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        if let SettingsState::Ok(summary) = &mut harness.controller.settings_state {
+            summary
+                .services
+                .iter_mut()
+                .find(|service| service.id == 1)
+                .unwrap()
+                .base_url = "https://example.com".to_string();
+        }
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::TargetChanged)
+        );
+        // 恢复服务；目标角色从设置中消失
+        if let SettingsState::Ok(summary) = &mut harness.controller.settings_state {
+            summary
+                .services
+                .iter_mut()
+                .find(|service| service.id == 1)
+                .unwrap()
+                .base_url = DEFAULT_BASE_URL.to_string();
+        }
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        if let SettingsState::Ok(summary) = &mut harness.controller.settings_state {
+            summary.roles.retain(|role| role.id != 1);
+        }
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::TargetChanged)
+        );
+        assert!(harness
+            .controller
+            .transfer_store
+            .load(1)
+            .unwrap()
+            .copies
+            .is_empty());
+    }
+
+    #[test]
+    fn transfer_target_page_recheck_reports_saved_or_not_saved_separately() {
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::PendingVerification {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        assert_eq!(
+            switch_to(&mut harness, 1, transfer_state(1)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        let target_token = harness.controller.memory_scope_token();
+        let MemoryRecheckOutcome::Rechecked {
+            memory_availability,
+            memory_revision,
+            native_revision,
+            resolution,
+            transfer_resolution,
+        } = harness.controller.request_memory_recheck(target_token)
+        else {
+            panic!("recheck failed");
+        };
+        assert_eq!(memory_availability, MemoryAvailability::Ready);
+        assert_eq!(memory_revision, 1);
+        assert_eq!(native_revision, 0);
+        assert_eq!(resolution, None);
+        assert_eq!(transfer_resolution, Some(MemoryResolution::Saved));
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.transfer_groups.len(), 1);
+        assert_eq!(view.transfer_groups[0].copies[0].entry.title, "公园散步");
+        assert!(view.pending_transfer_in.is_none());
+
+        // 目标页 NotSaved：只报 transfer_resolution，不串报原生结果。
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 1);
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::PendingVerification {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        fs::remove_file(transfer_file(&harness, 1)).unwrap();
+        assert_eq!(
+            switch_to(&mut harness, 1, transfer_state(1)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        let target_token = harness.controller.memory_scope_token();
+        let MemoryRecheckOutcome::Rechecked {
+            memory_availability,
+            memory_revision,
+            native_revision,
+            resolution,
+            transfer_resolution,
+        } = harness.controller.request_memory_recheck(target_token)
+        else {
+            panic!("recheck failed");
+        };
+        assert_eq!(memory_availability, MemoryAvailability::Ready);
+        assert_eq!(memory_revision, 0);
+        assert_eq!(native_revision, 0);
+        assert_eq!(resolution, None);
+        assert_eq!(transfer_resolution, Some(MemoryResolution::NotSaved));
+        let view = transfer_view(&mut harness);
+        assert!(view.transfer_groups.is_empty());
+        assert!(view.pending_transfer_in.is_none());
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(1)
+                .unwrap()
+                .copies
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn transfer_preview_marks_different_route_duplicate() {
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        // 先经 B 的 A→B→C 副本。
+        seed_transfer_copy(
+            &mut harness,
+            (2, "小满"),
+            (1, "阿禾"),
+            &entry,
+            "t_ab",
+            "batch-ab",
+        );
+        let b_snapshot = harness.controller.transfer_store.load(1).unwrap();
+        let received = b_snapshot.copies[0].clone();
+        let from = TransferRole {
+            id: 1,
+            name: "阿禾".to_string(),
+        };
+        let to = TransferRole {
+            id: 3,
+            name: "阿星".to_string(),
+        };
+        let batch = Batch {
+            from: &from,
+            to: &to,
+            at: "2026-12-31T12:00:00Z",
+            id: "batch-bc",
+        };
+        let pairs = vec![(TransferSource::Received(&received), "t_abc".to_string())];
+        let existing = harness.controller.transfer_store.load(3).unwrap();
+        let rows = batch.preview(&pairs, &existing.copies).unwrap();
+        let copies = batch.confirm(&rows, &pairs, &existing.copies).unwrap();
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .append(3, existing.revision, "batch-bc", copies),
+            MemoryCommit::Committed { memory_revision: 1 }
+        );
+        // 直接从 A 转给 C：内容与原始归属相同、来源链不同 → 重复但 different_route。
+        let (token, preview) = preview_transfer(&mut harness, &[&entry.id], 3);
+        assert!(preview.all_duplicates);
+        assert_eq!(preview.new_count, 0);
+        assert_eq!(preview.duplicate_count, 1);
+        assert!(preview.any_different_route);
+        assert_eq!(
+            preview.items[0].duplicate,
+            Some(TransferDuplicateView {
+                different_route: true
+            })
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NothingToTransfer)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(3)
+                .unwrap()
+                .copies
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn transfer_removed_and_retracted_copies_are_marked_removed_or_corrected() {
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let source = seed_memory_entries(
+            &harness,
+            1,
+            &[
+                ("公园散步", "周末在公园散步很放松。", &["周末"], true),
+                ("乌龙茶", "喜欢喝乌龙茶饮品。", &["饮品"], true),
+            ],
+        );
+        seed_transfer_copy(
+            &mut harness,
+            (1, "阿禾"),
+            (2, "小满"),
+            &source.entries[0],
+            "t_r1",
+            "batch-r1",
+        );
+        seed_transfer_copy(
+            &mut harness,
+            (1, "阿禾"),
+            (2, "小满"),
+            &source.entries[1],
+            "t_r2",
+            "batch-r2",
+        );
+        harness.controller.reload_memory_state(2);
+        let token = harness.controller.memory_scope_token();
+        assert!(matches!(
+            harness.controller.request_memory_correct(
+                token,
+                "t_r1".to_string(),
+                UserCorrectionAction::Remove,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::Updated { .. }
+        ));
+        let token = harness.controller.memory_scope_token();
+        assert!(matches!(
+            harness.controller.request_memory_correct(
+                token,
+                "t_r2".to_string(),
+                UserCorrectionAction::Mistaken,
+                None,
+                None
+            ),
+            MemoryWriteOutcome::Updated { .. }
+        ));
+        let view = transfer_view(&mut harness);
+        assert!(view.transfer_groups.is_empty());
+        assert_eq!(view.transfer_corrected.len(), 2);
+        assert_eq!(view.transferable_count, 0);
+        assert_eq!(view.transfer_corrected[0].entry.state, MemoryState::Removed);
+        assert!(view.transfer_corrected[0].entry.title.is_empty());
+        assert!(view.transfer_corrected[0].entry.body.is_empty());
+        assert_eq!(
+            view.transfer_corrected[1].entry.state,
+            MemoryState::Retracted
+        );
+        assert_eq!(view.transfer_corrected[1].entry.title, "乌龙茶");
+        // #32 选取使用 selection_projections：已移除/已更正进入可读未选入原因，
+        // 不混作“来源无法确认”。
+        let send = send_complete(&mut harness, "周末", "好的");
+        let detail = harness.controller.request_detail(send.request_id).unwrap();
+        let content = detail.content.as_ref().unwrap();
+        assert!(content.memory.is_empty());
+        let omitted = |reason: context_selection::Reason| {
+            content.unselected.iter().any(|item| {
+                item.source == crate::chat::context_selection::Omitted::Memory { count: 1 }
+                    && item.reason == reason
+            })
+        };
+        assert!(omitted(context_selection::Reason::Removed));
+        assert!(omitted(context_selection::Reason::Corrected));
+        assert!(!content.unselected.iter().any(|item| {
+            matches!(
+                item.source,
+                crate::chat::context_selection::Omitted::Memory { .. }
+            ) && item.reason == context_selection::Reason::Unverified
+        }));
+        assert!(!send.request_body.contains("周末在公园散步很放松"));
+        assert!(!send.request_body.contains("喜欢喝乌龙茶饮品"));
+    }
+
+    #[test]
+    fn transfer_preview_discard_and_same_pair_replacement_reject_old_ids() {
+        let mut harness = Harness::new(transfer_state(1)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            1,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(1);
+        let entry = seeded.entries[0].clone();
+        let token = harness.controller.memory_scope_token();
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+
+        // 同一对仅最新：P1→P2 替换；迟到清理 P1 不影响 P2；P1 拒绝、P2 成功。
+        let (_, p1) = preview_transfer(&mut harness, &[&entry.id], 2);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        let (_, p2) = preview_transfer(&mut harness, &[&entry.id], 2);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        assert_ne!(p1.preview_id, p2.preview_id);
+        assert_eq!(
+            discard_transfer(&mut harness, token, Some(2), Some(p1.preview_id)),
+            TransferDiscardOutcome::Nothing
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, p1.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, p2.preview_id),
+            TransferConfirmOutcome::Committed {
+                target_role_id: 2,
+                target_role_name: "小满".to_string(),
+                count: 1,
+            }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(2)
+                .unwrap()
+                .copies
+                .len(),
+            1
+        );
+
+        // P1→discard(P1)→P2→迟到清理 P1(no-op)→P2 仍可确认。
+        let (_, p1) = preview_transfer(&mut harness, &[&entry.id], 3);
+        assert_eq!(
+            discard_transfer(&mut harness, token, Some(3), Some(p1.preview_id)),
+            TransferDiscardOutcome::Discarded
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        let (_, p2) = preview_transfer(&mut harness, &[&entry.id], 3);
+        assert_eq!(
+            discard_transfer(&mut harness, token, Some(3), Some(p1.preview_id)),
+            TransferDiscardOutcome::Nothing
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, p1.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, p2.preview_id),
+            TransferConfirmOutcome::Committed {
+                target_role_id: 3,
+                target_role_name: "阿星".to_string(),
+                count: 1,
+            }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+
+        // 同一对反复预览/取消：缓存每对至多 1 条、取消后 0。
+        for _ in 0..4 {
+            let (_, preview) = preview_transfer(&mut harness, &[&entry.id], 4);
+            assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+            assert_eq!(
+                discard_transfer(&mut harness, token, Some(4), Some(preview.preview_id)),
+                TransferDiscardOutcome::Discarded
+            );
+            assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        }
+        // 多目标上限为目标数；discard(None,None) 清当前源全部预览，不影响 pending（此处无 pending）。
+        let (_, pb) = preview_transfer(&mut harness, &[&entry.id], 2);
+        let (_, pc) = preview_transfer(&mut harness, &[&entry.id], 3);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 2);
+        assert_eq!(
+            discard_transfer(&mut harness, token, None, None),
+            TransferDiscardOutcome::Discarded
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            discard_transfer(&mut harness, token, None, None),
+            TransferDiscardOutcome::Nothing
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, pb.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, pc.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+
+        // discard 只比较角色/时间线/清除代次，不比较 revision。
+        let (_, preview) = preview_transfer(&mut harness, &[&entry.id], 4);
+        let mut revision_ignored = token;
+        revision_ignored.memory_revision = revision_ignored.memory_revision.wrapping_add(99);
+        revision_ignored.native_revision = revision_ignored.native_revision.wrapping_add(99);
+        assert_eq!(
+            discard_transfer(
+                &mut harness,
+                revision_ignored,
+                None,
+                Some(preview.preview_id)
+            ),
+            TransferDiscardOutcome::Discarded
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        let mut stale = token;
+        stale.clear_generation += 1;
+        assert_eq!(
+            discard_transfer(&mut harness, stale, None, None),
+            TransferDiscardOutcome::Stale
+        );
+        let mut stale = token;
+        stale.timeline_generation += 1;
+        assert_eq!(
+            discard_transfer(&mut harness, stale, None, None),
+            TransferDiscardOutcome::Stale
+        );
+        let mut stale = token;
+        stale.role_id = 2;
+        assert_eq!(
+            discard_transfer(&mut harness, stale, None, None),
+            TransferDiscardOutcome::Stale
+        );
+        // 过期令牌被拒绝时不得误删仍有效的缓存。
+        let (_, valid) = preview_transfer(&mut harness, &[&entry.id], 4);
+        let mut stale = token;
+        stale.clear_generation += 1;
+        assert_eq!(
+            discard_transfer(&mut harness, stale, None, None),
+            TransferDiscardOutcome::Stale
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        assert_eq!(
+            discard_transfer(&mut harness, token, None, Some(valid.preview_id)),
+            TransferDiscardOutcome::Discarded
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+    }
+
+    #[test]
+    fn transfer_discard_leave_rebuild_switch_and_late_responses_evict_previews() {
+        let mut harness = Harness::new(transfer_state(1)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            1,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(1);
+        let entry = seeded.entries[0].clone();
+        let token = harness.controller.memory_scope_token();
+        // 离页/挂载：discard(None,None)；旧 id 即使 token 相同也 NotPreviewed。
+        let (_, preview) = preview_transfer(&mut harness, &[&entry.id], 2);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        assert_eq!(
+            discard_transfer(&mut harness, token, None, None),
+            TransferDiscardOutcome::Discarded
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+
+        // UI 已离页后 preview 命令才执行（迟到响应被丢弃）：丢弃后再 discard 对应 target → 0 缓存。
+        assert_eq!(
+            discard_transfer(&mut harness, token, None, None),
+            TransferDiscardOutcome::Nothing
+        );
+        let (_, late) = preview_transfer(&mut harness, &[&entry.id], 2);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        assert_eq!(
+            discard_transfer(&mut harness, token, Some(2), Some(late.preview_id)),
+            TransferDiscardOutcome::Discarded
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, late.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+
+        // 切换角色再切回：切换即清全部预览；切回后当前令牌确认旧 id → NotPreviewed，旧令牌 → Stale。
+        let (_, before_switch) = preview_transfer(&mut harness, &[&entry.id], 2);
+        harness.set_select_responses(vec![Ok(transfer_state(2))]);
+        let snapshot = harness.controller.snapshot();
+        assert!(matches!(
+            harness.controller.switch_begin(
+                2,
+                snapshot.timeline_generation,
+                snapshot.clear_generation
+            ),
+            SwitchStep::Started
+        ));
+        assert_eq!(
+            discard_transfer(&mut harness, token, None, None),
+            TransferDiscardOutcome::Busy
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        assert_eq!(
+            harness.controller.switch_continue(),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            switch_to(&mut harness, 1, transfer_state(1)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        let returned_token = harness.controller.memory_scope_token();
+        assert_eq!(returned_token.role_id, token.role_id);
+        assert_eq!(returned_token.clear_generation, token.clear_generation);
+        assert_eq!(returned_token.memory_revision, token.memory_revision);
+        assert_ne!(
+            returned_token.timeline_generation,
+            token.timeline_generation
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, returned_token, before_switch.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, before_switch.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::Stale)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(2)
+                .unwrap()
+                .copies
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn transfer_pending_preview_coexists_and_recheck_does_not_touch_other_target() {
+        // A→B pending 保留 (A,B) 预览；A→C 预览共存；重查 B 不动 (A,C)，C 仍可确认。
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        let token = harness.controller.memory_scope_token();
+        let (_, preview_b) = preview_transfer(&mut harness, &[&entry.id], 1);
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_b.preview_id),
+            TransferConfirmOutcome::PendingVerification {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        let (_, preview_c) = preview_transfer(&mut harness, &[&entry.id], 3);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 2);
+        fs::remove_file(transfer_file(&harness, 1)).unwrap();
+        assert_eq!(
+            harness.controller.request_memory_transfer_recheck(token, 1),
+            TransferRecheckOutcome::NotSaved {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                retryable: true,
+            }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 2);
+        assert!(transfer_view(&mut harness).pending_transfers_out.is_empty());
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_c.preview_id),
+            TransferConfirmOutcome::Committed {
+                target_role_id: 3,
+                target_role_name: "阿星".to_string(),
+                count: 1,
+            }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_b.preview_id),
+            TransferConfirmOutcome::Committed {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(1)
+                .unwrap()
+                .copies
+                .len(),
+            1
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(3)
+                .unwrap()
+                .copies
+                .len(),
+            1
+        );
+
+        // 取消/返回改选 B：discard(Some(B),None) 只删 (A,B)，保留 (A,C)，不动 pending/目标锁。
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        let token = harness.controller.memory_scope_token();
+        let (_, preview_b) = preview_transfer(&mut harness, &[&entry.id], 1);
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_b.preview_id),
+            TransferConfirmOutcome::PendingVerification {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        let (_, preview_c) = preview_transfer(&mut harness, &[&entry.id], 3);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 2);
+        assert_eq!(
+            discard_transfer(&mut harness, token, Some(1), None),
+            TransferDiscardOutcome::Discarded
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        let view = transfer_view(&mut harness);
+        assert_eq!(view.pending_transfers_out.len(), 1);
+        assert_eq!(view.pending_transfers_out[0].target_role_id, 1);
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_preview(token, vec![entry.id.clone()], 1),
+            TransferPreviewOutcome::Rejected(TransferPreviewRejection::TargetInvalid)
+        );
+        fs::remove_file(transfer_file(&harness, 1)).unwrap();
+        assert_eq!(
+            harness.controller.request_memory_transfer_recheck(token, 1),
+            TransferRecheckOutcome::NotSaved {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                retryable: false,
+            }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_c.preview_id),
+            TransferConfirmOutcome::Committed {
+                target_role_id: 3,
+                target_role_name: "阿星".to_string(),
+                count: 1,
+            }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(1)
+                .unwrap()
+                .copies
+                .len(),
+            0
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(3)
+                .unwrap()
+                .copies
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn transfer_not_saved_retryable_requires_unchanged_source_and_surviving_preview() {
+        // 源变：pending 期间源原生更正 → token/条目变化 → NotSaved retryable=false；旧预览确认 SourceChanged。
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        let token = harness.controller.memory_scope_token();
+        let (_, preview_b) = preview_transfer(&mut harness, &[&entry.id], 1);
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_b.preview_id),
+            TransferConfirmOutcome::PendingVerification {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        assert!(matches!(
+            harness.controller.request_memory_correct(
+                token,
+                "m_0".to_string(),
+                UserCorrectionAction::Changed,
+                Some("现在只在公园散步十分钟。".to_string()),
+                Some("2026-12-31".to_string())
+            ),
+            MemoryWriteOutcome::Updated { .. }
+        ));
+        let new_token = harness.controller.memory_scope_token();
+        assert_ne!(new_token.memory_revision, token.memory_revision);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        fs::remove_file(transfer_file(&harness, 1)).unwrap();
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_recheck(new_token, 1),
+            TransferRecheckOutcome::NotSaved {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                retryable: false,
+            }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        assert_eq!(
+            confirm_transfer(&mut harness, new_token, preview_b.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::SourceChanged)
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(1)
+                .unwrap()
+                .copies
+                .len(),
+            0
+        );
+
+        // 切换角色再回：切换清缓存 → NotSaved retryable=false；旧 id 不可确认。
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        let token = harness.controller.memory_scope_token();
+        let (_, preview_b) = preview_transfer(&mut harness, &[&entry.id], 1);
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_b.preview_id),
+            TransferConfirmOutcome::PendingVerification {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        assert_eq!(
+            switch_to(&mut harness, 1, transfer_state(1)),
+            SwitchOutcome::Switched { role_id: 1 }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            switch_to(&mut harness, 2, transfer_state(2)),
+            SwitchOutcome::Switched { role_id: 2 }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        let back_token = harness.controller.memory_scope_token();
+        fs::remove_file(transfer_file(&harness, 1)).unwrap();
+        assert_eq!(
+            harness
+                .controller
+                .request_memory_transfer_recheck(back_token, 1),
+            TransferRecheckOutcome::NotSaved {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                retryable: false,
+            }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            confirm_transfer(&mut harness, back_token, preview_b.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_b.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::Stale)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(1)
+                .unwrap()
+                .copies
+                .len(),
+            0
+        );
+
+        // 离页/重建 discard(None,None)：清当前源全部预览（含 pending 的 (A,B)），
+        // 重查 NotSaved retryable=false、目标不写入。
+        let mut harness = Harness::new(transfer_state(2)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            2,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(2);
+        let entry = seeded.entries[0].clone();
+        let token = harness.controller.memory_scope_token();
+        let (_, preview_b) = preview_transfer(&mut harness, &[&entry.id], 1);
+        harness
+            .controller
+            .transfer_store
+            .set_fault_for_test(Some(TransferFault::Sync));
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview_b.preview_id),
+            TransferConfirmOutcome::PendingVerification {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                count: 1,
+            }
+        );
+        harness.controller.transfer_store.set_fault_for_test(None);
+        let (_, _preview_c) = preview_transfer(&mut harness, &[&entry.id], 3);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 2);
+        assert_eq!(
+            discard_transfer(&mut harness, token, None, None),
+            TransferDiscardOutcome::Discarded
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(transfer_view(&mut harness).pending_transfers_out.len(), 1);
+        fs::remove_file(transfer_file(&harness, 1)).unwrap();
+        assert_eq!(
+            harness.controller.request_memory_transfer_recheck(token, 1),
+            TransferRecheckOutcome::NotSaved {
+                target_role_id: 1,
+                target_role_name: "阿禾".to_string(),
+                retryable: false,
+            }
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(1)
+                .unwrap()
+                .copies
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn transfer_clear_start_clears_previews_and_old_ids() {
+        let mut harness = Harness::new(transfer_state(1)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            1,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(1);
+        let entry = seeded.entries[0].clone();
+        let token = harness.controller.memory_scope_token();
+        let (_, preview) = preview_transfer(&mut harness, &[&entry.id], 2);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        let snapshot = harness.controller.snapshot();
+        assert!(matches!(
+            harness.controller.begin_clear(
+                ClearAction::Start,
+                ClearScopeKind::Current,
+                snapshot.selected_role_id,
+                snapshot.timeline_generation,
+                snapshot.clear_generation
+            ),
+            ClearStep::Started
+        ));
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::ClearInProgress)
+        );
+        let outcome = harness.controller.clear_continue();
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        let new_token = harness.controller.memory_scope_token();
+        assert_eq!(
+            confirm_transfer(&mut harness, token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::Stale)
+        );
+        assert_eq!(
+            confirm_transfer(&mut harness, new_token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+
+        // 全部清除同样在开始清空预览、旧 id 不可确认、目标副本不复活。
+        let mut harness = Harness::new(transfer_state(1)).load();
+        let seeded = seed_memory_entries(
+            &harness,
+            1,
+            &[("公园散步", "周末在公园散步很放松。", &["周末"], true)],
+        );
+        harness.controller.reload_memory_state(1);
+        let entry = seeded.entries[0].clone();
+        let (_, preview) = preview_transfer(&mut harness, &[&entry.id], 2);
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 1);
+        let snapshot = harness.controller.snapshot();
+        assert!(matches!(
+            harness.controller.begin_clear(
+                ClearAction::Start,
+                ClearScopeKind::All,
+                snapshot.selected_role_id,
+                snapshot.timeline_generation,
+                snapshot.clear_generation
+            ),
+            ClearStep::Started
+        ));
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
+        let outcome = harness.controller.clear_continue();
+        assert_eq!(outcome.result, ClearResult::Cleared);
+        let new_token = harness.controller.memory_scope_token();
+        assert_eq!(
+            confirm_transfer(&mut harness, new_token, preview.preview_id),
+            TransferConfirmOutcome::Rejected(TransferConfirmRejection::NotPreviewed)
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(1)
+                .unwrap()
+                .copies
+                .len(),
+            0
+        );
+        assert_eq!(
+            harness
+                .controller
+                .transfer_store
+                .load(2)
+                .unwrap()
+                .copies
+                .len(),
+            0
+        );
+        assert_eq!(harness.controller.transfer_preview_cache_count(), 0);
     }
 }

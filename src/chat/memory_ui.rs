@@ -3,11 +3,16 @@
 //! 记忆读写、整理请求、提案与权威校验在控制器、记忆模块与原生层。
 //! 记忆正文、提案与请求体只用于页面显示，不写入日志或诊断。
 
+use super::controller::{
+    MemoryScopeToken, TransferConfirmRejection, TransferOriginView, TransferPreviewRejection,
+};
+use super::memory::MemoryState;
 use super::memory::{
     derive_correction_title, past_time, validate_user_correction, MemoryError,
     UserCorrectionAction, MAX_MEMORY_TIME_CHARS,
 };
 use super::memory_organize::{turns_label, OrganizeComposition};
+use super::requests::ServiceCategory;
 
 /// 纠正与提案保存成功后的 live 播报。
 pub const MEMORY_UPDATED_ANNOUNCEMENT: &str = "记忆已更新";
@@ -52,12 +57,15 @@ pub enum PageStep {
     Confirm,
     Progress,
     Proposal,
+    TransferSelect,
+    TransferTarget,
+    TransferPreview,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackDecision {
     Ignore,
-    ReturnToMain,
+    ReturnTo(PageStep),
     Close,
 }
 
@@ -68,14 +76,31 @@ pub enum FocusTarget {
     RetryButton,
     EntryAction(String),
     CorrectedSection,
+    TransferEntry,
+    TransferCorrectedSection,
 }
 
 /// 纠正保存成功后的焦点：现在变了仍留在原条目（可再纠正/查看），
 /// 记错了或不再记住的旧条目进入「已纠正」区。
 pub fn focus_after_correction_saved(kind: CorrectionKind, entry_id: &str) -> FocusTarget {
+    focus_after_correction_saved_scoped(kind, entry_id, false)
+}
+
+/// 纠正保存成功后的焦点（含转交副本）：转交副本的记错/不再记住进入转交区已纠正。
+pub fn focus_after_correction_saved_scoped(
+    kind: CorrectionKind,
+    entry_id: &str,
+    is_transfer: bool,
+) -> FocusTarget {
     match kind {
         CorrectionKind::Changed => FocusTarget::EntryAction(entry_id.to_string()),
-        CorrectionKind::Mistaken | CorrectionKind::Remove => FocusTarget::CorrectedSection,
+        CorrectionKind::Mistaken | CorrectionKind::Remove => {
+            if is_transfer {
+                FocusTarget::TransferCorrectedSection
+            } else {
+                FocusTarget::CorrectedSection
+            }
+        }
     }
 }
 
@@ -87,6 +112,675 @@ pub fn focus_after_correction_closed(entry_id: &str) -> FocusTarget {
 /// 取消/返回整理确认时回到打开确认的按钮（整理记忆，或失败提示里的重试）。
 pub fn focus_after_confirm_closed(trigger: Option<FocusTarget>) -> FocusTarget {
     trigger.unwrap_or(FocusTarget::OrganizeButton)
+}
+
+/// 转交入口与三步流程的固定文案/判定（#33）。
+pub const TRANSFER_ENTRY_TEXT: &str = "交给其他角色…";
+pub const TRANSFER_NO_MORE_TEXT: &str = "还没有可交出的记忆";
+pub const TRANSFER_UNVERIFIED_NOTICE: &str = "来源不可确认；目标不会把它当作事实";
+pub const TRANSFER_ORIGIN_INVALID_NOTICE: &str = "来源链或归属无法确认；目标不会把它当作事实";
+/// 无法判断方向/名称的通用转交未写入文案（不承诺源未变，也不提供旧预览重试）。
+pub const TRANSFER_NOT_SAVED_GENERIC_TEXT: &str = "转交没有写入，目标没有保留；请重新查看记忆。";
+/// 原生 pending 与转交 pending 并存时，原生结果未保存的独立提示。
+pub const MEMORY_CHANGE_NOT_SAVED_TEXT: &str = "本角色记忆的更改未能保存，请重新检查。";
+/// 令牌/修订号变化时旧转交流程作废的提示。
+pub const TRANSFER_STALE_FLOW_TEXT: &str = "记忆已变化，旧预览已作废，请重新开始";
+pub const TRANSFER_SELECT_NOTE_TEXT: &str =
+    "只复制所选条目；其他记忆与聊天不带过去。只列可以转交的当前/过去条目（原生与转交副本）；已纠正/已移除不进入列表。";
+pub const TRANSFER_TARGET_NOTE_TEXT: &str =
+    "单选一个其他角色；当前转交链上的角色与待核实目标不会出现在列表中。";
+
+/// 转交入口 gate：记忆 Ready、有可迁移条目，且无整理/请求/清除/核实/保存冲突。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferEntryGateInput {
+    pub memory_ready: bool,
+    pub transferable_count: usize,
+    pub organizing: bool,
+    pub request_in_flight: bool,
+    pub clear_locked: bool,
+    pub saving: bool,
+    pub needs_recheck: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferEntryGate {
+    pub enabled: bool,
+    pub reason: Option<&'static str>,
+}
+
+pub fn transfer_entry_gate(input: TransferEntryGateInput) -> TransferEntryGate {
+    let reason = if !input.memory_ready {
+        Some("记忆不可用或未核实，暂时不能转交")
+    } else if input.clear_locked {
+        Some(ORGANIZE_CLEARING_TEXT)
+    } else if input.organizing {
+        Some("正在整理记忆，结束后可再转交")
+    } else if input.request_in_flight {
+        Some("等待回复结束后可转交")
+    } else if input.needs_recheck {
+        Some(PENDING_VERIFICATION_TEXT)
+    } else if input.saving {
+        Some("正在保存，请稍后")
+    } else if input.transferable_count == 0 {
+        Some(TRANSFER_NO_MORE_TEXT)
+    } else {
+        None
+    };
+    TransferEntryGate {
+        enabled: reason.is_none(),
+        reason,
+    }
+}
+
+/// 流程令牌与当前令牌不一致且不是「结果不明」时，旧流程（已选/目标/预览/响应）必须作废。
+pub fn should_drop_transfer_flow(
+    flow_token: Option<MemoryScopeToken>,
+    current_token: MemoryScopeToken,
+    result_pending: bool,
+) -> bool {
+    !result_pending && flow_token.is_some_and(|token| token != current_token)
+}
+
+/// 转交流程取消/返回/退出或离页/epoch 变化时的预览缓存清理计划。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferDiscardPlan {
+    Nothing,
+    All,
+    Target {
+        target_role_id: u64,
+        preview_id: Option<u64>,
+    },
+}
+
+/// 取消/退出/返回改选：当前步骤为转交流程时按已知目标与预览 id 清理；无目标时清全部。
+pub fn transfer_discard_plan(
+    step: PageStep,
+    target_role_id: Option<u64>,
+    preview_id: Option<u64>,
+) -> TransferDiscardPlan {
+    match step {
+        PageStep::TransferSelect | PageStep::TransferTarget | PageStep::TransferPreview => {
+            match target_role_id {
+                Some(target_role_id) => TransferDiscardPlan::Target {
+                    target_role_id,
+                    preview_id,
+                },
+                None => TransferDiscardPlan::All,
+            }
+        }
+        _ => TransferDiscardPlan::Nothing,
+    }
+}
+
+/// 离页/重建/角色或 epoch 切换/清除：清当前角色全部预览（pending 记录不受影响）。
+pub fn transfer_leave_discard_plan() -> TransferDiscardPlan {
+    TransferDiscardPlan::All
+}
+
+/// 迟到预览响应：epoch 已变时一律按该响应自己的 (target, preview_id) 清理。
+/// 控制器按 preview_id 精确匹配：P1 已被同目标 P2 替换时清理为 no-op，不会误删 P2。
+pub fn transfer_late_preview_discard(
+    response_epoch: u64,
+    current_epoch: u64,
+    target_role_id: u64,
+    preview_id: u64,
+) -> Option<(u64, u64)> {
+    if response_is_current(response_epoch, current_epoch) {
+        return None;
+    }
+    Some((target_role_id, preview_id))
+}
+
+/// 转交候选条目的勾选集合（按 entry id，保持选择顺序）。
+pub fn transfer_all_entry_ids(ids: &[String]) -> Vec<String> {
+    ids.to_vec()
+}
+
+pub fn transfer_toggle_entry(selected: &[String], id: &str) -> Vec<String> {
+    let mut next = selected.to_vec();
+    if let Some(position) = next.iter().position(|item| item == id) {
+        next.remove(position);
+    } else {
+        next.push(id.to_string());
+    }
+    next
+}
+
+pub fn transfer_all_selected(selected: &[String], total: usize) -> bool {
+    total > 0 && selected.len() == total
+}
+
+pub fn transfer_clear_selection() -> Vec<String> {
+    Vec::new()
+}
+
+pub fn transfer_selection_label(count: usize) -> String {
+    format!("已选 {count} 条")
+}
+
+pub fn transfer_next_enabled(selected: &[String], loading: bool) -> bool {
+    !selected.is_empty() && !loading
+}
+
+/// 目标服务类别文案；None 表示尚未配置。
+pub fn service_category_label(category: Option<ServiceCategory>) -> &'static str {
+    match category {
+        Some(ServiceCategory::Official) => "官方服务",
+        Some(ServiceCategory::Custom) => "自定义服务",
+        None => "尚未配置",
+    }
+}
+
+/// 目标选择空态：完全没有其他角色，或其他角色都在链上/被锁定。
+pub fn transfer_targets_empty_text(other_role_count: usize) -> &'static str {
+    if other_role_count == 0 {
+        "还没有其他角色。先在角色列表新建角色，再回来交给它。"
+    } else {
+        "没有可用的转交目标"
+    }
+}
+
+/// 确认页 §5.2 必须说明的全部内容（按设计顺序）。
+pub fn transfer_confirm_notes(
+    source: &str,
+    target: &str,
+    count: usize,
+    target_service: Option<ServiceCategory>,
+) -> Vec<String> {
+    let mut notes = vec![
+        format!("只复制上面选中的 {count} 条记忆；{source}的其他记忆、聊天和索引不会带过去。"),
+        format!("{source}的记忆不变；{target}得到独立副本，之后两边修改或更正不会同步。"),
+        format!(
+            "清除{source}不会删除{target}已收到的副本；清除{target}会删除它收到的副本；清除全部角色会全部删除；源之后更正或删除不会反向改写或删除副本。"
+        ),
+        "转交副本满足条件可继续交给第三个角色；每次需重新确认，不自动传播；清除中间角色不删除下游已持有副本。".to_string(),
+        "不会写入共享档案，也不会改变角色设定。".to_string(),
+        format!(
+            "确认只授权创建这一批副本，不建立持续共享，也不让{target}访问{source}的聊天或索引。"
+        ),
+    ];
+    match target_service {
+        Some(category) => notes.push(format!(
+            "{target}之后对话时，可能把这些内容发送给它配置的模型服务（当前：{}）；已发送给模型服务的内容无法撤回，清除本机副本只影响本机。",
+            service_category_label(Some(category))
+        )),
+        None => notes.push(format!(
+            "{target}尚未配置模型服务；配置并开始对话后，这些内容可能随请求发送；已发送给模型服务的内容无法撤回。"
+        )),
+    }
+    notes
+}
+
+pub fn transfer_unverified_notice() -> &'static str {
+    TRANSFER_UNVERIFIED_NOTICE
+}
+
+/// 转交副本的来源提示：链/归属无法确认与原始来源未确认分开表达，两者可同时出现。
+pub fn transfer_source_notices(source_verified: bool, origin_valid: bool) -> Vec<&'static str> {
+    let mut notices = Vec::new();
+    if !origin_valid {
+        notices.push(TRANSFER_ORIGIN_INVALID_NOTICE);
+    }
+    if !source_verified {
+        notices.push(TRANSFER_UNVERIFIED_NOTICE);
+    }
+    notices
+}
+
+/// 重复/不同链提示（保留已有副本不覆盖、不重复复制）。
+pub fn transfer_duplicate_text(target: &str, different_route: bool) -> String {
+    if different_route {
+        format!("{target}已有相同内容与原始归属的副本（来源链不同），保留已有副本，不重复复制")
+    } else {
+        format!("{target}已有相同内容与原始归属的副本，保留已有副本，不重复复制")
+    }
+}
+
+pub fn transfer_all_duplicates_text(target: &str) -> String {
+    format!("所选记忆在{target}处都已存在，无需重复转交")
+}
+
+pub fn transfer_confirm_enabled(all_duplicates: bool, writing: bool) -> bool {
+    !all_duplicates && !writing
+}
+
+pub fn transfer_confirm_label(target: &str) -> String {
+    format!("确认交给{target}")
+}
+
+pub fn transfer_writing_text(target: &str) -> String {
+    format!("正在交给{target}…")
+}
+
+pub fn transfer_success_text(target: &str, count: usize) -> String {
+    format!("已交给{target} {count} 条记忆")
+}
+
+pub fn transfer_not_saved_text(source: &str, target: &str) -> String {
+    format!("未写入：{source}和{target}都没有改变，可重试。")
+}
+
+/// 旧预览/旧缓存已不可重试时的确定未写入文案：不承诺源未改变，也不提供旧预览重试。
+pub fn transfer_not_saved_restart_text(target: &str) -> String {
+    format!("未写入：{target}没有保留这批记忆；当前无法重试旧预览，请重新开始。")
+}
+
+pub fn transfer_pending_text(target: &str) -> String {
+    format!("暂时无法确认是否已交给{target}")
+}
+
+pub fn transfer_not_sync_text(source: &str) -> String {
+    format!("{source}之后的修改不会同步到这份副本；需要时可在这里更正或移除。")
+}
+
+pub fn transfer_state_label(state: MemoryState) -> &'static str {
+    match state {
+        MemoryState::Current => "当前",
+        MemoryState::Past => "过去（已变化）",
+        MemoryState::Retracted => "已纠正",
+        MemoryState::Removed => "已移除",
+    }
+}
+
+pub fn transfer_source_verified_text(verified: bool) -> &'static str {
+    if verified {
+        "来源可确认：是"
+    } else {
+        "来源可确认：否"
+    }
+}
+
+/// 目标页副本的“来源可确认”有效值：链/归属无效时为否，避免同时显示“可确认”和“无法确认”。
+pub fn transfer_copy_verified_text(source_verified: bool, origin_valid: bool) -> &'static str {
+    if origin_valid {
+        transfer_source_verified_text(source_verified)
+    } else {
+        "来源可确认：否（来源链或归属无法确认）"
+    }
+}
+
+pub fn transfer_pending_out_text(target: &str, count: usize) -> String {
+    format!("交给{target}的转交结果尚未确认（{count} 条）")
+}
+
+pub fn transfer_pending_in_text(source: &str, count: usize) -> String {
+    format!("{source}交给你的转交结果尚未确认（{count} 条）")
+}
+
+pub fn transfer_pending_correction_text() -> &'static str {
+    "更正结果尚未确认"
+}
+
+/// 流程结束后的焦点：入口可用时回「交给其他角色…」，不可用时回标题（None）。
+pub fn transfer_exit_focus(entry_available: bool) -> Option<FocusTarget> {
+    entry_available.then_some(FocusTarget::TransferEntry)
+}
+
+/// 转交读取/列表/预览的公共错误分类与固定文案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferLoadError {
+    Stale,
+    ClearInProgress,
+    Busy,
+    Unavailable,
+    Unverified,
+    InvalidSelection,
+}
+
+pub fn transfer_load_error_text(error: TransferLoadError) -> &'static str {
+    match error {
+        TransferLoadError::Stale => MEMORY_STALE_TEXT,
+        TransferLoadError::ClearInProgress => ORGANIZE_CLEARING_TEXT,
+        TransferLoadError::Busy => "当前有其他操作进行中，请稍后重试",
+        TransferLoadError::Unavailable => "无法读取记忆，暂时不能转交",
+        TransferLoadError::Unverified => PENDING_VERIFICATION_TEXT,
+        TransferLoadError::InvalidSelection => "所选条目已不可转交，请重新选择",
+    }
+}
+
+pub fn transfer_preview_rejection_text(rejection: TransferPreviewRejection) -> &'static str {
+    match rejection {
+        TransferPreviewRejection::InvalidSelection => "所选条目已不可转交，请重新选择",
+        TransferPreviewRejection::TargetInvalid => "目标角色不可用或已在来源链上，请重新选择目标",
+        TransferPreviewRejection::Storage => "无法生成预览，请稍后重试",
+    }
+}
+
+/// 确认被拒绝后的页面去向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferRejectionAction {
+    Stay,
+    BackToSelect,
+    BackToTarget,
+    Repreview,
+    ExitToMain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferRejectionEffect {
+    pub text: String,
+    pub action: TransferRejectionAction,
+}
+
+pub fn transfer_rejection_effect(
+    rejection: TransferConfirmRejection,
+    source: &str,
+    target: &str,
+) -> TransferRejectionEffect {
+    let (text, action) = match rejection {
+        TransferConfirmRejection::Stale => (
+            MEMORY_STALE_TEXT.to_string(),
+            TransferRejectionAction::ExitToMain,
+        ),
+        TransferConfirmRejection::ClearInProgress => (
+            ORGANIZE_CLEARING_TEXT.to_string(),
+            TransferRejectionAction::ExitToMain,
+        ),
+        TransferConfirmRejection::Busy => (
+            "当前有其他操作进行中，请稍后重试".to_string(),
+            TransferRejectionAction::Stay,
+        ),
+        TransferConfirmRejection::Unavailable => (
+            "无法读取记忆，暂时不能转交".to_string(),
+            TransferRejectionAction::ExitToMain,
+        ),
+        TransferConfirmRejection::Unverified => (
+            PENDING_VERIFICATION_TEXT.to_string(),
+            TransferRejectionAction::ExitToMain,
+        ),
+        TransferConfirmRejection::NotPreviewed => (
+            "预览已失效，请重新预览".to_string(),
+            TransferRejectionAction::Repreview,
+        ),
+        TransferConfirmRejection::SourceChanged => (
+            "记忆已变化，请重新核对所选条目".to_string(),
+            TransferRejectionAction::BackToSelect,
+        ),
+        TransferConfirmRejection::TargetChanged => (
+            "目标角色或服务已变化，请重新选择目标".to_string(),
+            TransferRejectionAction::BackToTarget,
+        ),
+        TransferConfirmRejection::TargetLocked => (
+            format!("{target}的转交区正在核实，暂时不能交给它；请重新选择目标"),
+            TransferRejectionAction::BackToTarget,
+        ),
+        TransferConfirmRejection::DuplicatesChanged => (
+            format!("{target}处的副本已变化，请重新预览"),
+            TransferRejectionAction::Repreview,
+        ),
+        TransferConfirmRejection::NothingToTransfer => (
+            transfer_all_duplicates_text(target),
+            TransferRejectionAction::Repreview,
+        ),
+        TransferConfirmRejection::InvalidSelection => (
+            "所选条目已不可转交，请重新选择".to_string(),
+            TransferRejectionAction::BackToSelect,
+        ),
+        TransferConfirmRejection::Storage => (
+            transfer_not_saved_text(source, target),
+            TransferRejectionAction::Stay,
+        ),
+    };
+    TransferRejectionEffect { text, action }
+}
+
+/// 转交待核实重查结果（组件把控制器 outcome 映射到此）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferRecheckResult {
+    Saved { target: String, count: usize },
+    NotSaved { target: String, retryable: bool },
+    StillPending { target: String, count: usize },
+    Stale,
+    ClearInProgress,
+    Busy,
+    NothingPending,
+}
+
+/// 重查所处方向：源流程（含源待核实）、目标收到转交、目标侧转交副本更正。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferRecheckSide {
+    Source,
+    TargetAppend,
+    TargetCorrection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferRecheckAction {
+    Resolved,
+    Retry,
+    StillPending,
+    Reload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferRecheckEffect {
+    pub announcement: Option<String>,
+    pub text: Option<String>,
+    pub action: TransferRecheckAction,
+}
+
+pub fn transfer_recheck_effect(
+    result: TransferRecheckResult,
+    source: &str,
+) -> TransferRecheckEffect {
+    match result {
+        TransferRecheckResult::Saved { target, count } => TransferRecheckEffect {
+            announcement: Some(transfer_success_text(&target, count)),
+            text: None,
+            action: TransferRecheckAction::Resolved,
+        },
+        TransferRecheckResult::NotSaved {
+            target,
+            retryable: true,
+        } => TransferRecheckEffect {
+            announcement: None,
+            text: Some(transfer_not_saved_text(source, &target)),
+            action: TransferRecheckAction::Retry,
+        },
+        TransferRecheckResult::NotSaved {
+            target,
+            retryable: false,
+        } => TransferRecheckEffect {
+            announcement: None,
+            text: Some(transfer_not_saved_restart_text(&target)),
+            action: TransferRecheckAction::Reload,
+        },
+        TransferRecheckResult::StillPending { target, .. } => TransferRecheckEffect {
+            announcement: None,
+            text: Some(transfer_pending_text(&target)),
+            action: TransferRecheckAction::StillPending,
+        },
+        TransferRecheckResult::Stale => TransferRecheckEffect {
+            announcement: None,
+            text: Some(MEMORY_STALE_TEXT.to_string()),
+            action: TransferRecheckAction::Reload,
+        },
+        TransferRecheckResult::ClearInProgress => TransferRecheckEffect {
+            announcement: None,
+            text: Some(ORGANIZE_CLEARING_TEXT.to_string()),
+            action: TransferRecheckAction::Reload,
+        },
+        TransferRecheckResult::Busy => TransferRecheckEffect {
+            announcement: None,
+            text: Some("当前无法重新检查，请稍后重试".to_string()),
+            action: TransferRecheckAction::StillPending,
+        },
+        TransferRecheckResult::NothingPending => TransferRecheckEffect {
+            announcement: None,
+            text: Some("没有待核实的转交，结果未写入或已处理；请重新读取记忆".to_string()),
+            action: TransferRecheckAction::Reload,
+        },
+    }
+}
+
+/// 待核实 banner 的重查结果文案：按方向区分，目标侧不得显示「已交给目标」，
+/// NotSaved 仅在源流程且 retryable=true 时才提示可重试旧流程。
+pub fn transfer_banner_recheck_effect(
+    result: TransferRecheckResult,
+    side: TransferRecheckSide,
+    source: &str,
+) -> TransferRecheckEffect {
+    match result {
+        TransferRecheckResult::Saved { target, count } => {
+            let announcement = match side {
+                TransferRecheckSide::Source => transfer_success_text(&target, count),
+                TransferRecheckSide::TargetAppend => transfer_pending_in_saved_text(source, count),
+                TransferRecheckSide::TargetCorrection => MEMORY_UPDATED_ANNOUNCEMENT.to_string(),
+            };
+            TransferRecheckEffect {
+                announcement: Some(announcement),
+                text: None,
+                action: TransferRecheckAction::Resolved,
+            }
+        }
+        TransferRecheckResult::NotSaved { target, retryable } => {
+            let (text, action) = match side {
+                TransferRecheckSide::Source => {
+                    if retryable {
+                        (
+                            transfer_not_saved_text(source, &target),
+                            TransferRecheckAction::Retry,
+                        )
+                    } else {
+                        (
+                            transfer_not_saved_restart_text(&target),
+                            TransferRecheckAction::Reload,
+                        )
+                    }
+                }
+                TransferRecheckSide::TargetAppend => (
+                    transfer_pending_in_not_saved_text(source, retryable),
+                    if retryable {
+                        TransferRecheckAction::Retry
+                    } else {
+                        TransferRecheckAction::Reload
+                    },
+                ),
+                TransferRecheckSide::TargetCorrection => (
+                    CORRECTION_FAILED_TEXT.to_string(),
+                    TransferRecheckAction::Retry,
+                ),
+            };
+            TransferRecheckEffect {
+                announcement: None,
+                text: Some(text),
+                action,
+            }
+        }
+        TransferRecheckResult::StillPending { target, count } => {
+            let text = match side {
+                TransferRecheckSide::Source => transfer_pending_out_text(&target, count),
+                TransferRecheckSide::TargetAppend => transfer_pending_in_text(source, count),
+                TransferRecheckSide::TargetCorrection => {
+                    transfer_pending_correction_text().to_string()
+                }
+            };
+            TransferRecheckEffect {
+                announcement: None,
+                text: Some(text),
+                action: TransferRecheckAction::StillPending,
+            }
+        }
+        TransferRecheckResult::Stale => TransferRecheckEffect {
+            announcement: None,
+            text: Some(MEMORY_STALE_TEXT.to_string()),
+            action: TransferRecheckAction::Reload,
+        },
+        TransferRecheckResult::ClearInProgress => TransferRecheckEffect {
+            announcement: None,
+            text: Some(ORGANIZE_CLEARING_TEXT.to_string()),
+            action: TransferRecheckAction::Reload,
+        },
+        TransferRecheckResult::Busy => TransferRecheckEffect {
+            announcement: None,
+            text: Some("当前无法重新检查，请稍后重试".to_string()),
+            action: TransferRecheckAction::StillPending,
+        },
+        TransferRecheckResult::NothingPending => TransferRecheckEffect {
+            announcement: None,
+            text: Some(
+                if side == TransferRecheckSide::TargetCorrection {
+                    "没有待核实的更正，结果未保存或已处理；请重新读取记忆"
+                } else {
+                    "没有待核实的转交，结果未写入或已处理；请重新读取记忆"
+                }
+                .to_string(),
+            ),
+            action: TransferRecheckAction::Reload,
+        },
+    }
+}
+
+/// 原生 pending 与转入 pending 同时重查时，分别保留两类播报/错误并去重合并展示。
+pub fn combine_recheck_messages(
+    announcements: &[String],
+    errors: &[String],
+) -> (Option<String>, Option<String>) {
+    let mut unique_announcements: Vec<String> = Vec::new();
+    for item in announcements {
+        if !unique_announcements.contains(item) {
+            unique_announcements.push(item.clone());
+        }
+    }
+    let mut unique_errors: Vec<String> = Vec::new();
+    for item in errors {
+        if !unique_errors.contains(item) {
+            unique_errors.push(item.clone());
+        }
+    }
+    (
+        if unique_announcements.is_empty() {
+            None
+        } else {
+            Some(unique_announcements.join("；"))
+        },
+        if unique_errors.is_empty() {
+            None
+        } else {
+            Some(unique_errors.join("；"))
+        },
+    )
+}
+
+/// 目标角色已收到待核实转交时的重查播报文案（目标侧不能误报为「已交给」自己）。
+pub fn transfer_pending_in_saved_text(source: &str, count: usize) -> String {
+    format!("已收到来自{source}的 {count} 条记忆")
+}
+
+pub fn transfer_pending_in_not_saved_text(source: &str, retryable: bool) -> String {
+    if retryable {
+        format!("来自{source}的转交没有写入，尚未收到；可回到{source}重新转交。")
+    } else {
+        format!("来自{source}的转交没有写入，尚未收到；当前无法重试旧预览，请返回记忆页。")
+    }
+}
+
+/// 待核实副本/条目在目标页的来源链说明：原始来源、直接来源、原始形成时间、转交时间与逐跳链。
+pub fn transfer_origin_lines(origin: &TransferOriginView) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "原始来源：{}（来源可确认：{}）",
+            origin.original_role_name,
+            if origin.original_source_verified {
+                "是"
+            } else {
+                "否"
+            }
+        ),
+        format!("直接来源：{}", origin.transferred_from_name),
+        format!("原始形成时间：{}", origin.original_recorded_at),
+        format!("转交时间：{}", origin.transferred_at),
+    ];
+    for hop in &origin.chain {
+        lines.push(format!(
+            "{} → {} · {} · {}",
+            hop.from_role_name, hop.to_role_name, hop.transferred_at, hop.attribution
+        ));
+    }
+    if origin.chain.is_empty() && !origin.readable.is_empty() {
+        lines.push(format!("转交链：{}", origin.readable));
+    }
+    lines
 }
 
 /// 记忆主页的重挂载键：修订号（或角色/时间线/清除代次）变化时必须重建节点，
@@ -189,10 +883,34 @@ pub fn back_decision(
         match step {
             PageStep::Main => BackDecision::Close,
             PageStep::Progress if organizing => BackDecision::Close,
-            PageStep::Correct | PageStep::Confirm | PageStep::Proposal | PageStep::Progress => {
-                BackDecision::ReturnToMain
+            PageStep::Progress | PageStep::Correct | PageStep::Confirm | PageStep::Proposal => {
+                BackDecision::ReturnTo(PageStep::Main)
             }
+            // 转交流程按层级返回；取消按钮直接退出流程。
+            PageStep::TransferSelect => BackDecision::ReturnTo(PageStep::Main),
+            PageStep::TransferTarget => BackDecision::ReturnTo(PageStep::TransferSelect),
+            PageStep::TransferPreview => BackDecision::ReturnTo(PageStep::TransferTarget),
         }
+    }
+}
+
+/// 系统返回/顶栏返回：结果不明（仅重新检查）的预览页允许返回源记忆页；
+/// 写入中仍忽略返回。其他步骤沿用既有层级。
+pub fn back_decision_for(
+    step: PageStep,
+    saving: bool,
+    starting: bool,
+    organizing: bool,
+    transfer_result_pending: bool,
+) -> BackDecision {
+    if step == PageStep::TransferPreview && transfer_result_pending {
+        if saving || starting {
+            BackDecision::Ignore
+        } else {
+            BackDecision::ReturnTo(PageStep::Main)
+        }
+    } else {
+        back_decision(step, saving, starting, organizing)
     }
 }
 
@@ -844,6 +1562,9 @@ mod tests {
             PageStep::Confirm,
             PageStep::Progress,
             PageStep::Proposal,
+            PageStep::TransferSelect,
+            PageStep::TransferTarget,
+            PageStep::TransferPreview,
         ] {
             assert_eq!(
                 back_decision(step, true, false, false),
@@ -862,14 +1583,31 @@ mod tests {
         for step in [PageStep::Correct, PageStep::Confirm, PageStep::Proposal] {
             assert_eq!(
                 back_decision(step, false, false, false),
-                BackDecision::ReturnToMain
+                BackDecision::ReturnTo(PageStep::Main)
             );
             // 整理已受理期间：纠正面板/确认/提案先回记忆页，提案保留。
             assert_eq!(
                 back_decision(step, false, false, true),
-                BackDecision::ReturnToMain
+                BackDecision::ReturnTo(PageStep::Main)
             );
         }
+        // 转交流程返回层级：Preview→Target→Select→Main；整理中仍按层级。
+        assert_eq!(
+            back_decision(PageStep::TransferPreview, false, false, false),
+            BackDecision::ReturnTo(PageStep::TransferTarget)
+        );
+        assert_eq!(
+            back_decision(PageStep::TransferTarget, false, false, false),
+            BackDecision::ReturnTo(PageStep::TransferSelect)
+        );
+        assert_eq!(
+            back_decision(PageStep::TransferSelect, false, false, false),
+            BackDecision::ReturnTo(PageStep::Main)
+        );
+        assert_eq!(
+            back_decision(PageStep::TransferPreview, false, false, true),
+            BackDecision::ReturnTo(PageStep::TransferTarget)
+        );
         // 整理进行中的进度步骤与主页面允许直接回对话。
         assert_eq!(
             back_decision(PageStep::Progress, false, false, true),
@@ -881,7 +1619,7 @@ mod tests {
         );
         assert_eq!(
             back_decision(PageStep::Progress, false, false, false),
-            BackDecision::ReturnToMain
+            BackDecision::ReturnTo(PageStep::Main)
         );
     }
 
@@ -1404,5 +2142,673 @@ mod tests {
             assert!(!kind.label().is_empty());
             assert!(!kind.description().is_empty());
         }
+    }
+
+    #[test]
+    fn transfer_entry_gate_and_selection_rules() {
+        let base = TransferEntryGateInput {
+            memory_ready: true,
+            transferable_count: 2,
+            organizing: false,
+            request_in_flight: false,
+            clear_locked: false,
+            saving: false,
+            needs_recheck: false,
+        };
+        assert_eq!(
+            transfer_entry_gate(base),
+            TransferEntryGate {
+                enabled: true,
+                reason: None
+            }
+        );
+        let cases = [
+            (
+                TransferEntryGateInput {
+                    memory_ready: false,
+                    ..base
+                },
+                "记忆不可用或未核实，暂时不能转交",
+            ),
+            (
+                TransferEntryGateInput {
+                    clear_locked: true,
+                    ..base
+                },
+                ORGANIZE_CLEARING_TEXT,
+            ),
+            (
+                TransferEntryGateInput {
+                    organizing: true,
+                    ..base
+                },
+                "正在整理记忆，结束后可再转交",
+            ),
+            (
+                TransferEntryGateInput {
+                    request_in_flight: true,
+                    ..base
+                },
+                "等待回复结束后可转交",
+            ),
+            (
+                TransferEntryGateInput {
+                    needs_recheck: true,
+                    ..base
+                },
+                PENDING_VERIFICATION_TEXT,
+            ),
+            (
+                TransferEntryGateInput {
+                    saving: true,
+                    ..base
+                },
+                "正在保存，请稍后",
+            ),
+            (
+                TransferEntryGateInput {
+                    transferable_count: 0,
+                    ..base
+                },
+                TRANSFER_NO_MORE_TEXT,
+            ),
+        ];
+        for (input, reason) in cases {
+            let gate = transfer_entry_gate(input);
+            assert!(!gate.enabled);
+            assert_eq!(gate.reason, Some(reason));
+        }
+
+        // 流程令牌变化作废旧流程；结果不明期间保留待重查预览。
+        let token = MemoryScopeToken {
+            role_id: 1,
+            timeline_generation: 2,
+            clear_generation: 3,
+            memory_revision: 4,
+            native_revision: 5,
+        };
+        let mut changed = token;
+        changed.memory_revision = 6;
+        assert!(!should_drop_transfer_flow(None, token, false));
+        assert!(!should_drop_transfer_flow(Some(token), token, false));
+        assert!(should_drop_transfer_flow(Some(token), changed, false));
+        assert!(!should_drop_transfer_flow(Some(token), changed, true));
+
+        let ids = vec!["m_1".to_string(), "m_2".to_string()];
+        let mut selected = transfer_all_entry_ids(&ids);
+        assert_eq!(selected, ids);
+        assert!(transfer_all_selected(&selected, 2));
+        selected = transfer_toggle_entry(&selected, "m_1");
+        assert_eq!(selected, vec!["m_2".to_string()]);
+        assert_eq!(transfer_selection_label(selected.len()), "已选 1 条");
+        assert!(transfer_next_enabled(&selected, false));
+        assert!(!transfer_next_enabled(&selected, true));
+        assert!(!transfer_next_enabled(&transfer_clear_selection(), false));
+        selected = transfer_toggle_entry(&selected, "m_1");
+        assert_eq!(
+            transfer_toggle_entry(&selected, "m_3"),
+            vec!["m_2".to_string(), "m_1".to_string(), "m_3".to_string()]
+        );
+    }
+
+    #[test]
+    fn transfer_service_labels_empty_states_and_confirm_notes() {
+        assert_eq!(service_category_label(None), "尚未配置");
+        assert_eq!(
+            service_category_label(Some(ServiceCategory::Official)),
+            "官方服务"
+        );
+        assert_eq!(
+            service_category_label(Some(ServiceCategory::Custom)),
+            "自定义服务"
+        );
+        assert_eq!(
+            transfer_targets_empty_text(0),
+            "还没有其他角色。先在角色列表新建角色，再回来交给它。"
+        );
+        assert_eq!(transfer_targets_empty_text(2), "没有可用的转交目标");
+
+        let notes = transfer_confirm_notes("小满", "阿禾", 2, Some(ServiceCategory::Custom));
+        assert_eq!(notes.len(), 7);
+        assert!(notes[0].contains("只复制上面选中的 2 条记忆"));
+        assert!(notes[0].contains("小满"));
+        assert!(notes[1].contains("阿禾得到独立副本"));
+        assert!(notes[2].contains("清除小满不会删除阿禾已收到的副本"));
+        assert!(notes[3].contains("不自动传播"));
+        assert!(notes[4].contains("不会写入共享档案"));
+        assert!(notes[5].contains("不让阿禾访问小满的聊天或索引"));
+        assert!(notes[6].contains("当前：自定义服务"));
+        assert!(notes[6].contains("无法撤回"));
+        let unconfigured = transfer_confirm_notes("小满", "阿禾", 1, None);
+        assert!(unconfigured[6].starts_with("阿禾尚未配置模型服务"));
+        assert!(unconfigured[6].contains("可能随请求发送"));
+    }
+
+    #[test]
+    fn transfer_duplicate_result_pending_and_error_texts() {
+        assert_eq!(
+            transfer_unverified_notice(),
+            "来源不可确认；目标不会把它当作事实"
+        );
+        assert_eq!(
+            transfer_duplicate_text("阿禾", false),
+            "阿禾已有相同内容与原始归属的副本，保留已有副本，不重复复制"
+        );
+        assert!(transfer_duplicate_text("阿禾", true).contains("来源链不同"));
+        assert_eq!(
+            transfer_all_duplicates_text("阿禾"),
+            "所选记忆在阿禾处都已存在，无需重复转交"
+        );
+        assert!(!transfer_confirm_enabled(true, false));
+        assert!(!transfer_confirm_enabled(false, true));
+        assert!(transfer_confirm_enabled(false, false));
+        assert_eq!(transfer_confirm_label("阿禾"), "确认交给阿禾");
+        assert_eq!(transfer_writing_text("阿禾"), "正在交给阿禾…");
+        assert_eq!(transfer_success_text("阿禾", 3), "已交给阿禾 3 条记忆");
+        assert_eq!(
+            transfer_not_saved_text("小满", "阿禾"),
+            "未写入：小满和阿禾都没有改变，可重试。"
+        );
+        assert_eq!(transfer_pending_text("阿禾"), "暂时无法确认是否已交给阿禾");
+        assert_eq!(
+            transfer_pending_out_text("阿禾", 2),
+            "交给阿禾的转交结果尚未确认（2 条）"
+        );
+        assert_eq!(
+            transfer_pending_in_text("小满", 2),
+            "小满交给你的转交结果尚未确认（2 条）"
+        );
+        assert_eq!(transfer_pending_correction_text(), "更正结果尚未确认");
+        assert_eq!(
+            transfer_pending_in_saved_text("小满", 2),
+            "已收到来自小满的 2 条记忆"
+        );
+        assert!(transfer_pending_in_not_saved_text("小满", true).contains("可回到小满重新转交"));
+        assert!(transfer_pending_in_not_saved_text("小满", false).contains("无法重试旧预览"));
+        assert_eq!(transfer_state_label(MemoryState::Current), "当前");
+        assert_eq!(transfer_state_label(MemoryState::Past), "过去（已变化）");
+        assert_eq!(transfer_source_verified_text(true), "来源可确认：是");
+        assert_eq!(transfer_source_verified_text(false), "来源可确认：否");
+        assert!(transfer_not_sync_text("小满").contains("不会同步"));
+
+        let load_cases = [
+            (TransferLoadError::Stale, MEMORY_STALE_TEXT),
+            (TransferLoadError::ClearInProgress, ORGANIZE_CLEARING_TEXT),
+            (TransferLoadError::Busy, "当前有其他操作进行中，请稍后重试"),
+            (TransferLoadError::Unavailable, "无法读取记忆，暂时不能转交"),
+            (TransferLoadError::Unverified, PENDING_VERIFICATION_TEXT),
+            (
+                TransferLoadError::InvalidSelection,
+                "所选条目已不可转交，请重新选择",
+            ),
+        ];
+        for (error, text) in load_cases {
+            assert_eq!(transfer_load_error_text(error), text);
+        }
+        assert_eq!(
+            transfer_preview_rejection_text(TransferPreviewRejection::InvalidSelection),
+            "所选条目已不可转交，请重新选择"
+        );
+        assert!(
+            transfer_preview_rejection_text(TransferPreviewRejection::TargetInvalid)
+                .contains("重新选择目标")
+        );
+        assert_eq!(
+            transfer_preview_rejection_text(TransferPreviewRejection::Storage),
+            "无法生成预览，请稍后重试"
+        );
+    }
+
+    #[test]
+    fn transfer_confirm_rejection_and_recheck_mappings() {
+        let effect =
+            transfer_rejection_effect(TransferConfirmRejection::SourceChanged, "小满", "阿禾");
+        assert_eq!(effect.action, TransferRejectionAction::BackToSelect);
+        assert!(effect.text.contains("重新核对"));
+        let effect =
+            transfer_rejection_effect(TransferConfirmRejection::TargetChanged, "小满", "阿禾");
+        assert_eq!(effect.action, TransferRejectionAction::BackToTarget);
+        assert!(effect.text.contains("重新选择目标"));
+        let effect =
+            transfer_rejection_effect(TransferConfirmRejection::TargetLocked, "小满", "阿禾");
+        assert_eq!(effect.action, TransferRejectionAction::BackToTarget);
+        assert!(effect.text.contains("阿禾的转交区正在核实"));
+        for rejection in [
+            TransferConfirmRejection::NotPreviewed,
+            TransferConfirmRejection::DuplicatesChanged,
+            TransferConfirmRejection::NothingToTransfer,
+        ] {
+            assert_eq!(
+                transfer_rejection_effect(rejection, "小满", "阿禾").action,
+                TransferRejectionAction::Repreview
+            );
+        }
+        let effect = transfer_rejection_effect(TransferConfirmRejection::Storage, "小满", "阿禾");
+        assert_eq!(effect.action, TransferRejectionAction::Stay);
+        assert_eq!(effect.text, "未写入：小满和阿禾都没有改变，可重试。");
+        for rejection in [
+            TransferConfirmRejection::Busy,
+            TransferConfirmRejection::NotPreviewed,
+            TransferConfirmRejection::Stale,
+            TransferConfirmRejection::ClearInProgress,
+            TransferConfirmRejection::Unavailable,
+            TransferConfirmRejection::Unverified,
+        ] {
+            let effect = transfer_rejection_effect(rejection, "小满", "阿禾");
+            assert!(!effect.text.is_empty(), "{rejection:?}");
+        }
+
+        let saved = transfer_recheck_effect(
+            TransferRecheckResult::Saved {
+                target: "阿禾".to_string(),
+                count: 2,
+            },
+            "小满",
+        );
+        assert_eq!(saved.action, TransferRecheckAction::Resolved);
+        assert_eq!(saved.announcement.as_deref(), Some("已交给阿禾 2 条记忆"));
+        assert!(saved.text.is_none());
+        let not_saved = transfer_recheck_effect(
+            TransferRecheckResult::NotSaved {
+                target: "阿禾".to_string(),
+                retryable: true,
+            },
+            "小满",
+        );
+        assert_eq!(not_saved.action, TransferRecheckAction::Retry);
+        assert_eq!(
+            not_saved.text.as_deref(),
+            Some("未写入：小满和阿禾都没有改变，可重试。")
+        );
+        let not_saved_restart = transfer_recheck_effect(
+            TransferRecheckResult::NotSaved {
+                target: "阿禾".to_string(),
+                retryable: false,
+            },
+            "小满",
+        );
+        assert_eq!(not_saved_restart.action, TransferRecheckAction::Reload);
+        assert!(not_saved_restart
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("无法重试旧预览")));
+        let pending = transfer_recheck_effect(
+            TransferRecheckResult::StillPending {
+                target: "阿禾".to_string(),
+                count: 2,
+            },
+            "小满",
+        );
+        assert_eq!(pending.action, TransferRecheckAction::StillPending);
+        assert_eq!(pending.text.as_deref(), Some("暂时无法确认是否已交给阿禾"));
+        for result in [
+            TransferRecheckResult::Stale,
+            TransferRecheckResult::ClearInProgress,
+            TransferRecheckResult::Busy,
+            TransferRecheckResult::NothingPending,
+        ] {
+            let effect = transfer_recheck_effect(result, "小满");
+            assert!(effect.text.is_some());
+            assert!(effect.announcement.is_none());
+        }
+
+        // 目标侧成功不得误报「已交给目标」；NotSaved 方向区分；correction 用纠正文案。
+        let target_saved = transfer_banner_recheck_effect(
+            TransferRecheckResult::Saved {
+                target: "阿禾".to_string(),
+                count: 2,
+            },
+            TransferRecheckSide::TargetAppend,
+            "小满",
+        );
+        assert_eq!(target_saved.action, TransferRecheckAction::Resolved);
+        assert_eq!(
+            target_saved.announcement.as_deref(),
+            Some("已收到来自小满的 2 条记忆")
+        );
+        assert!(!target_saved
+            .announcement
+            .as_deref()
+            .unwrap()
+            .contains("已交给"));
+        let source_saved = transfer_banner_recheck_effect(
+            TransferRecheckResult::Saved {
+                target: "阿禾".to_string(),
+                count: 2,
+            },
+            TransferRecheckSide::Source,
+            "小满",
+        );
+        assert_eq!(
+            source_saved.announcement.as_deref(),
+            Some("已交给阿禾 2 条记忆")
+        );
+        let correction_saved = transfer_banner_recheck_effect(
+            TransferRecheckResult::Saved {
+                target: "阿禾".to_string(),
+                count: 1,
+            },
+            TransferRecheckSide::TargetCorrection,
+            "阿禾",
+        );
+        assert_eq!(
+            correction_saved.announcement.as_deref(),
+            Some(MEMORY_UPDATED_ANNOUNCEMENT)
+        );
+        let target_not_saved_retry = transfer_banner_recheck_effect(
+            TransferRecheckResult::NotSaved {
+                target: "阿禾".to_string(),
+                retryable: true,
+            },
+            TransferRecheckSide::TargetAppend,
+            "小满",
+        );
+        assert_eq!(target_not_saved_retry.action, TransferRecheckAction::Retry);
+        assert!(target_not_saved_retry
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("尚未收到")));
+        let target_not_saved_restart = transfer_banner_recheck_effect(
+            TransferRecheckResult::NotSaved {
+                target: "阿禾".to_string(),
+                retryable: false,
+            },
+            TransferRecheckSide::TargetAppend,
+            "小满",
+        );
+        assert_eq!(
+            target_not_saved_restart.action,
+            TransferRecheckAction::Reload
+        );
+        assert!(target_not_saved_restart
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("无法重试旧预览")));
+        let source_not_saved_restart = transfer_banner_recheck_effect(
+            TransferRecheckResult::NotSaved {
+                target: "阿禾".to_string(),
+                retryable: false,
+            },
+            TransferRecheckSide::Source,
+            "小满",
+        );
+        assert_eq!(
+            source_not_saved_restart.action,
+            TransferRecheckAction::Reload
+        );
+        assert!(source_not_saved_restart
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("没有保留") && !text.contains("没有改变")));
+        let correction_not_saved = transfer_banner_recheck_effect(
+            TransferRecheckResult::NotSaved {
+                target: "阿禾".to_string(),
+                retryable: false,
+            },
+            TransferRecheckSide::TargetCorrection,
+            "阿禾",
+        );
+        assert_eq!(
+            correction_not_saved.text.as_deref(),
+            Some(CORRECTION_FAILED_TEXT)
+        );
+        let pending_in = transfer_banner_recheck_effect(
+            TransferRecheckResult::StillPending {
+                target: "阿禾".to_string(),
+                count: 3,
+            },
+            TransferRecheckSide::TargetAppend,
+            "小满",
+        );
+        assert_eq!(
+            pending_in.text.as_deref(),
+            Some("小满交给你的转交结果尚未确认（3 条）")
+        );
+        let pending_correction = transfer_banner_recheck_effect(
+            TransferRecheckResult::StillPending {
+                target: "阿禾".to_string(),
+                count: 1,
+            },
+            TransferRecheckSide::TargetCorrection,
+            "阿禾",
+        );
+        assert_eq!(pending_correction.text.as_deref(), Some("更正结果尚未确认"));
+        let nothing_correction = transfer_banner_recheck_effect(
+            TransferRecheckResult::NothingPending,
+            TransferRecheckSide::TargetCorrection,
+            "阿禾",
+        );
+        assert!(nothing_correction
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("更正")));
+
+        // 原生与转入 pending 同时存在时分别保留两类结果并去重合并。
+        let (announcement, error) = combine_recheck_messages(
+            &[
+                MEMORY_UPDATED_ANNOUNCEMENT.to_string(),
+                MEMORY_UPDATED_ANNOUNCEMENT.to_string(),
+            ],
+            &[],
+        );
+        assert_eq!(announcement.as_deref(), Some(MEMORY_UPDATED_ANNOUNCEMENT));
+        assert!(error.is_none());
+        let (announcement, error) = combine_recheck_messages(
+            &["已交给阿禾 1 条记忆".to_string()],
+            &[
+                MEMORY_CHANGE_NOT_SAVED_TEXT.to_string(),
+                MEMORY_CHANGE_NOT_SAVED_TEXT.to_string(),
+            ],
+        );
+        assert_eq!(announcement.as_deref(), Some("已交给阿禾 1 条记忆"));
+        assert_eq!(error.as_deref(), Some(MEMORY_CHANGE_NOT_SAVED_TEXT));
+        let (announcement, error) = combine_recheck_messages(
+            &["A".to_string(), "B".to_string()],
+            &["E1".to_string(), "E2".to_string()],
+        );
+        assert_eq!(announcement.as_deref(), Some("A；B"));
+        assert_eq!(error.as_deref(), Some("E1；E2"));
+    }
+
+    #[test]
+    fn transfer_origin_lines_and_focus_targets() {
+        let origin = TransferOriginView {
+            label: "来自角色『小满』的记忆（迁移）".to_string(),
+            readable: "小满 → 阿禾".to_string(),
+            original_role_name: "小满".to_string(),
+            original_source_verified: false,
+            original_recorded_at: "2026-12-20".to_string(),
+            transferred_from_name: "阿禾".to_string(),
+            transferred_at: "2026-12-31".to_string(),
+            chain: vec![
+                crate::chat::controller::TransferHopView {
+                    from_role_name: "小满".to_string(),
+                    to_role_name: "阿禾".to_string(),
+                    transferred_at: "2026-12-31".to_string(),
+                    attribution: "转交",
+                },
+                crate::chat::controller::TransferHopView {
+                    from_role_name: "阿禾".to_string(),
+                    to_role_name: "阿星".to_string(),
+                    transferred_at: "2027-01-01".to_string(),
+                    attribution: "更正并转交",
+                },
+            ],
+        };
+        let lines = transfer_origin_lines(&origin);
+        assert!(lines[0].contains("小满（来源可确认：否）"));
+        assert_eq!(lines[1], "直接来源：阿禾");
+        assert_eq!(lines[2], "原始形成时间：2026-12-20");
+        assert_eq!(lines[3], "转交时间：2026-12-31");
+        assert!(lines[4].contains("小满 → 阿禾"));
+        assert!(lines[5].contains("更正并转交"));
+        assert_eq!(lines.len(), 6);
+
+        assert_eq!(
+            focus_after_correction_saved_scoped(CorrectionKind::Mistaken, "t_1", true),
+            FocusTarget::TransferCorrectedSection
+        );
+        assert_eq!(
+            focus_after_correction_saved_scoped(CorrectionKind::Changed, "t_1", true),
+            FocusTarget::EntryAction("t_1".to_string())
+        );
+        assert_eq!(
+            focus_after_correction_saved_scoped(CorrectionKind::Remove, "m_1", false),
+            FocusTarget::CorrectedSection
+        );
+        assert_eq!(transfer_exit_focus(true), Some(FocusTarget::TransferEntry));
+        assert_eq!(transfer_exit_focus(false), None);
+
+        // 来源提示区分链/归属无效与原始来源未确认，可同时出现。
+        assert!(transfer_source_notices(true, true).is_empty());
+        assert_eq!(
+            transfer_source_notices(false, true),
+            vec![TRANSFER_UNVERIFIED_NOTICE]
+        );
+        assert_eq!(
+            transfer_source_notices(true, false),
+            vec![TRANSFER_ORIGIN_INVALID_NOTICE]
+        );
+        assert_eq!(
+            transfer_source_notices(false, false),
+            vec![TRANSFER_ORIGIN_INVALID_NOTICE, TRANSFER_UNVERIFIED_NOTICE]
+        );
+        assert_eq!(transfer_copy_verified_text(true, true), "来源可确认：是");
+        assert_eq!(transfer_copy_verified_text(false, true), "来源可确认：否");
+        assert_eq!(
+            transfer_copy_verified_text(true, false),
+            "来源可确认：否（来源链或归属无法确认）"
+        );
+        assert!(MEMORY_CHANGE_NOT_SAVED_TEXT.contains("本角色记忆"));
+        assert!(TRANSFER_STALE_FLOW_TEXT.contains("旧预览已作废"));
+
+        // 结果不明时返回源记忆页仍可用，写入中忽略；非结果不明沿用层级。
+        assert_eq!(
+            back_decision_for(PageStep::TransferPreview, false, false, false, true),
+            BackDecision::ReturnTo(PageStep::Main)
+        );
+        assert_eq!(
+            back_decision_for(PageStep::TransferPreview, true, false, false, true),
+            BackDecision::Ignore
+        );
+        assert_eq!(
+            back_decision_for(PageStep::TransferPreview, false, false, false, false),
+            BackDecision::ReturnTo(PageStep::TransferTarget)
+        );
+    }
+
+    #[test]
+    fn transfer_discard_plans_and_late_preview_cleanup() {
+        use TransferDiscardPlan::{All, Nothing, Target};
+
+        // 取消/退出/返回改选：有目标带目标（已知 preview_id 带 id）；无目标清全部。
+        assert_eq!(
+            transfer_discard_plan(PageStep::Main, Some(2), Some(10)),
+            Nothing
+        );
+        assert_eq!(
+            transfer_discard_plan(PageStep::TransferSelect, None, None),
+            All
+        );
+        assert_eq!(
+            transfer_discard_plan(PageStep::TransferTarget, Some(2), None),
+            Target {
+                target_role_id: 2,
+                preview_id: None
+            }
+        );
+        assert_eq!(
+            transfer_discard_plan(PageStep::TransferPreview, Some(2), Some(10)),
+            Target {
+                target_role_id: 2,
+                preview_id: Some(10)
+            }
+        );
+        // 离页/重建/角色/epoch 切换清当前角色全部预览。
+        assert_eq!(transfer_leave_discard_plan(), All);
+
+        // 迟到响应：epoch 已变即按该响应 preview_id 清理；即使同目标已有 P2，
+        // 仍返回旧 P1 的清理计划（控制器按 id 精确处理，P1 已被替换则 Nothing，不误删 P2）。
+        assert_eq!(transfer_late_preview_discard(3, 3, 2, 10), None);
+        assert_eq!(transfer_late_preview_discard(2, 3, 2, 10), Some((2, 10)));
+        // P1(10) 与 P2(11) 清理计划各自带 id，不互相覆盖。
+        assert_eq!(
+            transfer_discard_plan(PageStep::TransferPreview, Some(2), Some(10)),
+            Target {
+                target_role_id: 2,
+                preview_id: Some(10)
+            }
+        );
+        assert_eq!(
+            transfer_discard_plan(PageStep::TransferPreview, Some(2), Some(11)),
+            Target {
+                target_role_id: 2,
+                preview_id: Some(11)
+            }
+        );
+
+        // 多目标独立：A→B 与 A→C 的 pending/重查文案互不混用。
+        let saved_b = transfer_banner_recheck_effect(
+            TransferRecheckResult::Saved {
+                target: "B".to_string(),
+                count: 1,
+            },
+            TransferRecheckSide::Source,
+            "A",
+        );
+        let saved_c = transfer_banner_recheck_effect(
+            TransferRecheckResult::Saved {
+                target: "C".to_string(),
+                count: 1,
+            },
+            TransferRecheckSide::Source,
+            "A",
+        );
+        assert_eq!(saved_b.announcement.as_deref(), Some("已交给B 1 条记忆"));
+        assert_eq!(saved_c.announcement.as_deref(), Some("已交给C 1 条记忆"));
+        let pending_b = transfer_banner_recheck_effect(
+            TransferRecheckResult::StillPending {
+                target: "B".to_string(),
+                count: 1,
+            },
+            TransferRecheckSide::Source,
+            "A",
+        );
+        let pending_c = transfer_banner_recheck_effect(
+            TransferRecheckResult::StillPending {
+                target: "C".to_string(),
+                count: 1,
+            },
+            TransferRecheckSide::Source,
+            "A",
+        );
+        assert_eq!(
+            pending_b.text.as_deref(),
+            Some("交给B的转交结果尚未确认（1 条）")
+        );
+        assert_eq!(
+            pending_c.text.as_deref(),
+            Some("交给C的转交结果尚未确认（1 条）")
+        );
+        assert_ne!(pending_b.text, pending_c.text);
+
+        // retryable=false：动作不是 Retry，不提供旧预览重试。
+        let non_retry = transfer_recheck_effect(
+            TransferRecheckResult::NotSaved {
+                target: "B".to_string(),
+                retryable: false,
+            },
+            "A",
+        );
+        assert_eq!(non_retry.action, TransferRecheckAction::Reload);
+        assert_ne!(non_retry.action, TransferRecheckAction::Retry);
+        let retry = transfer_recheck_effect(
+            TransferRecheckResult::NotSaved {
+                target: "B".to_string(),
+                retryable: true,
+            },
+            "A",
+        );
+        assert_eq!(retry.action, TransferRecheckAction::Retry);
     }
 }
