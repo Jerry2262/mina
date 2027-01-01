@@ -14,6 +14,7 @@ import time
 import xml.etree.ElementTree as ET
 
 from harness import (MAINTENANCE_LABEL, PKG, assert_chat_root, node_center,
+                     assert_touch_target, find_text_node, open_more_menu, close_more_menu,
                      open_maintenance_from_menu, require, ui_texts, until)
 
 ALLOWED_EVENTS = frozenset({
@@ -136,6 +137,19 @@ def run_host(session):
     session.launch()
     first = session.pids[-1]
     assert_chat_root(device)
+    role = find_text_node(device, ('当前角色：mina，切换角色',))
+    assert_touch_target(device, role, '当前角色')
+    settings, maintenance = open_more_menu(device)
+    labels = ('设置', '个人档案', '角色记忆', '最近请求', '更新与诊断', '清除本机历史…')
+    positions = []
+    for label in labels:
+        item = {labels[0]: settings, MAINTENANCE_LABEL: maintenance}.get(label)
+        if item is None:
+            item = find_text_node(device, (label,), exact=False)
+        assert_touch_target(device, item, label)
+        positions.append(node_center(item)[1])
+    require(positions == sorted(set(positions)), '更多菜单六项顺序不符')
+    close_more_menu(device)
     device.press('back')
     until(lambda: device.app_current().get('package') != PKG, '对话根页面返回未退出')
     session.adb('shell', 'am', 'start', '-W', '-n', f'{PKG}/.MainActivity')

@@ -98,6 +98,7 @@ class FakeChatServer:
         self._expected_stream = False
         self._expected_reasoning_effort = None
         self._expected_role_prompt = None
+        self._expected_system_messages = _UNSET
         self._hold_enabled = False
         self._hold_event = None
         self._server = None
@@ -169,8 +170,13 @@ class FakeChatServer:
 
     # ---- 场景配置 ---------------------------------------------------------
     def expect(self, *, key=None, model=None, stream=None,
-               reasoning_effort=_UNSET, role_prompt=_UNSET):
+               reasoning_effort=_UNSET, role_prompt=_UNSET, system_messages=_UNSET):
+        """元组精确校验全部前置 system；显式 None 只验前缀结构，由调用方核对动态正文。"""
+        if system_messages is not _UNSET and role_prompt is not _UNSET:
+            raise ValueError('system_messages 与 role_prompt 互斥')
         with self._cond:
+            if system_messages is not _UNSET:
+                self._expected_system_messages = system_messages
             if key is not None:
                 self._expected_key = key
             if model is not None:
@@ -180,6 +186,7 @@ class FakeChatServer:
             if reasoning_effort is not _UNSET:
                 self._expected_reasoning_effort = reasoning_effort
             if role_prompt is not _UNSET:
+                self._expected_system_messages = _UNSET
                 # 空/全空白角色按省略 system 处理；有效角色要求请求中的内容已裁剪。
                 normalized = role_prompt.strip() if isinstance(role_prompt, str) else None
                 self._expected_role_prompt = normalized or None
@@ -351,11 +358,12 @@ class FakeChatServer:
             expected_stream = self._expected_stream
             expected_reasoning = self._expected_reasoning_effort
             expected_role = self._expected_role_prompt
+            systems = self._expected_system_messages
             extra_headers = dict(self._headers)
         violations = self._validate(method, handler.path, handler.headers, body,
                                     parsed, expected_key, expected_model,
                                     expected_stream, expected_reasoning,
-                                    expected_role)
+                                    expected_role, systems)
         request = RecordedRequest(method, handler.path, handler.headers, body,
                                   parsed, violations)
         with self._cond:
@@ -444,7 +452,7 @@ class FakeChatServer:
 
     def _validate(self, method, path, headers, body, parsed, expected_key,
                   expected_model, expected_stream, expected_reasoning_effort,
-                  expected_role_prompt):
+                  expected_role_prompt, systems=_UNSET):
         violations = []
         if method != 'POST':
             violations.append('method != POST')
@@ -504,9 +512,12 @@ class FakeChatServer:
             role = message.get('role')
             if role == 'system':
                 system_indices.append(index)
-                if index != 0:
+                if systems is not _UNSET:
+                    if index != len(system_indices) - 1:
+                        violations.append('system outside prefix')
+                elif index != 0:
                     violations.append('system message not first')
-                if expected_role_prompt is None:
+                elif expected_role_prompt is None:
                     violations.append('unexpected system message')
                 elif message.get('content') != expected_role_prompt:
                     violations.append('system content mismatch')
@@ -515,7 +526,10 @@ class FakeChatServer:
             content = message.get('content')
             if not isinstance(content, str) or not content:
                 violations.append(f'message {index} content invalid')
-        if expected_role_prompt is not None:
+        if systems is not _UNSET:
+            if systems is not None and tuple(messages[i].get('content') for i in system_indices) != systems:
+                violations.append('system prefix mismatch')
+        elif expected_role_prompt is not None:
             if not system_indices:
                 violations.append('system message missing')
             elif len(system_indices) > 1:

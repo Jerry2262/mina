@@ -1142,6 +1142,7 @@ def execute(apk, out, serial, avd, chat_dir, run_class=ChatRun):
 def main(run_class=ChatRun, description=__doc__, prefix='chat-'):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument('apk', type=Path)
+    parser.add_argument('--out', type=Path, help='证据根目录，每次建立唯一子目录')
     parser.add_argument('--test-chat', type=Path, default=None,
                         help='测试 CA/服务器证书目录（默认 MINA_TEST_CHAT 或 .local/test-chat）')
     args = parser.parse_args()
@@ -1150,6 +1151,8 @@ def main(run_class=ChatRun, description=__doc__, prefix='chat-'):
     manual_avd = os.environ.get('MINA_MANUAL_AVD', 'mina_manual')
     manual_serial = os.environ.get('MINA_MANUAL_SERIAL', 'emulator-5556')
     require(re.fullmatch(r'emulator-\d+', serial), '只接受 Android 模拟器序列号')
+    if run_class is not ChatRun:
+        require((avd, serial) == ('mina_api34', 'emulator-5554'), '专项仅允许专用自动化 AVD')
     require(serial != manual_serial and avd != manual_avd,
             f'拒绝操作人工模拟器（{manual_avd}/{manual_serial}）；'
             f'聊天验收只允许专用自动化 AVD，目标不能是 {avd}/{serial}')
@@ -1162,8 +1165,10 @@ def main(run_class=ChatRun, description=__doc__, prefix='chat-'):
     if not artifacts.is_absolute():
         artifacts = ROOT / artifacts
     artifacts = artifacts.resolve()
-    artifacts.mkdir(parents=True, exist_ok=True)
     lock_dir = Path(os.environ.get('ANDROID_AVD_HOME') or artifacts)
+    if args.out:
+        artifacts = args.out.expanduser().resolve()
+    artifacts.mkdir(parents=True, exist_ok=True)
     lock_dir.mkdir(parents=True, exist_ok=True)
     with (lock_dir / f'{serial}.lock').open('a') as lock:
         deadline = time.monotonic() + LOCK_TIMEOUT

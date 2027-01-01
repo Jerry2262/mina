@@ -1,8 +1,11 @@
 """Exercise a frozen release APK on Mina's dedicated test AVD.
 
-Run = host acceptance on a release candidate: cold start directly to chat
-(wordmark + More menu), maintenance via More, in-page export feedback, and
-system back navigation. No old home page or 2048/demo entry is allowed.
+Run = host acceptance on a frozen release candidate: cold start
+directly to the current role (role button + More menu), maintenance via More,
+in-page export feedback, and system back navigation. No old home page or
+2048/demo entry is allowed. The script never configures a model, sends chat or
+starts an update check, so it makes no model-network request; this is a static
+test boundary, not a measured request count.
 """
 
 import argparse
@@ -11,19 +14,42 @@ import os
 from pathlib import Path
 import re
 import ssl
+import subprocess
 import sys
 import tempfile
 import time
 import traceback
 import zipfile
 
-from harness import Session, require, sha256
-from host import run_host
+from harness import PKG, Session, require, sha256
+from host import installed_version, run_host
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ARTIFACTS = ROOT / '.local/artifacts'
 LOCK_TIMEOUT = 900
 TEST_CA = ROOT / 'android/app/src/debug/res/raw/mina_test_ca.pem'
+
+
+def sdk_tool(name):
+    sdk = Path(os.environ.get('ANDROID_HOME') or ROOT / '.local/env/android-sdk')
+    path = sdk / 'build-tools/35.0.0' / name
+    require(path.is_file() and os.access(path, os.X_OK), f'缺少 Android 工具：{path}')
+    return path
+
+
+def apk_version(apk):
+    """读取候选 APK 的包名、版本名与 versionCode（不依赖工作树版本元数据）。"""
+    result = subprocess.run([str(sdk_tool('aapt')), 'dump', 'badging', str(apk)],
+                            capture_output=True, text=True, timeout=60)
+    require(result.returncode == 0, f'无法读取 APK 版本：{apk.name}')
+    first = result.stdout.splitlines()[0] if result.stdout else ''
+    fields = dict(re.findall(r"(\w+)='([^']*)'", first))
+    version = fields.get('versionName')
+    code = fields.get('versionCode')
+    require(fields.get('name') == PKG, f'APK 包名不符：{fields.get("name")}')
+    require(version and code and re.fullmatch(r'[0-9]+', code),
+            f'APK 版本字段无效：{apk.name}')
+    return version, int(code)
 
 
 def test_ca_markers():
@@ -64,17 +90,33 @@ def assert_release_payload(apk):
     require(not hits, '发布候选泄漏调试测试 CA：' + '；'.join(sorted(set(hits))[:5]))
 
 
-def smoke(apk, out, serial, avd):
+def smoke(apk, out, serial, avd, expected_version=None):
     started = time.monotonic()
     digest = sha256(apk)
+    candidate_version = apk_version(apk)
+    if expected_version is not None:
+        require(candidate_version == expected_version,
+                f'候选 APK 不是指定版本：{candidate_version[0]}/{candidate_version[1]}，'
+                f'期望 {expected_version[0]}/{expected_version[1]}')
     (out / 'apk.sha256').write_text(f'{digest}  {apk.name}\n')
     print(f'{serial} APK sha256={digest} 证据目录：{out}', flush=True)
     session = Session(apk, out, digest, serial, avd)
     status = 'FAIL'
     failure = None
+    details = {
+        'candidateVersionName': candidate_version[0],
+        'candidateVersionCode': candidate_version[1],
+        'expectedVersion': list(expected_version) if expected_version else None,
+        'modelRequests': 'not configured or sent by this script (static boundary; not network-measured)',
+    }
     try:
         assert_release_payload(apk)
         session.prepare()
+        version, code = installed_version(session)
+        require((version, code) == candidate_version,
+                f'已安装版本与候选 APK 不一致：已安装 {version}/{code}，'
+                f'候选 {candidate_version[0]}/{candidate_version[1]}')
+        details.update({'installedVersionName': version, 'installedVersionCode': code})
         run_host(session)
         session.collect_logs()
         session.verify_clean()
@@ -90,15 +132,25 @@ def smoke(apk, out, serial, avd):
                 session.collect_logs()
             except Exception as error:
                 print(f'WARN 收集进程日志失败：{error}', file=sys.stderr)
-        session.write_summary(status, failure)
+        session.write_summary(status, failure, details)
     print(f'PASS {digest} 发布候选宿主验收（冷启、返回、维护、导出）'
           f'耗时 {time.monotonic() - started:.1f}s', flush=True)
+
+
+def parse_expected_version(value):
+    match = re.fullmatch(r'([0-9]+\.[0-9]+\.[0-9]+)/([0-9]+)', value or '')
+    require(match is not None, '--expected-version 格式应为 版本名/版本号，例如 0.1.7/107')
+    return match.group(1), int(match.group(2))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('apk', type=Path)
+    parser.add_argument('--expected-version', metavar='NAME/CODE',
+                        help='可选：要求候选 APK 恰为该版本（本次发版由执行者传入 0.1.7/107）')
     args = parser.parse_args()
+    expected_version = (parse_expected_version(args.expected_version)
+                        if args.expected_version else None)
     serial = os.environ.get('ANDROID_SERIAL', 'emulator-5554')
     avd = os.environ.get('MINA_AVD', 'mina_api34')
     manual_avd = os.environ.get('MINA_MANUAL_AVD', 'mina_manual')
@@ -127,7 +179,7 @@ def main():
                     raise TimeoutError(f'等待模拟器锁超时：{lock.name}')
                 time.sleep(1)
         out = Path(tempfile.mkdtemp(prefix='smoke-', dir=artifacts))
-        smoke(args.apk, out, serial, avd)
+        smoke(args.apk, out, serial, avd, expected_version=expected_version)
 
 
 if __name__ == '__main__':

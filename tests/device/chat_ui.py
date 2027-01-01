@@ -34,7 +34,7 @@ ERROR_SETTINGS_SAVE_FAILED_HINTS = ('保存失败，请稍后重试',)
 SAVED_KEY_TEXTS = ('已保存',)
 # 空 API Key 输入框在无障碍树中可能只暴露占位文案；这些都不是已保存的密钥。
 KEY_PLACEHOLDER_TEXTS = ('', 'API Key', 'API 密钥', '密钥', '请输入 API Key',
-                         '已保存，留空则保持不变')
+                         '已保存，留空则保持不变', '已保存，留空保持不变')
 DEFAULT_BASE_URL = 'https://api.deepseek.com'
 DEFAULT_MODEL = 'deepseek-flash'
 SETTINGS_LABELS = {'base': '基础地址', 'model': '模型名', 'key': 'API Key'}
@@ -204,8 +204,16 @@ def set_settings_field(session, name, value, timeout=8):
         assert_key_input_visible(session, value)
 
 
+def _key_node(session):
+    nodes = pkg_nodes(session.device)
+    for node in nodes:
+        if node.get('resource-id', '').split('/')[-1] == 'role-settings-api-key':
+            return node
+    return field_for_label(nodes, SETTINGS_LABELS['key'])
+
+
 def _key_value_visible(session, value):
-    node = field_for_label(pkg_nodes(session.device), SETTINGS_LABELS['key'])
+    node = _key_node(session)
     return node is not None and node.get('text') == value
 
 
@@ -220,7 +228,8 @@ def _wait_key_value(session, value, timeout=5):
 
 def assert_key_input_visible(session, value):
     """断言 API Key 是可见文本输入：无 password 掩码属性、有可见边界并完整显示测试密钥。"""
-    node = settings_fields(session)['key']
+    node = _key_node(session)
+    require(node is not None, '未找到 API Key 输入框')
     x0, y0, x1, y1 = node_bounds(node)
     require(x1 > x0 and y1 > y0, 'API Key 输入框没有有效可见边界')
     require((node.get('password') or '').lower() != 'true',
@@ -268,7 +277,8 @@ def paste_settings_key_from_system_clipboard(session, value, timeout=20):
     返回实际生效的系统粘贴方式，供验收证据记录。
     """
     device = session.device
-    node = settings_fields(session)['key']
+    node = _key_node(session)
+    require(node is not None, '粘贴前未找到 API Key 输入框')
     x, y = node_center(node)
     method = None
     try:
@@ -500,10 +510,12 @@ def return_from_background(session, timeout=15):
     wait_chat_page(session, timeout)
 
 
-def wait_empty(session, timeout=10):
+def wait_empty(session, timeout=10, *, name='mina'):
     wait_chat_page(session, timeout)
-    _find_chat_text(session, EMPTY_HINTS, False, timeout,
-                    '空态未出现“还没有对话，和 mina 说点什么吧”')
+    labels = (f'还没有对话，和{name}说点什么吧',)
+    if name == 'mina':
+        labels += EMPTY_HINTS
+    _find_chat_text(session, labels, False, timeout, '未出现当前角色的空对话提示')
 
 
 def assert_chat_root(device):

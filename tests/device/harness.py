@@ -108,9 +108,17 @@ def assert_touch_target(device, node, label, dp=48):
             f'要求至少 {minimum:.0f}px（{density}dpi）')
 
 
+def chat_header(device):
+    nodes = pkg_nodes(device)
+    for pattern in (r'当前角色：.+，切换角色', WORDMARK_LABEL):
+        for node in nodes:
+            if any(re.fullmatch(pattern, node.get(k, '').strip()) for k in ('text', 'content-desc')):
+                return [node]  # XML 叶节点自身的布尔值为假
+
+
 def wait_chat_root(device, timeout=20):
-    """等待对话主界面（mina 词标 + 更多；无旧首页/演示残留）。"""
-    wordmark = find_text_node(device, (WORDMARK_LABEL,), timeout=timeout)
+    """当前角色（旧版为 mina 词标）+ 更多；无旧首页/演示残留。"""
+    wordmark, = until(lambda: chat_header(device), '未找到对话页顶栏', timeout)
     more = find_text_node(device, (MORE_LABEL,), timeout=timeout)
     assert_no_demo_entry(device, '对话主界面')
     stale = sorted(set(OLD_HOME_MARKERS) & ui_texts(device))
@@ -126,8 +134,12 @@ def assert_chat_root(device, timeout=20):
 def open_more_menu(device, timeout=10):
     _, more = wait_chat_root(device, timeout=timeout)
     device.click(*node_center(more))
-    settings = find_text_node(device, (SETTINGS_LABEL,), timeout=timeout)
     maintenance = find_text_node(device, (MAINTENANCE_LABEL,), timeout=timeout)
+    settings, = until(lambda: [n for n in pkg_nodes(device)
+                               if any(re.fullmatch(r'设置(?:\s*，.*)?', n.get(k, '').strip())
+                                      for k in ('text', 'content-desc'))
+                               and node_center(n)[1] < node_center(maintenance)[1]][:1],
+                      '更多菜单缺少设置', timeout)
     require(node_center(settings)[1] < node_center(maintenance)[1],
             '“更多”菜单项顺序应为“设置”在“更新与诊断”之前')
     return settings, maintenance
@@ -223,7 +235,7 @@ class Session:
             # 冷启动模拟器偶发 System UI ANR 弹窗抢占前台；只处理系统 UI 弹窗，
             # 不掩盖 mina 自身的崩溃或 ANR。首次 WebView 加载也可能较慢。
             self.dismiss_system_ui_anr()
-            if {WORDMARK_LABEL, MORE_LABEL} <= ui_texts(self.device):
+            if MORE_LABEL in ui_texts(self.device) and chat_header(self.device):
                 return
             if time.monotonic() >= deadline:
                 raise RuntimeError('对话主界面未渲染')
