@@ -77,6 +77,45 @@ def role_prompt(name):
     return ROLE_PROMPTS.get(name, '')
 
 
+def _page_value(session, expression):
+    """只读已渲染 WebView DOM；不读取应用内部状态，也不落盘正文。"""
+    from context_26_helpers import WebView
+
+    with WebView(session) as view:
+        return view.js(expression)
+
+
+def try_page_text(session, selector='.memory-root'):
+    value = _page_value(
+        session, f'q({json.dumps(selector)})?.textContent ?? null')
+    return value if isinstance(value, str) else None
+
+
+def page_text(session, selector='.memory-root'):
+    value = try_page_text(session, selector)
+    require(value is not None and value != '',
+            f'未读取到完整页面文本：{selector}')
+    return value
+
+
+def page_exists(session, selector):
+    return bool(_page_value(session, f'!!q({json.dumps(selector)})'))
+
+
+def page_count(session, selector):
+    value = _page_value(session, f'all({json.dumps(selector)}).length')
+    require(isinstance(value, int), f'无法读取页面节点数量：{selector}')
+    return value
+
+
+def page_texts(session, selector):
+    values = _page_value(
+        session,
+        f'all({json.dumps(selector)}).map(e=>(e.textContent||"").trim())')
+    require(isinstance(values, list), f'无法读取页面文本列表：{selector}')
+    return values
+
+
 def _webview_visible(session, node):
     bounds = node_bounds(node)
     if bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
@@ -96,6 +135,7 @@ def reveal(session, labels, *, exact=True, timeout=15):
     web = reasoning._webview_bounds(device)
     width, height = device.window_size()
     deadline = time.monotonic() + timeout
+    direction = 'down'
     while True:
         try:
             node = find_text_node(device, labels, timeout=0.4, exact=exact)
@@ -108,15 +148,21 @@ def reveal(session, labels, *, exact=True, timeout=15):
                     web is None or (web[0] <= cx <= web[2] and web[1] <= cy <= web[3])):
                 return node
             above = web is not None and cy < web[1]
-        else:
-            above = False
+            direction = 'up' if above else 'down'
+        before = device.dump_hierarchy() if node is None else None
         if web is not None:
-            if above:
+            if direction == 'up':
                 device.swipe(width // 2, int(height * .32), width // 2, int(height * .7), duration=.25)
             else:
                 device.swipe(width // 2, int(height * .7), width // 2, int(height * .32), duration=.25)
         else:
-            device.swipe(width // 2, int(height * .7), width // 2, int(height * .3), duration=.25)
+            if direction == 'up':
+                device.swipe(width // 2, int(height * .32), width // 2, int(height * .7), duration=.25)
+            else:
+                device.swipe(width // 2, int(height * .7), width // 2, int(height * .3), duration=.25)
+        if node is None and device.dump_hierarchy() == before:
+            # 到达滚动边界：反向查找，保证从长页底部也能回到上方目标。
+            direction = 'down' if direction == 'up' else 'up'
         if time.monotonic() >= deadline:
             raise TimeoutError(f'滚动后仍未找到可见文本：{"、".join(labels)}')
         time.sleep(.25)
@@ -147,12 +193,13 @@ def _text_nodes(device, predicate):
 def open_memory_page(session, role_name):
     open_more_menu(session.device)
     tap_text(session, '角色记忆')
-    until(lambda: ui.has_text(session.device, (f'{role_name}的记忆',))
-          or ui.has_text(session.device, ('核心记忆', '还没有记忆', '整理记忆')),
+    until(lambda: any(label in (try_page_text(session) or '')
+                      for label in (f'{role_name}的记忆', '核心记忆',
+                                    '还没有记忆', '整理记忆')),
           '记忆页未打开', 15)
-    until(lambda: not ui.has_text(session.device, ('正在读取',), exact=False)
-          and (ui.has_text(session.device, ('整理记忆',))
-               or ui.has_text(session.device, ('还没有记忆',))),
+    until(lambda: (lambda text: text is not None and '正在读取' not in text
+                   and ('整理记忆' in text or '还没有记忆' in text))(
+                       try_page_text(session)),
           '记忆页加载未完成', 15)
 
 
@@ -182,15 +229,18 @@ def open_recent_memory_tab(session, *, expect_empty=False):
     open_recent_page(session)
     tap_text(session, '记忆整理')
     if expect_empty:
-        wait_text(session, '暂无记忆整理记录')
+        until(lambda: '暂无记忆整理记录' in (try_page_text(session, '.request-root') or ''),
+              '暂无记忆整理记录', 15)
     else:
-        wait_text(session, ('记忆整理 ·', '暂无记忆整理记录'), exact=False)
+        until(lambda: any(label in (try_page_text(session, '.request-root') or '')
+                          for label in ('记忆整理 ·', '暂无记忆整理记录')),
+              '记忆整理列表未加载', 15)
 
 
 def open_recent_dialogue_tab(session):
     open_recent_page(session)
     # 默认对话；若上一次停在记忆整理，切回。
-    if ui.has_text(session.device, ('对话',)):
+    if '对话' in (try_page_text(session, '.request-root') or ''):
         tap_text(session, '对话')
 
 
@@ -203,9 +253,21 @@ def set_text_after_label(session, label, value, *, timeout=12):
     """按可访问标签定位紧随其后的 EditText/textarea 并写入，读回确认。"""
     device = session.device
     reveal(session, label, exact=True, timeout=timeout)
+    resource_ids = {
+        '档案内容': 'profile-text',
+        '我实际上……': 'memory-correction-text',
+        '现在的情况': 'memory-correction-text',
+        '结束时间': 'memory-correction-end-time',
+    }
+    resource_id = resource_ids.get(label)
 
     def locate(require_input=True):
         nodes = pkg_nodes(device)
+        if resource_id is not None:
+            for node in nodes:
+                if (node.get('resource-id') == resource_id
+                        and (node.get('class') or '').endswith('EditText')):
+                    return node
         matched = False
         for node in nodes:
             text = (node.get('text') or '').strip()
@@ -218,7 +280,10 @@ def set_text_after_label(session, label, value, *, timeout=12):
             return None
         return None
 
-    node = until(locate, f'未找到字段：{label}', timeout)
+    # XML 叶节点布尔值为 False；必须显式判断非 None，不能用 until(locate)。
+    until(lambda: locate() is not None, f'未找到字段：{label}', timeout)
+    node = locate()
+    require(node is not None, f'未找到字段：{label}')
     edits = ui.editable_nodes(device)
     index = next((i for i, item in enumerate(edits)
                   if item.get('bounds') == node.get('bounds')
@@ -229,9 +294,13 @@ def set_text_after_label(session, label, value, *, timeout=12):
             time.sleep(.25)
         except Exception:
             pass
-    current = (locate(require_input=False) or {}).get('text') or ''
+    current_node = locate(require_input=False)
+    require(current_node is not None, f'字段在输入后消失：{label}')
+    current = current_node.get('text') or ''
     if current != value:
-        target = locate(require_input=False) or node
+        target = locate(require_input=False)
+        if target is None:
+            target = node
         device.click(*node_center(target))
         time.sleep(.2)
         if len(value) > 120:
@@ -250,7 +319,9 @@ def set_text_after_label(session, label, value, *, timeout=12):
         else:
             device.send_keys(value, clear=True)
             time.sleep(.35)
-    current = (locate(require_input=False) or {}).get('text') or ''
+    current_node = locate(require_input=False)
+    require(current_node is not None, f'字段在输入后消失：{label}')
+    current = current_node.get('text') or ''
     require(current == value,
             f'字段未接受输入（期望长度 {len(value)}，实际 {len(current)}）：{label}')
     ui.hide_keyboard_if_shown(session)
@@ -286,9 +357,14 @@ def _find_all_by_text(device, needle, *, exact=True):
 
 
 def click_correction_for(session, title):
-    reveal(session, title, exact=False)
-    _click_nearest(session, '纠正', title, exact=False)
+    # 精确绑定标题节点，避免同名/正文包含标题时选到其他卡片。
+    reveal(session, title, exact=True)
+    _click_nearest(session, '纠正', title, exact=True)
     wait_text(session, '纠正这条记忆')
+    require(page_count(session, '.memory-correct-panel .memory-target-title') == 1,
+            '纠正面板目标标题不唯一或缺失')
+    target = page_text(session, '.memory-correct-panel .memory-target-title')
+    require(target == title, '纠正面板目标与所选条目不匹配')
 
 
 def correct_memory(session, role_name, title, kind, *, new_text=None, end_time=None,
@@ -310,19 +386,25 @@ def correct_memory(session, role_name, title, kind, *, new_text=None, end_time=N
     until(lambda: ui.has_text(session.device, (f'{role_name}的记忆',))
           and not ui.has_text(session.device, ('纠正这条记忆',)), '更正面板未关闭', 20)
     # 保存失败的固定错误应向上暴露，而不是当作完成。
-    if ui.has_text(session.device, ('未能保存更正', '结束时间无效', '更正内容最多'), exact=False):
+    text = page_text(session)
+    if any(marker in text for marker in ('未能保存更正', '结束时间无效', '更正内容最多')):
         raise RuntimeError(f'更正未保存：{title}')
 
 
 def expand_corrected_section(session, *, transfer=False):
     note = ('已纠正或已移除的转交副本；不作为事实，已移除副本不保留原文'
             if transfer else '已纠正')
-    if ui.has_text(session.device, ('之前记错了，不再作为事实', '已移除记录，不保留原文'), exact=False):
+    notes = ('之前记错了，不再作为事实', '已移除记录，不保留原文')
+
+    def visible():
+        text = try_page_text(session) or ''
+        return any(item in text for item in notes)
+
+    if visible():
         return
     label = '已纠正（来自其他角色）' if transfer else '已纠正 ·'
     tap_text(session, label, exact=False)
-    until(lambda: ui.has_text(session.device, ('之前记错了，不再作为事实', '已移除记录，不保留原文'), exact=False),
-          '已纠正区未展开', 10)
+    until(visible, '已纠正区未展开', 10)
 
 
 def open_index_topic(session, topic):
@@ -416,32 +498,67 @@ def change_entry(target_id, title, body, *, kind='user_statement', time_text='�
     }}
 
 
+def _proposal_checkbox_state(session, title):
+    """只读 DOM 读取标题所在提案的勾选/禁用状态。"""
+    title_json = json.dumps(title)
+    value = _page_value(session, (
+        "(()=>{"
+        "const items=all('.memory-root .memory-proposal-item').filter(it=>"
+        "(q('.memory-proposal-title',it)?.textContent??'')===" + title_json + ");"
+        "if(items.length!==1){return {count:items.length,hasCheckbox:false,"
+        "checkboxCount:null,checked:null,disabled:null};}"
+        "const boxes=all('input[type=checkbox]',items[0]);"
+        "if(boxes.length!==1){return {count:1,hasCheckbox:false,"
+        "checkboxCount:boxes.length,checked:null,disabled:null};}"
+        "const box=boxes[0];"
+        "return {count:1,hasCheckbox:true,checkboxCount:1,"
+        "checked:!!box.checked,disabled:!!box.disabled};"
+        "})()"
+    ))
+    require(isinstance(value, dict), '无法读取提案勾选状态')
+    return value
+
+
 def _toggle_proposal_title(session, title):
     device = session.device
-    anchor = reveal(session, title, exact=False)
-    ax, ay = node_center(anchor)
+    state = _proposal_checkbox_state(session, title)
+    require(state.get('count') == 1, f'提案标题不唯一或缺失：{title}')
+    require(state.get('hasCheckbox') is True, '提案复选框缺失或不唯一')
+    require(state.get('checkboxCount') == 1, '提案复选框缺失或不唯一')
+    require(state.get('disabled') is not True, '提案复选框不可用')
+    before = state.get('checked')
+    require(isinstance(before, bool), '无法读取提案勾选状态')
+    require(before is True, '待取消的提案当前未勾选')
+    reveal(session, title, exact=True)
     boxes = [n for n in pkg_nodes(device)
-             if (n.get('class') or '').endswith('CheckBox')]
-    if boxes:
-        box = min(boxes, key=lambda n: abs(node_center(n)[1] - ay))
-        before = box.get('checked')
-        device.click(*node_center(box))
-        time.sleep(.25)
-        after = min([n for n in pkg_nodes(device)
-                     if (n.get('class') or '').endswith('CheckBox')],
-                    key=lambda n: abs(node_center(n)[1] - ay)).get('checked')
-        if before == after:
-            device.click(*node_center(anchor))
-            time.sleep(.2)
-    else:
-        device.click(*node_center(anchor))
-        time.sleep(.2)
+             if (n.get('class') or '').endswith('CheckBox')
+             and title in ((n.get('text') or '') + (n.get('content-desc') or ''))]
+    require(len(boxes) == 1, '未唯一找到提案复选框')
+    box = boxes[0]
+    require((box.get('enabled') or 'true') != 'false', '提案复选框不可用')
+    device.click(*node_center(box))
+    after = None
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        time.sleep(.15)
+        current = _proposal_checkbox_state(session, title)
+        require(current.get('count') == 1, '切换后提案标题不唯一或缺失')
+        require(current.get('hasCheckbox') is True, '切换后提案复选框缺失或不唯一')
+        require(current.get('checkboxCount') == 1, '切换后提案复选框缺失或不唯一')
+        require(isinstance(current.get('checked'), bool), '切换后提案勾选状态不可读')
+        if current.get('checked') is not before:
+            after = current.get('checked')
+            break
+    require(after is False, '提案取消后仍为勾选或状态未变化')
 
 
 def _save_selected_label(session):
-    nodes = _text_nodes(session.device, lambda value: value.startswith('保存所选'))
-    require(nodes, '未找到保存所选按钮')
-    return (nodes[0].get('text') or '').strip()
+    # 长提案列表下保存按钮在视口外，需先滚动进入无障碍树。
+    node = reveal(session, '保存所选', exact=False, timeout=15)
+    label = (node.get('text') or node.get('content-desc') or '').strip()
+    require(label.startswith('保存所选'), '保存所选按钮定位异常')
+    require((node.get('enabled') or 'true') != 'false', '保存所选按钮不可用')
+    return label
 
 
 def organize_memory(session, server, role_name, content, *, key, model,
@@ -458,19 +575,19 @@ def organize_memory(session, server, role_name, content, *, key, model,
     index = server.mark()
     open_memory_page(session, role_name)
     tap_text(session, '整理记忆')
-    wait_text(session, '发送并整理', timeout=15)
-    require(ui.has_text(session.device,
-                        ('不发送：其他角色、个人档案、API Key、失败残文、未完成轮次。',),
-                        exact=False),
-            '整理确认页缺少不发送范围说明')
+    until(lambda: '发送并整理' in (try_page_text(session) or ''),
+          '整理确认页未加载', 15)
+    require('不发送：其他角色、个人档案、API Key、失败残文、未完成轮次。'
+            in page_text(session), '整理确认页缺少不发送范围说明')
     if inspect_preview:
         tap_text(session, '展开查看将发送的全文')
-        wait_text(session, '收起将发送的全文')
-        tree = session.device.dump_hierarchy()
+        until(lambda: '收起将发送的全文' in (try_page_text(session) or ''),
+              '整理确认页预览未展开', 15)
+        text = page_text(session)
         for marker in preview_required:
-            require(marker in tree, '整理确认页预览缺少预期内容')
+            require(marker in text, '整理确认页预览缺少预期内容')
         for marker in preview_forbidden:
-            require(marker not in tree, '整理确认页预览出现不应发送的内容')
+            require(marker not in text, '整理确认页预览出现不应发送的内容')
         tap_text(session, '收起将发送的全文')
     tap_text(session, '发送并整理')
     record = server.wait_for_request(index, timeout=30)
@@ -478,12 +595,12 @@ def organize_memory(session, server, role_name, content, *, key, model,
             f'整理请求不符合契约：{record.violations}')
 
     def outcome():
-        tree = session.device.dump_hierarchy()
-        if '整理结果 · 待你确认' in tree:
+        text = try_page_text(session) or ''
+        if '整理结果 · 待你确认' in text:
             return 'proposal'
-        if '本次没有整理出新的记忆，对话仍算未整理' in tree:
+        if '本次没有整理出新的记忆，对话仍算未整理' in text:
             return 'empty'
-        if '整理失败，记忆没有改变：' in tree:
+        if '整理失败，记忆没有改变：' in text:
             return 'failed'
         return None
 
@@ -496,7 +613,7 @@ def organize_memory(session, server, role_name, content, *, key, model,
             selected_label = _save_selected_label(session)
             tap_text(session, '保存所选', exact=False)
             until(lambda: ui.has_text(session.device, (f'{role_name}的记忆',))
-                  and not ui.has_text(session.device, ('整理结果 · 待你确认',)),
+                  and not ui.has_text(session.device, ('整理结果',)),
                   '提案保存后未返回记忆页', timeout)
             # 保存失败的固定错误应暴露。
             if ui.has_text(session.device, ('保存失败，请稍后重试', '请至少选择一项'), exact=False):
@@ -514,8 +631,8 @@ def _open_transfer_select(session, role_name):
     open_memory_page(session, role_name)
     tap_text(session, '交给其他角色…')
     wait_text(session, '选择要交出的记忆')
-    until(lambda: ui.has_text(session.device, ('共 ', '还没有可交出的记忆', '暂无可显示的记忆'),
-                               exact=False),
+    until(lambda: any(label in (try_page_text(session) or '')
+                      for label in ('共 ', '还没有可交出的记忆', '暂无可显示的记忆')),
           '转交候选未加载', 15)
 
 
@@ -541,38 +658,16 @@ def _click_next(session):
 
 def _choose_transfer_target(session, target, excluded=()):
     wait_text(session, '选择目标角色')
-    until(lambda: not ui.has_text(session.device, ('正在读取可转交的角色',), exact=False),
-          '目标角色未加载', 15)
-    # 只在实际目标候选区域内核对排除角色；整棵无障碍树会包含包名/角色页残留。
-    device = session.device
-    nodes = pkg_nodes(device)
-
-    def exact_node(label):
-        for node in nodes:
-            if any((node.get(attr) or '').strip() == label
-                   for attr in ('text', 'content-desc')):
-                return node
-        return None
-
-    title = exact_node('选择目标角色')
-    action = exact_node('下一步')
-    require(title is not None and action is not None, '未找到目标角色候选区域')
-    top, bottom = node_bounds(title)[3], node_bounds(action)[1]
-    candidates = set()
-    for node in nodes:
-        x0, y0, x1, y1 = node_bounds(node)
-        if (x1 <= x0 or y1 <= y0 or not top <= (y0 + y1) // 2 <= bottom):
-            continue
-        for attr in ('text', 'content-desc'):
-            value = (node.get(attr) or '').strip()
-            if value:
-                candidates.add(value)
+    # 只读目标候选 DOM；整棵无障碍树会包含包名/角色页残留，且候选可能不在首屏。
+    selector = '.memory-root .memory-choice-label'
+    until(lambda: bool(page_texts(session, selector)), '目标角色未加载', 15)
+    candidates = set(page_texts(session, selector))
     require(candidates, '未读取到转交目标候选')
     require(target in candidates, f'目标候选未出现：{target}')
     for name in excluded:
         require(name not in candidates, f'链上角色不应出现在转交目标：{name}')
     tap_text(session, target, exact=True)
-    until(lambda: ui.has_text(session.device, (f'目标：{target}',), exact=False),
+    until(lambda: f'目标：{target}' in (try_page_text(session) or ''),
           f'未选中目标角色：{target}', 8)
     _click_next(session)
 
@@ -593,12 +688,15 @@ def transfer_flow(session, source, target, titles, *, cancel=False, back_stage=N
         # 先确认候选标题存在；旧被取代的过去版本不应出现。
         reveal(session, title, exact=False)
         _toggle_transfer_title(session, title)
-    until(lambda: ui.has_text(session.device, (f'已选 {len(titles)} 条',)),
+    until(lambda: f'已选 {len(titles)} 条' in (try_page_text(session) or ''),
           '转交选择数量不符', 8)
     _click_next(session)
     _choose_transfer_target(session, target, excluded=excluded_targets)
     _wait_preview(session, target)
-    tree = session.device.dump_hierarchy()
+    preview_count = page_count(session, '.memory-root .memory-transfer-preview-item')
+    require(preview_count == len(titles),
+            f'转交预览条目数不符：期望 {len(titles)}，实际 {preview_count}')
+    tree = page_text(session)
     if expect_duplicates:
         require('已有相同内容与原始归属的副本' in tree,
                 '重复副本未显示提示')
@@ -636,11 +734,13 @@ def transfer_cancel_and_change_target(session, source, title, first_target, seco
     _open_transfer_select(session, source)
     reveal(session, title, exact=False)
     _toggle_transfer_title(session, title)
-    until(lambda: ui.has_text(session.device, ('已选 1 条',)), '转交选择数量不符', 8)
+    until(lambda: '已选 1 条' in (try_page_text(session) or ''), '转交选择数量不符', 8)
     _click_next(session)
     _choose_transfer_target(session, first_target, excluded=excluded)
     _wait_preview(session, first_target)
-    tree = session.device.dump_hierarchy()
+    require(page_count(session, '.memory-root .memory-transfer-preview-item') == 1,
+            '首次转交预览条目数不符')
+    tree = page_text(session)
     for marker in required:
         require(marker in tree, '首次转交预览缺少应包含内容')
     for marker in forbidden:
@@ -649,7 +749,9 @@ def transfer_cancel_and_change_target(session, source, title, first_target, seco
     wait_text(session, '选择目标角色')
     _choose_transfer_target(session, second_target, excluded=excluded)
     _wait_preview(session, second_target)
-    tree = session.device.dump_hierarchy()
+    require(page_count(session, '.memory-root .memory-transfer-preview-item') == 1,
+            '改选后的转交预览条目数不符')
+    tree = page_text(session)
     for marker in required:
         require(marker in tree, '改选后的转交预览缺少应包含内容')
     for marker in forbidden:
@@ -674,16 +776,10 @@ def clear_current_role(session, role_name):
 
 
 def _expanded_memory_request_body(session):
-    """从展开后的 DOM 无障碍文本取完整最终请求体；返回唯一最长候选。"""
-    bodies = []
-    for node in pkg_nodes(session.device):
-        for attr in ('text', 'content-desc'):
-            value = node.get(attr) or ''
-            if (value.startswith('{"model":') and '"messages"' in value
-                    and '"stream":false' in value):
-                bodies.append(value)
-    require(bodies, '展开后未找到完整记忆整理请求体')
-    return max(bodies, key=len)
+    """只读展开后的唯一 #request-memory-body.textContent，保持逐字原样。"""
+    require(page_count(session, '#request-memory-body') == 1,
+            '展开后完整请求体节点不唯一或缺失')
+    return page_text(session, '#request-memory-body')
 
 
 def open_recent_memory_record(session, range_text, *, expect_absent=(), expect_present=(),
@@ -691,17 +787,23 @@ def open_recent_memory_record(session, range_text, *, expect_absent=(), expect_p
     """打开 #26 记忆整理记录；expected_body 提供时与 DOM 完整请求体逐字比较。"""
     open_recent_memory_tab(session)
     tap_text(session, range_text, exact=False)
-    wait_text(session, '请求内容')
-    until(lambda: not ui.has_text(session.device, ('正在读取',), exact=False),
+    until(lambda: '请求内容' in (try_page_text(session, '.request-root') or ''),
+          '记忆整理详情未加载', 15)
+    until(lambda: (lambda text: text is not None and '正在读取' not in text)(
+        try_page_text(session, '.request-root')),
           '记忆整理详情未加载', 15)
     if expand_body:
-        tap_text(session, '展开查看完整请求体')
-        wait_text(session, '收起完整请求体')
+        if not page_exists(session, '#request-memory-body'):
+            tap_text(session, '展开查看完整请求体')
+            until(lambda: page_exists(session, '#request-memory-body'),
+                  '完整请求体未展开', 15)
+        require(page_count(session, '#request-memory-body') == 1,
+                '展开后完整请求体节点不唯一或缺失')
     if expected_body is not None:
         require(expand_body, '核对完整请求体前必须展开 #26 详情')
         require(_expanded_memory_request_body(session) == expected_body,
                 '#26 最终请求体与假服务实收不一致')
-    tree = session.device.dump_hierarchy()
+    tree = page_text(session, '.request-root')
     for marker in expect_present:
         require(marker in tree, '记忆整理记录缺少预期内容')
     for marker in expect_absent:
@@ -712,21 +814,25 @@ def open_recent_memory_record(session, range_text, *, expect_absent=(), expect_p
 def open_recent_dialogue_attempt(session, *, expand_role_memory=False):
     open_recent_dialogue_tab(session)
     try:
-        wait_text(session, '请求内容', timeout=4)
+        until(lambda: '请求内容' in (try_page_text(session, '.request-root') or ''),
+              '对话详情未加载', 4)
     except TimeoutError:
         # #26 默认最新尝试；若尚未展开详情，点列表首个尝试。
-        nodes = _text_nodes(session.device, lambda value: value in ('首次', '重试')
-                            or value.startswith('重试'))
-        if nodes:
-            session.device.click(*node_center(nodes[0]))
-            time.sleep(.4)
-        wait_text(session, '请求内容')
-    until(lambda: not ui.has_text(session.device, ('正在读取',), exact=False),
+        labels = page_texts(session, '.request-root .request-attempt-label')
+        if labels:
+            tap_text(session, labels[0], exact=True)
+            time.sleep(.2)
+        until(lambda: '请求内容' in (try_page_text(session, '.request-root') or ''),
+              '对话详情未加载', 15)
+    until(lambda: (lambda text: text is not None and '正在读取' not in text)(
+        try_page_text(session, '.request-root')),
           '最近请求详情未加载', 15)
-    if expand_role_memory and ui.has_text(session.device, ('角色记忆（system）',)):
-        tap_text(session, '角色记忆（system）', exact=True)
-        time.sleep(.6)
-    return session.device.dump_hierarchy()
+    if expand_role_memory and '角色记忆（system）' in page_text(session, '.request-root'):
+        if not page_exists(session, '#request-role-memory-content'):
+            tap_text(session, '角色记忆（system）', exact=True)
+            until(lambda: page_exists(session, '#request-role-memory-content'),
+                  '角色记忆来源未展开', 15)
+    return page_text(session, '.request-root')
 
 
 # ---- 私有文件快照（只读；用于存储/索引与独立副本断言） --------------------

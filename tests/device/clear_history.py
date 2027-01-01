@@ -1,7 +1,7 @@
 """#27 专用 mina_api34/emulator-5554 调试包清除验收，需 Node >=22 和本地 HTTPS 材料。
 
 重装调试包。仅用虚构数据、回环假服务和 run-as 临时权限故障；不 root。
-界面通过 WebView DOM 激活及系统返回/按键；小屏检查布局与滚动，不代表触控或读屏验收。
+退出矩阵原生触控打开菜单与范围层，其余使用 WebView DOM 激活及系统返回/按键；小屏仅检查布局与滚动。
 瞬时清除中、写出撤销竞争、目录同步/掉电、在途转交与待查批次作废须单独核主机证据。
 """
 
@@ -12,9 +12,10 @@ import sys
 import threading
 
 import chat
+from chat_ui import click_text
 import roles_29
 from context_26_helpers import WebView, compare_messages
-from harness import PKG, require
+from harness import PKG, open_more_menu, require
 from role_cases import reply_json, reply_sse
 from streaming_cases import typical_sse_script
 
@@ -27,6 +28,27 @@ INCOMPLETE = '清除未完成，可能仍有本机数据。请检查存储空间
 PENDING = '暂时无法确认本机历史状态'
 NOT_STARTED = '未能开始清除，历史仍保留。请稍后重试。'
 MORE = 'button[aria-label="更多"]'
+
+# 仅记录退出矩阵的控件和事件元数据，不读正文、表单值、地址或可访问名称。
+_TRACE_START = '''(()=>{
+    const events = [], types = ['keydown','keyup','click'];
+    const node = e => ({tag:e?.tagName, classes:Array.from(e?.classList || [])});
+    const capture = e => events.push({type:e.type, trusted:e.isTrusted, target:node(e.target),
+        key:['Escape','Tab'].includes(e.key) ? e.key : e.key ? 'other' : null, escapeCode:e.code === 'Escape'});
+    for (const type of types) window.addEventListener(type,capture,true);
+    window.__minaCancelProbe = finish => {
+        if (finish) {
+            for (const type of types) window.removeEventListener(type,capture,true);
+            delete window.__minaCancelProbe;
+        }
+        return {events, nativeEscapeDown:events.some(e=>e.type==='keydown' && e.trusted &&
+                (e.key==='Escape' || e.escapeCode)), dialog:!!q('.clear-dialog'), menu:!!q('.menu-item'),
+            layer:q('.clear-dialog-confirm')?'confirm':q('.clear-dialog-continue')?'scope':'none',
+            activeElement:node(document.activeElement), more:document.activeElement===q('button[aria-label="更多"]'),
+            focused:document.hasFocus(), ready:document.readyState, visibility:document.visibilityState};
+    };
+    return window.__minaCancelProbe(false);
+})()'''
 
 
 def convo(i):
@@ -174,9 +196,14 @@ class ClearRun(chat.ChatRun):
             if copies(i) in paths:
                 require(json.loads(self.session.private_read(copies(i)))['copies'] == [], '转交区仍有副本')
 
-    def scope(self, everyone=False, *, blocked=None):
+    def scope(self, everyone=False, *, blocked=None, native=False):
         v = self.v
-        v.menu(CLEAR)
+        if native:
+            # DOM 激活不能取得 Android WebView 输入焦点。只原生点更多和清除菜单项。
+            open_more_menu(self.session.device)
+            click_text(self.session, (CLEAR,))
+        else:
+            v.menu(CLEAR)
         v.wait('!!q(".clear-dialog[role=dialog][aria-modal=true] .clear-dialog-continue") && '
                'document.activeElement===q(".clear-dialog-cancel")', '范围层缺失或未聚焦取消')
         labels = [f'仅当前角色：{self.role}']
@@ -214,15 +241,52 @@ class ClearRun(chat.ChatRun):
                        f'其他角色已收到的、来自{who}的记忆副本不会随这次清除消失']
         require(all(any(text in line for line in lines) for text in wanted), '删除、保留或外部边界说明不完整')
 
-    def cancel(self, action):
+    def trace(self, second, action, phase):
+        finish = phase in ('timeout', 'after', 'focus-failed')
+        state = self.v.js(_TRACE_START if phase == 'before-menu' else
+                          f'window.__minaCancelProbe?.({json.dumps(finish)})')
+        with (self.out / 'cancel-trace.jsonl').open('a', encoding='utf-8') as log:
+            log.write(json.dumps(dict(second=second, action=action, phase=phase, state=state)) + '\n')
+        return state
+
+    def key_focus(self, second, action, target, *, scope=False):
+        layer = 'confirm' if second and not scope else 'continue'
+        try:
+            self.v.wait(f'document.hasFocus() && !!q(".clear-dialog .clear-dialog-{layer}") && '
+                        f'document.activeElement===q(".clear-dialog-{target}")',
+                        f'原生输入未验证：文档或按钮未聚焦 second={second}, action={action}, target={target}')
+        except TimeoutError:
+            self.trace(second, action, 'focus-failed')
+            raise
+
+    def cancel(self, action, *, second=None):
+        if second is not None:
+            self.key_focus(second, action, 'cancel')
+            before = self.trace(second, action, 'before')
+            if action == 'escape':
+                require(before and before['focused'] and not before['nativeEscapeDown'], '原生 Escape 前置焦点或事件异常')
         if action == 'back':
             self.session.device.press('back')
         elif action == 'escape':
             self.session.adb('shell', 'input', 'keyevent', 'KEYCODE_ESCAPE')
         else:
             self.v.click('.clear-dialog-' + action)
-        self.v.wait('!q(".clear-dialog,.menu-item") && document.activeElement===q(\'button[aria-label="更多"]\')',
-                    '未退出清除流程或焦点未回更多')
+        try:
+            self.v.wait('!q(".clear-dialog,.menu-item") && document.activeElement===q(\'button[aria-label="更多"]\')',
+                        f'未退出清除流程或焦点未回更多：second={second}, action={action}')
+        except TimeoutError as exc:
+            if second is not None:
+                try:
+                    state = self.trace(second, action, 'timeout')
+                except Exception as error:
+                    state = {'traceError': type(error).__name__}
+                raise TimeoutError(f'{exc}；退出后状态：{state}') from exc
+            raise
+        if second is not None:
+            after = self.trace(second, action, 'after')
+            if action == 'escape':
+                require(after and after['nativeEscapeDown'] and after['focused'] and after['more']
+                        and not after['dialog'] and not after['menu'], '原生 Escape 未见可信按下事件或焦点未归更多')
         self.quiet()
 
     def perform(self, everyone=False, *, fault=None):
@@ -322,14 +386,21 @@ class ClearRun(chat.ChatRun):
         self.v.fill('.chat-input', self.user[2])
         for second in (False, True):
             for action in ('cancel', 'back', 'backdrop', 'escape'):
-                self.scope()
+                start = self.trace(second, action, 'before-menu')
+                require(not start['dialog'] and not start['menu'], '原生打开菜单前仍有浮层')
+                self.scope(native=True)
+                self.trace(second, action, 'after-menu')
                 if second:
+                    self.key_focus(second, action, 'cancel', scope=True)
                     self.confirm()
                     if action == 'cancel':
-                        for suffix in ('confirm', 'cancel'):
+                        for current, suffix in (('cancel', 'confirm'), ('confirm', 'cancel')):
+                            self.key_focus(second, action, current)
+                            self.trace(second, action, 'before-tab-' + current)
                             s.adb('shell', 'input', 'keyevent', 'KEYCODE_TAB')
-                            self.v.wait(f'document.activeElement===q(".clear-dialog-{suffix}")', '确认焦点未循环')
-                self.cancel(action)
+                            self.key_focus(second, action, suffix)
+                            self.trace(second, action, 'after-tab-' + suffix)
+                self.cancel(action, second=second)
                 self.wait_answer(self.reply[1])
                 require(self.v.js('q(".chat-input").value') == self.user[2] and s.private_read(convo(0)) == original,
                         '取消改变草稿或历史')
@@ -424,7 +495,7 @@ class ClearRun(chat.ChatRun):
         question = '我喜欢' + title
         self.send(question, '记下了' + title)
         entry = dict(title=title, body=question, kind='user_statement', time='现在', participants=['你'],
-                     tags=['饮品'], source_turns=[1])
+                     tags=[title], source_turns=[1])
         payload = json.dumps({'proposals': [dict(op='add', entry=entry)]}, ensure_ascii=False)
         self.server_a.expect(stream=False, system_messages=None, reasoning_effort=None)
         self.server_a.respond_json(reply_json(self.models['a'], payload))

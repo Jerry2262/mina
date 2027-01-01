@@ -171,10 +171,11 @@ class MemoryRun:
 
     def _ensure_detail_topic(self, title, topic):
         """核心条目直接可见；明细条目需先展开索引主题后才能纠正。"""
-        if ui.has_text(self.session.device, (title,), exact=True):
+        if title in mh.page_text(self.session):
             return
-        mh.open_index_topic(self.session, topic)
-        until(lambda: ui.has_text(self.session.device, (title,), exact=True),
+        if not mh.page_exists(self.session, '.memory-topic-detail'):
+            mh.open_index_topic(self.session, topic)
+        until(lambda: title in (mh.try_page_text(self.session) or ''),
               f'记忆明细主题未展开：{topic}', 10)
 
     def _recent_record_check(self, range_text, *, present=(), absent=(), expand=True,
@@ -294,22 +295,21 @@ class MemoryRun:
         require(any(e['scope'] == 'detail' for e in entries), '缺少明细记忆')
 
         # 记忆页核心/索引/明细与类型/状态/来源展示。
-        require(ui.has_text(s.device, ('核心记忆',)), '缺少核心记忆区')
-        require(ui.has_text(s.device, ('更多记忆（索引）',)), '缺少二层索引区')
+        text = mh.page_text(s)
+        require('核心记忆' in text, '缺少核心记忆区')
+        require('更多记忆（索引）' in text, '缺少二层索引区')
         core = [e for e in entries if e['scope'] == 'core' and e['state'] == 'current']
         require(core, '没有可展示的核心条目')
         shown = next((e for e in core if e['title'] in (self.shared, self.inf, self.change)),
                      core[0])
-        mh.reveal(s, shown['title'], exact=False)
-        tree = s.device.dump_hierarchy()
-        require(shown['title'] in tree, '核心条目未显示')
-        require('来源：对话整理（第 1 轮）' in tree, '条目来源未显示')
+        require(shown['title'] in text, '核心条目未显示')
+        require('来源：对话整理（第 1 轮）' in text, '条目来源未显示')
         detail_entry = next((e for e in entries if e['scope'] == 'detail'), None)
         require(detail_entry is not None, '没有明细条目')
         topic = (detail_entry.get('tags') or ['未分类'])[0]
         mh.open_index_topic(s, topic)
-        require(detail_entry['body'] in s.device.dump_hierarchy(),
-                '索引明细正文未显示')
+        until(lambda: detail_entry['body'] in (mh.try_page_text(s) or ''),
+              '索引明细正文未加载', 10)
         self.pass_scenario('核心/索引/明细、类型/状态/来源/时间/参与者与整理进度')
 
         # 用户纠正：之前记错了（角色推断→新用户陈述）、现在变了、不再记住。
@@ -350,9 +350,9 @@ class MemoryRun:
         require(not removed['title'] and not removed['body'],
                 '移除条目仍保留正文/标题')
         mh.expand_corrected_section(s)
-        tree = s.device.dump_hierarchy()
-        require('之前记错了，不再作为事实' in tree, '已纠正区未显示记错说明')
-        require('已移除记录，不保留原文' in tree, '已纠正区未显示移除说明')
+        text = mh.page_text(s)
+        require('之前记错了，不再作为事实' in text, '已纠正区未显示记错说明')
+        require('已移除记录，不保留原文' in text, '已纠正区未显示移除说明')
         self.pass_scenario('用户纠正：记错/现在变了/不再记住与已纠正区')
 
         # 第 2 轮（后续变化）+ 失败第 3 轮（不得进入整理）。
@@ -435,7 +435,7 @@ class MemoryRun:
         organize_button = mh.reveal(s, '整理记忆')
         require((organize_button.get('enabled') or 'true') == 'false',
                 '无新对话时整理按钮仍可用')
-        require('没有新的对话可以整理' in s.device.dump_hierarchy(),
+        require('没有新的对话可以整理' in mh.page_text(s),
                 '无新对话时缺少原因说明')
         self.pass_scenario('无新对话时整理按钮禁用并说明')
 
@@ -469,7 +469,7 @@ class MemoryRun:
         result = mh.organize_memory(s, self.server, TARGET, mh.proposal_payload([]),
                                     key=self.key, model=self.model)
         require(result['outcome'] == 'empty', '目标空提案响应未显示空提案')
-        require('本次没有整理出新的记忆，对话仍算未整理' in s.device.dump_hierarchy(),
+        require('本次没有整理出新的记忆，对话仍算未整理' in mh.page_text(s),
                 '空提案提示缺失')
         rec = result['record']
         self.target_record = rec
@@ -498,9 +498,10 @@ class MemoryRun:
         # 首轮同句拆出的 A/B 均应可选；第 2 轮被取代的独立长条(past)不候选。
         mark = self.server.mark()
         mh._open_transfer_select(s, SOURCE)
-        require(ui.has_text(s.device, (self.a,)), '首轮拆出的 A 未进入转交候选')
-        require(ui.has_text(s.device, (self.b,)), '首轮拆出的 B 应可交出（用于确认未选）')
-        require(not ui.has_text(s.device, (self.long1,)),
+        text = mh.page_text(s)
+        require(self.a in text, '首轮拆出的 A 未进入转交候选')
+        require(self.b in text, '首轮拆出的 B 应可交出（用于确认未选）')
+        require(self.long1 not in text,
                 '被取代的 past 独立条目进入转交候选')
         mh.tap_text(s, '取消')
         until(lambda: ui.has_text(s.device, (f'{SOURCE}的记忆',)), '取消转交未回记忆页', 10)
@@ -597,13 +598,19 @@ class MemoryRun:
         mh.switch_role(s, TARGET)
         mark = self.server.mark()
         mh.open_memory_page(s, TARGET)
-        tree = s.device.dump_hierarchy()
+        tree = mh.page_text(s)
+        b_batches = [hop['batch_id']
+                     for copy in mh.transfer_copies(b_transfer)
+                     for hop in (copy.get('origin') or {}).get('chain') or []
+                     if hop.get('batch_id')]
         for marker in (self.a_body_marker, self.inf_body_marker,
                        self.shared_body_marker, '角色推断', '共同经历',
-                       '原始来源：阿禾', '直接来源：阿禾', '阿禾 → 小满'):
+                       '原始来源：阿禾', '直接来源：阿禾', '阿禾 → 小满',
+                       '2026-12-28 周末'):
             require(marker in tree, f'目标 B 副本页缺少：{marker}')
         for marker in (self.b, self.b_body_marker, self.a_id, self.failed,
-                       'no_backup', 'batch_id', self.key, self.base):
+                       'no_backup', 'batch_id', self.key, self.base,
+                       *b_batches):
             require(marker not in tree, '目标 B 副本页泄露内部/禁止内容')
         require('参与者：你、阿禾' in tree, '目标副本参与者未保留源角色')
         mh.back_to_chat(s)
@@ -656,12 +663,17 @@ class MemoryRun:
             mh.assert_private_marker(s, self.b_body_marker, role_ids=(target_id,), present=False)
         mh.switch_role(s, FOURTH)
         mh.open_memory_page(s, FOURTH)
-        tree = s.device.dump_hierarchy()
+        tree = mh.page_text(s)
+        d_batches = [hop['batch_id']
+                     for copy in mh.transfer_copies(d_transfer)
+                     for hop in (copy.get('origin') or {}).get('chain') or []
+                     if hop.get('batch_id')]
         for marker in ('原始来源：阿禾', '直接来源：阿星', '阿禾 → 小满',
                        '小满 → 阿星', '阿星 → 阿远', self.a_body_marker):
             require(marker in tree, f'D 副本页缺少链信息：{marker}')
         for marker in (self.b, self.b_body_marker, self.a_id, self.failed,
-                       'no_backup', 'batch_id'):
+                       'no_backup', 'batch_id', self.key, self.base,
+                       *d_batches):
             require(marker not in tree, 'D 副本页泄露内部/禁止内容')
         mh.back_to_chat(s)
         self.pass_scenario('B→C→D 多跳继续转交与目标排除链上角色')
@@ -716,7 +728,7 @@ class MemoryRun:
         mh.switch_role(s, SOURCE)
         mh.open_memory_page(s, SOURCE)
         self._ensure_detail_topic(self.a, '标记A')
-        tree = s.device.dump_hierarchy()
+        tree = mh.page_text(s)
         require(self.a_body_marker in tree, '重启后源记忆未保留')
         require('之前记错了，不再作为事实' in tree or self.is_collapsed_note(tree),
                 '重启后已纠正历史未保留')
@@ -725,21 +737,33 @@ class MemoryRun:
         mh.back_to_chat(s)
         mh.switch_role(s, THIRD)
         mh.open_memory_page(s, THIRD)
-        tree = s.device.dump_hierarchy()
+        tree = mh.page_text(s)
         require(self.a_body_marker in tree, '重启后目标 C 副本未保留')
         require('原始来源：阿禾' in tree and '小满 → 阿星' in tree,
                 '重启后目标副本链未保留')
+        for marker in (self.b, self.b_body_marker, self.a_id, self.failed,
+                       'no_backup', 'batch_id', self.key, self.base,
+                       *self.batch_ids):
+            require(marker not in tree, '重启后目标 C 页面出现禁止内容')
         mh.back_to_chat(s)
         mh.switch_role(s, TARGET)
         mh.open_memory_page(s, TARGET)
-        require(self.a_body_marker in s.device.dump_hierarchy(),
-                '重启后目标 B 副本未保留')
+        tree = mh.page_text(s)
+        require(self.a_body_marker in tree, '重启后目标 B 副本未保留')
+        for marker in (self.b, self.b_body_marker, self.a_id, self.failed,
+                       'no_backup', 'batch_id', self.key, self.base,
+                       *self.batch_ids):
+            require(marker not in tree, '重启后目标 B 页面出现禁止内容')
         mh.back_to_chat(s)
         mh.switch_role(s, FOURTH)
         mh.open_memory_page(s, FOURTH)
-        tree = s.device.dump_hierarchy()
+        tree = mh.page_text(s)
         require('阿星 → 阿远' in tree and self.a_body_marker in tree,
                 '重启后目标 D 链未保留')
+        for marker in (self.b, self.b_body_marker, self.a_id, self.failed,
+                       'no_backup', 'batch_id', self.key, self.base,
+                       *self.batch_ids):
+            require(marker not in tree, '重启后目标 D 页面出现禁止内容')
         mh.back_to_chat(s)
         require(json.dumps(mh.memory_snapshots(s)[self.source_id], sort_keys=True,
                            ensure_ascii=False)
@@ -886,7 +910,7 @@ class MemoryRun:
         require(source_shared['state'] == 'current' and self.shared_body_marker in source_shared['body'],
                 '目标移除改变了源共同经历')
         mh.expand_corrected_section(s, transfer=True)
-        tree = s.device.dump_hierarchy()
+        tree = mh.page_text(s)
         require('之前记错了，不再作为事实' in tree, '目标副本已纠正区缺少记错说明')
         require('已移除记录，不保留原文' in tree, '目标副本已纠正区缺少移除说明')
         mh.back_to_chat(s)
@@ -922,9 +946,13 @@ class MemoryRun:
         mh.back_to_chat(s)
         mh.switch_role(s, THIRD)
         mh.open_memory_page(s, THIRD)
-        tree = s.device.dump_hierarchy()
+        tree = mh.page_text(s)
         require(self.a_body_marker in tree and self.source_after_change not in tree,
                 '目标 C 页面被源后续更正/移除同步')
+        for marker in (self.b, self.b_body_marker, self.a_id, self.failed,
+                       'no_backup', 'batch_id', self.key, self.base,
+                       *self.batch_ids):
+            require(marker not in tree, '目标 C 页面出现不应展示的内部/禁止内容')
         mh.back_to_chat(s)
         self.pass_scenario('源后续更正/移除不同步目标副本；目标保留旧 A 版本')
 
@@ -942,15 +970,19 @@ class MemoryRun:
         mh.switch_role(s, SOURCE)
         mh.clear_current_role(s, SOURCE)
         mh.open_memory_page(s, SOURCE)
-        require('还没有记忆' in s.device.dump_hierarchy(), '清源后源记忆页未为空')
+        require('还没有记忆' in mh.page_text(s), '清源后源记忆页未为空')
         mh.back_to_chat(s)
         for role_id in (b_id, c_id, d_id):
             require(self.a_body_marker in json.dumps(self._transfer(role_id), ensure_ascii=False),
                     f'清源删除了目标 {role_id} 副本')
         mh.switch_role(s, THIRD)
         mh.open_memory_page(s, THIRD)
-        require(self.a_body_marker in s.device.dump_hierarchy(),
-                '清源后目标 C 副本页面不可见')
+        text = mh.page_text(s)
+        require(self.a_body_marker in text, '清源后目标 C 副本页面不可见')
+        for marker in (self.b, self.b_body_marker, self.a_id, self.failed,
+                       'no_backup', 'batch_id', self.key, self.base,
+                       *self.batch_ids):
+            require(marker not in text, '清源后目标 C 页面出现禁止内容')
         mh.back_to_chat(s)
         self.pass_scenario('清源角色保留目标 B/C/D 副本（单点独立副本语义）')
 
@@ -969,17 +1001,25 @@ class MemoryRun:
             require(self.a_body_marker in json.dumps(self._transfer(role_id), ensure_ascii=False),
                     f'清目标 C 误删了角色 {role_id} 副本')
         mh.open_memory_page(s, THIRD)
-        require('还没有记忆' in s.device.dump_hierarchy(), '清目标 C 后记忆页未为空')
+        require('还没有记忆' in mh.page_text(s), '清目标 C 后记忆页未为空')
         mh.back_to_chat(s)
         mh.switch_role(s, TARGET)
         mh.open_memory_page(s, TARGET)
-        tree = s.device.dump_hierarchy()
+        tree = mh.page_text(s)
         require(self.a_body_marker in tree, '清目标 C 误删目标 B 副本')
+        for marker in (self.b, self.b_body_marker, self.a_id, self.failed,
+                       'no_backup', 'batch_id', self.key, self.base,
+                       *self.batch_ids):
+            require(marker not in tree, '清目标 C 后目标 B 页面出现禁止内容')
         mh.back_to_chat(s)
         mh.switch_role(s, FOURTH)
         mh.open_memory_page(s, FOURTH)
-        require(self.a_body_marker in s.device.dump_hierarchy(),
-                '清目标 C 误删目标 D 副本')
+        tree = mh.page_text(s)
+        require(self.a_body_marker in tree, '清目标 C 误删目标 D 副本')
+        for marker in (self.b, self.b_body_marker, self.a_id, self.failed,
+                       'no_backup', 'batch_id', self.key, self.base,
+                       *self.batch_ids):
+            require(marker not in tree, '清目标 C 后目标 D 页面出现禁止内容')
         mh.back_to_chat(s)
         self.pass_scenario('清目标 C 写入空快照并推进 revision；B/D 副本保留（不重复清全部）')
 
