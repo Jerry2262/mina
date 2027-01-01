@@ -2316,7 +2316,7 @@ dependencies = [
 
 [[package]]
 name = "mina"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "dioxus",
  "jni 0.21.1",
